@@ -29,12 +29,12 @@ vi.mock('@/api/system', async (importOriginal) => ({
   getConfig: vi.fn().mockResolvedValue({}),
   getSystemInfo: vi
     .fn()
-    .mockResolvedValue({ version: '2.1.23', compiled: false, instance: 'prod', default_instance: true }),
+    .mockResolvedValue({ version: '2.1.24', compiled: false, instance: 'prod', default_instance: true }),
   getHolidayStatus: vi.fn().mockResolvedValue({ today: null, hasCurrentYear: false, years: [] }),
   getHealth: vi.fn().mockResolvedValue({
     ok: true,
     now: Date.now(),
-    version: '2.1.23',
+    version: '2.1.24',
     uptimeMs: 1000,
     dbOk: true,
     dbPath: 'db',

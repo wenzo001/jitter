@@ -737,6 +737,7 @@ async fn environment_proxy_without_scheme_falls_back_when_unreachable() {
     let target = spawn_keepalive_server("direct", target_accepts.clone()).await;
     let mut _env = ProxyEnvGuard::new(None);
     std::env::set_var("HTTP_PROXY", &proxy_endpoint);
+    std::env::set_var("http_proxy", &proxy_endpoint);
     _env.expected
         .insert("HTTP_PROXY".to_string(), Some(proxy_endpoint.clone()));
     _env.expected
