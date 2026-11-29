@@ -102,9 +102,9 @@ async fn spawn_idle_pool_probe(
     accepts: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
 ) -> TestServer {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    // Keep this fixture on a separate pool host so cached keep-alives cannot cross tests.
-    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let listener = TcpListener::bind("127.0.0.2:0").await.unwrap();
+    // A dedicated origin and owned handlers keep cached sockets from crossing fixtures.
+    let url = format!("http://127.0.0.2:{}", listener.local_addr().unwrap().port());
     let task = tokio::spawn(async move {
         let mut sockets = Vec::with_capacity(connections);
         for _ in 0..connections {
@@ -113,16 +113,14 @@ async fn spawn_idle_pool_probe(
             sockets.push(socket);
         }
 
-        let mut handlers = Vec::with_capacity(connections);
+        let mut handlers = JoinSet::new();
         for socket in sockets {
             let closed = closed.clone();
-            handlers.push(tokio::spawn(async move {
+            handlers.spawn(async move {
                 let _ = serve_idle_pool_probe(socket, closed).await;
-            }));
+            });
         }
-        for handler in handlers {
-            let _ = handler.await;
-        }
+        while handlers.join_next().await.is_some() {}
     });
     TestServer { url, task }
 }
