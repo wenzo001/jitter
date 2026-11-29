@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-11-29 · v2.1.21 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-11-29 · v2.1.22 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -14,8 +14,7 @@ Jitter 是一个常驻本机的定时 HTTP 请求工具：粘 curl → 定时间
 早期那条 Bun/TypeScript 后端（根目录 `src/`、`bun.lock`、`tsconfig.json`、`ecosystem.config.cjs`）已**彻底删除**，
 Dockerfile / CI / 发布流水线都走 Rust 主线。不要把它捡回来。
 
-**当前版本号：v2.1.21。远程 Release 已发布的是审查前的 v2.1.21**，见 <https://github.com/wenzo001/jitter/releases/tag/v2.1.21>；本轮稳定性改造已包含在本地提交中，版本号暂未提升，最终状态见第六节 6.0.12。
-上一版 v2.1.20：<https://github.com/wenzo001/jitter/releases/tag/v2.1.20>。
+**当前版本号：v2.1.22**，包含 6.0.12 的稳定性闭环。上一版 v2.1.21：<https://github.com/wenzo001/jitter/releases/tag/v2.1.21>；上一版 v2.1.20：<https://github.com/wenzo001/jitter/releases/tag/v2.1.20>。
 发布走 `v*` 标签，标签打在哪一版 README 里就写哪一版。
 接手第一件事：跑一遍第五节的构建与测试，确认基线是绿的，再决定要不要提交。
 
@@ -347,7 +346,7 @@ cd D:/fwd/code/Jitter
 
 ## 六、本轮已经做完的事（可以直接接手）
 
-### 6.0.12 稳定性闭环与最终隔离验收（未发布）
+### 6.0.12 稳定性闭环与最终隔离验收（v2.1.22）
 
 - 调度执行改为进程级有界并发（默认 32）；100 个同时到期任务进入可取消队列，不因上限丢弃。最终二进制隔离验收 100/100 成功，相对计划时间 P50 7.962 秒、P95 8.056 秒，完成跨度 0.593 秒。
 - Windows 托盘关闭左键弹菜单，使用原生双击事件；runtime v2 以完整身份、nonce 与 `BroadcastChannel` 选出唯一响应标签，无响应才回退系统 opener。Playwright 双标签验证只 focus 一个标签，`openerAllowed=false`。
@@ -357,8 +356,9 @@ cd D:/fwd/code/Jitter
 - 审查修复：失败回填行可独立于游标重试，单批失败不再导致永久阻塞，对账时只计入 pending、不重复计入 mismatches；对账拆为有界批次，批次间释放全局异步数据库门；恢复换库后重置对账进度，且 generation 必须在取得恢复门后读取，避免等待期间换库沿用旧游标；关停等待已开始的有界迁移与任务状态转换，不再超时后脱离；深度对账即使存在 `verified_at` 也重算 blob，正常详情读取保留验证缓存以维持性能。
 - 审查修复：运行日志列表、分块读取和诊断健康检查使用轮次号丢弃迟到响应；刷新同一运行日志文件也会作废旧分块；页面隐藏时暂停健康轮询、恢复可见后补一轮，停止时清理监听器。独立复审确认以上三项修复无新增阻断问题。
 - 最终工作树验证：Rust 17 个测试目标共 531 项、前端 28 个文件共 205 项全绿；类型检查、前端生产构建、Windows release 构建均通过。最终二进制 100 任务验收同时确认 request version 1 份、body blob 2 份、100 条内容状态完整、SQLite `integrity_check=ok`；启动任务两次应用重启后日志始终为 1，`quick_check=ok`。
-- 最终包：`.tmp/release-v2.1.21/jitter-windows-x64.zip`（3,650,252 字节），ZIP SHA-256 `98bca44a3b3d72647543e9ed91060b6a0635d8d5220786a0bad43da238c88bf5`；`jitter.exe` 8,993,280 字节，SHA-256 `931a31030a118cddf9360553b071855fe84bca5e2570dab32b0f2f68d430e8bf`。ZIP 仅含 `jitter.exe`，解压后哈希与 release 二进制一致，sidecar 校验通过。
-- 未验证：Windows 原生托盘鼠标操作、真实 OS 重启/登录、电池供电与 Degraded 真机路径、macOS/Linux 真机行为。本轮只创建本地提交并打包，不推送、不打 tag、不发 Release。
+- 最终包：`.tmp/release-v2.1.22/jitter-windows-x64.zip`（3,651,315 字节），ZIP SHA-256 `e6f9e3a3ccf0d5230e59a4b71f19e83354b63432d640fbf8bfaa4c6ab42ed7cb`；`jitter.exe` 8,992,768 字节，SHA-256 `18d3ba3274f4cdf4f89958118dc816fef812b6869c1535b21f340caea59e32c2`。ZIP 仅含 `jitter.exe`，解压后哈希与 release 二进制一致，sidecar 校验通过。
+- 发布状态：v2.1.22 已获授权提交、推送并通过 `v*` 标签流水线发布；Release 构建结果与五平台资产核验将在发布完成后补记。
+- 未验证：Windows 原生托盘鼠标操作、真实 OS 重启/登录、电池供电与 Degraded 真机路径、macOS/Linux 真机行为。
 
 ### 6.0.11 阶段 8：日志内容寻址迁移（未发布）
 
