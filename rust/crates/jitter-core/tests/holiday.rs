@@ -1,6 +1,8 @@
 //! holiday 数据解析与判断的单元测试。
 use jitter_core::holiday::{parse_year_public, HolidayYear};
 
+static DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[test]
 fn parses_official_payload() {
     let raw = r#"{
@@ -54,6 +56,7 @@ fn rejects_missing_year_or_days() {
 /// 设置页统计口径：放假天数与调休上班天数分开算，明细按日期升序。
 #[test]
 fn list_years_splits_off_and_makeup_days() {
+    let _guard = DB_LOCK.blocking_lock();
     let dir = std::env::temp_dir().join("jitter-holiday-list-years");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -86,6 +89,7 @@ fn list_years_splits_off_and_makeup_days() {
 
 #[tokio::test]
 async fn cache_warmup_failure_does_not_prevent_startup() {
+    let _guard = DB_LOCK.lock().await;
     jitter_core::db::close_db();
 
     let _: () = jitter_core::holiday::warm_cache().await;
