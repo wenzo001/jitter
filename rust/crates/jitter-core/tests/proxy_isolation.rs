@@ -97,7 +97,11 @@ async fn spawn_keepalive_server(body: &'static str, accepts: Arc<AtomicUsize>) -
     TestServer { url, task }
 }
 
-async fn spawn_idle_pool_probe(connections: usize, closed: Arc<AtomicUsize>) -> TestServer {
+async fn spawn_idle_pool_probe(
+    connections: usize,
+    accepts: Arc<AtomicUsize>,
+    closed: Arc<AtomicUsize>,
+) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     // Keep this fixture on a separate pool host so cached keep-alives cannot cross tests.
     let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
@@ -106,6 +110,7 @@ async fn spawn_idle_pool_probe(connections: usize, closed: Arc<AtomicUsize>) -> 
         let mut handlers = Vec::new();
         for _ in 0..connections {
             let (socket, _) = listener.accept().await.unwrap();
+            accepts.fetch_add(1, Ordering::SeqCst);
             let barrier = barrier.clone();
             let closed = closed.clone();
             handlers.push(tokio::spawn(async move {
@@ -809,8 +814,9 @@ async fn cached_client_bounds_idle_connections_per_host() {
     let _env = ProxyEnvGuard::new(None);
     const CONNECTIONS: usize = 16;
     const MAX_IDLE_PER_HOST: usize = 8;
+    let accepts = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(AtomicUsize::new(0));
-    let target = spawn_idle_pool_probe(CONNECTIONS, closed.clone()).await;
+    let target = spawn_idle_pool_probe(CONNECTIONS, accepts.clone(), closed.clone()).await;
     let request = get_request(&target.url, options());
     let mut requests = JoinSet::new();
 
@@ -820,7 +826,11 @@ async fn cached_client_bounds_idle_connections_per_host() {
     }
     while let Some(result) = requests.join_next().await {
         let result = result.unwrap();
-        assert!(result.error.is_none(), "{result:?}");
+        assert!(
+            result.error.is_none(),
+            "{result:?}; accepted {}/{CONNECTIONS}",
+            accepts.load(Ordering::SeqCst)
+        );
     }
 
     let required_closures = CONNECTIONS - MAX_IDLE_PER_HOST;
