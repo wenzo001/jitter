@@ -114,11 +114,20 @@ async fn spawn_idle_pool_probe(
             let barrier = barrier.clone();
             let closed = closed.clone();
             handlers.push(tokio::spawn(async move {
-                barrier.wait().await;
+                let _ = tokio::time::timeout(Duration::from_secs(1), barrier.wait()).await;
                 let _ = serve_idle_pool_probe(socket, closed).await;
             }));
         }
-        barrier.wait().await;
+        if tokio::time::timeout(Duration::from_secs(1), barrier.wait())
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "idle pool barrier timed out after {}/{} accepts",
+                accepts.load(Ordering::SeqCst),
+                connections
+            );
+        }
         for handler in handlers {
             let _ = handler.await;
         }
@@ -832,6 +841,7 @@ async fn cached_client_bounds_idle_connections_per_host() {
             accepts.load(Ordering::SeqCst)
         );
     }
+    assert_eq!(accepts.load(Ordering::SeqCst), CONNECTIONS);
 
     let required_closures = CONNECTIONS - MAX_IDLE_PER_HOST;
     let observed = tokio::time::timeout(Duration::from_secs(2), async {
