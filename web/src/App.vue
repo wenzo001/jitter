@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useDocumentVisibility, useIntervalFn } from '@vueuse/core'
 import type { MenuProps } from 'antdv-next'
@@ -165,13 +165,24 @@ async function refreshLogs(reset = true) {
   await logs.load(tasks.selectedId, { reset, pageSize: app.config.logsPageSize })
 }
 
-async function refreshAll() {
-  try {
-    await tasks.load()
-    if (tasks.selectedId) await refreshLogs(false)
-  } catch (error) {
-    app.setStatus(error instanceof Error ? error.message : String(error), true)
-  }
+/** refreshAll 的 in-flight 合并：并发触发只跑一轮，晚到的触发复用当前轮。 */
+let refreshAllPending: Promise<void> | null = null
+
+function refreshAll(): Promise<void> {
+  if (refreshAllPending) return refreshAllPending
+  let pending!: Promise<void>
+  pending = (async () => {
+    try {
+      await tasks.load()
+      if (tasks.selectedId) await refreshLogs(false)
+    } catch (error) {
+      app.setStatus(error instanceof Error ? error.message : String(error), true)
+    } finally {
+      if (refreshAllPending === pending) refreshAllPending = null
+    }
+  })()
+  refreshAllPending = pending
+  return pending
 }
 
 function selectTask(id: string) {
@@ -396,14 +407,18 @@ function openCleanupAll() {
 
 // 轮询与可见性交给 vueuse：定时器随组件卸载自动清理，
 // 页面切到后台时自动跳过轮询，回到前台立刻补一次刷新。
-const { pause: pauseTick, resume: resumeTick } = useIntervalFn(() => tasks.tick(), 1000)
+const { pause: pauseTick, resume: resumeTick } = useIntervalFn(() => tasks.tick(), 1000, {
+  immediate: false,
+})
 const { pause: pausePoll, resume: resumePoll } = useIntervalFn(
   () => void refreshAll(),
   () => Math.max(500, Number(app.config.pollIntervalMs) || 4000),
+  { immediate: false },
 )
 const { pause: pauseMetrics, resume: resumeMetrics } = useIntervalFn(
   () => void app.refreshMetrics(),
   15_000,
+  { immediate: false },
 )
 
 const visibility = useDocumentVisibility()
@@ -437,10 +452,20 @@ onMounted(async () => {
   await app.loadSystem()
   void app.refreshMetrics()
   void app.loadHoliday()
-  resumeTick()
-  resumePoll()
-  resumeMetrics()
+  if (visibility.value !== 'hidden') {
+    resumeTick()
+    resumePoll()
+    resumeMetrics()
+  }
   diagnostics.startHealthPolling()
+})
+
+onBeforeUnmount(() => {
+  // 卸载即清场：三个定时器 + health 轮询（含可见性监听）全部停掉，不留悬垂回调。
+  pauseTick()
+  pausePoll()
+  pauseMetrics()
+  diagnostics.stopHealthPolling()
 })
 </script>
 

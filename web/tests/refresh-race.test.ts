@@ -1,0 +1,199 @@
+/**
+ * 阶段 9 红测 1：refreshAll 竞态闭环。
+ * - 并发触发两次 refreshAll 只发一轮合并请求（in-flight 合并）；
+ * - 迟到的旧 generation 响应不覆盖新数据（列表重排 / 保存身份优先）。
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import type { Task } from '@/types/task'
+import { i18n } from '@/i18n'
+import App from '@/App.vue'
+import { useTasksStore } from '@/stores/tasks'
+
+const { listTasks, listLogs, reorderTasks } = vi.hoisted(() => ({
+  listTasks: vi.fn(),
+  listLogs: vi.fn(),
+  reorderTasks: vi.fn(),
+}))
+
+vi.mock('@/api/tasks', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/api/tasks')>()),
+  listTasks: (...args: unknown[]) => listTasks(...args),
+  listLogs: (...args: unknown[]) => listLogs(...args),
+  reorderTasks: (...args: unknown[]) => reorderTasks(...args),
+}))
+
+vi.mock('@/api/system', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/api/system')>()),
+  getConfig: vi.fn().mockResolvedValue({}),
+  getSystemInfo: vi
+    .fn()
+    .mockResolvedValue({ version: '2.1.21', compiled: false, instance: 'prod', default_instance: true }),
+  getHolidayStatus: vi.fn().mockResolvedValue({ today: null, hasCurrentYear: false, years: [] }),
+  getHealth: vi.fn().mockResolvedValue({
+    ok: true,
+    now: Date.now(),
+    version: '2.1.21',
+    uptimeMs: 1000,
+    dbOk: true,
+    dbPath: 'db',
+    logDir: 'logs',
+    lastError: null,
+  }),
+  getEnvironment: vi.fn().mockResolvedValue(null),
+}))
+
+vi.mock('@/api/metrics', () => ({
+  getMetrics: vi.fn().mockResolvedValue({
+    overview: { today_runs: 0, success_rate_7d: 1, avg_duration_ms_7d: 0, running: 0 },
+  }),
+}))
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function taskFixture(id: string): Task {
+  return {
+    id,
+    name: `任务${id}`,
+    status: 'active',
+    schedule_kind: 'daily',
+    window_start: '09:00',
+    window_end: '10:00',
+    running: false,
+    next_run_at: null,
+  } as unknown as Task
+}
+
+describe('App refreshAll：并发合并', () => {
+  beforeEach(() => {
+    listTasks.mockReset()
+    listLogs.mockReset()
+    listTasks.mockResolvedValue({ tasks: [] })
+    listLogs.mockResolvedValue({ logs: [], has_more: false })
+  })
+
+  it('页面以隐藏状态启动时，列表轮询保持暂停', async () => {
+    vi.useFakeTimers()
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'hidden',
+    })
+    try {
+      const pinia = createPinia()
+      setActivePinia(pinia)
+      const wrapper = mount(App, { global: { plugins: [i18n, pinia] }, attachTo: document.body })
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(0)
+      await flushPromises()
+      listTasks.mockClear()
+
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(listTasks).not.toHaveBeenCalled()
+      wrapper.unmount()
+    } finally {
+      delete (document as unknown as Record<string, unknown>).visibilityState
+      vi.useRealTimers()
+    }
+  })
+
+  it('并发触发两次刷新只发一轮 listTasks 请求', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const wrapper = mount(App, { global: { plugins: [i18n, pinia] }, attachTo: document.body })
+    await flushPromises()
+
+    listTasks.mockClear()
+    const gate = deferred<{ tasks: Task[] }>()
+    listTasks.mockReturnValue(gate.promise)
+
+    const refreshBtn = wrapper
+      .findAll('button')
+      .find((button) => button.text().replace(/\s+/g, '').includes('刷新'))
+    expect(refreshBtn).toBeTruthy()
+    // 同一拍连点两次：第二轮请求必须被合并进 in-flight 的那一轮。
+    await refreshBtn!.trigger('click')
+    await refreshBtn!.trigger('click')
+    expect(listTasks).toHaveBeenCalledTimes(1)
+
+    gate.resolve({ tasks: [] })
+    await flushPromises()
+    wrapper.unmount()
+  })
+})
+
+describe('tasks store：generation 防护', () => {
+  beforeEach(() => {
+    listTasks.mockReset()
+    reorderTasks.mockReset()
+  })
+
+  it('迟到的旧 generation 响应不覆盖重排后的新状态', async () => {
+    setActivePinia(createPinia())
+    const tasks = useTasksStore()
+
+    const gate = deferred<{ tasks: Task[] }>()
+    listTasks.mockReturnValueOnce(gate.promise)
+    const pending = tasks.load()
+
+    // 重排先完成：列表状态已经是新顺序。
+    const reordered = [taskFixture('b'), taskFixture('a')]
+    reorderTasks.mockResolvedValueOnce({ tasks: reordered })
+    await tasks.applyOrder(['b', 'a'])
+
+    // 旧请求的响应迟到返回：不能把重排结果盖掉。
+    gate.resolve({ tasks: [taskFixture('a'), taskFixture('b')] })
+    await pending
+
+    expect(tasks.tasks.map((task) => task.id)).toEqual(['b', 'a'])
+  })
+
+  it('强制刷新作废旧代响应，旧响应不能清除新请求的 loading', async () => {
+    setActivePinia(createPinia())
+    const tasks = useTasksStore()
+    const oldRequest = deferred<{ tasks: Task[] }>()
+    const newRequest = deferred<{ tasks: Task[] }>()
+    listTasks.mockReturnValueOnce(oldRequest.promise).mockReturnValueOnce(newRequest.promise)
+
+    const oldLoad = tasks.load()
+    const newLoad = tasks.load(true)
+    expect(listTasks).toHaveBeenCalledTimes(2)
+
+    oldRequest.resolve({ tasks: [taskFixture('old')] })
+    await oldLoad
+    expect(tasks.loading).toBe(true)
+    expect(tasks.tasks).toEqual([])
+
+    newRequest.resolve({ tasks: [taskFixture('new')] })
+    await newLoad
+    expect(tasks.tasks.map((task) => task.id)).toEqual(['new'])
+    expect(tasks.loading).toBe(false)
+  })
+
+  it('并发调用 load 只发一轮请求', async () => {
+    setActivePinia(createPinia())
+    const tasks = useTasksStore()
+    const gate = deferred<{ tasks: Task[] }>()
+    listTasks.mockReturnValueOnce(gate.promise)
+
+    const p1 = tasks.load()
+    const p2 = tasks.load()
+    expect(listTasks).toHaveBeenCalledTimes(1)
+
+    gate.resolve({ tasks: [taskFixture('a')] })
+    await Promise.all([p1, p2])
+    expect(tasks.tasks.map((task) => task.id)).toEqual(['a'])
+  })
+})
+
+afterEach(() => {
+  document.body.innerHTML = ''
+})

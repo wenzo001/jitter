@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-11-27 · v2.1.21 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-11-29 · v2.1.21 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -14,7 +14,7 @@ Jitter 是一个常驻本机的定时 HTTP 请求工具：粘 curl → 定时间
 早期那条 Bun/TypeScript 后端（根目录 `src/`、`bun.lock`、`tsconfig.json`、`ecosystem.config.cjs`）已**彻底删除**，
 Dockerfile / CI / 发布流水线都走 Rust 主线。不要把它捡回来。
 
-**当前版本：v2.1.21（已发布）**，Release：<https://github.com/wenzo001/jitter/releases/tag/v2.1.21>。
+**当前版本号：v2.1.21。远程 Release 已发布的是审查前的 v2.1.21**，见 <https://github.com/wenzo001/jitter/releases/tag/v2.1.21>；本轮稳定性改造已包含在本地提交中，版本号暂未提升，最终状态见第六节 6.0.12。
 上一版 v2.1.20：<https://github.com/wenzo001/jitter/releases/tag/v2.1.20>。
 发布走 `v*` 标签，标签打在哪一版 README 里就写哪一版。
 接手第一件事：跑一遍第五节的构建与测试，确认基线是绿的，再决定要不要提交。
@@ -43,6 +43,8 @@ rust/
     main.rs             启动顺序、panic 兜底、启动失败弹窗、tracing 初始化、probe 分流
     api.rs              全部 HTTP 路由
     scheduler.rs        调度器（定时器 + 执行编排）
+    content_migration.rs 日志内容寻址迁移 worker（与备份恢复共用 RESTORE_GATE）
+    runtime.rs          单实例 runtime 握手、页面激活与标签复用
     tray.rs             Windows 托盘（macOS / Linux 为空实现）
     probe_cli.rs        `jitter probe` 子命令（只读查生产库）
 scripts/                dev-instance.ps1：起隔离开发实例
@@ -218,7 +220,24 @@ v2.1.18 第一次发 CI 时挂在 `ubuntu-latest`：`instance` 的单测断言
 > 顺带记住：**本机测试全绿 ≠ CI 会绿**。CI 里跑 `cargo test -p jitter-core`（含跨平台集成测试），
 > 改动路径、目录名、平台分支时要想一遍另外两个平台。
 
-### 4.23 Windows 发布版是 GUI 子系统程序，probe 的输出行为和别的程序不一样
+### 4.23 内容寻址迁移必须与备份换库串行，且不能提前切读
+
+`request_versions` / `body_blobs` 是日志正文的内容寻址结构。启动与恢复换库后都会启用双写，
+由 `jitter-app/src/content_migration.rs` 分批回填、对账并切读。迁移步骤与恢复换库共用
+`RESTORE_GATE`：普通写持读锁，恢复持写锁；迁移不能在数据库被替换时进入旧连接。
+
+切读条件不是单个「对账完成」标记，而是「对账完成 + 无 pending + 无 failed」。对账或回填
+失败时继续读旧列，worker 退避重试；恢复替换数据库后会重新检查新库。对账按批次释放数据库锁，
+避免长扫描堵住正常读写。每条回填行独立事务，失败不得留下半个 version/blob。
+
+删除任务、按保留策略清理日志时会回收**仍未被任何日志引用**的 request version 和 body blob；
+共享 version/blob 必须保留。清理只在确有删除发生时执行，避免无意义扫描。
+
+**本轮仍双写完整旧正文列**，所以新表去重和 GC 不等于数据库文件已经缩小。退役旧正文列、
+物理压缩和 VACUUM 属于后续版本，不能在本轮宣称存储空间已经下降。
+
+
+### 4.24 Windows 发布版是 GUI 子系统程序，probe 的输出行为和别的程序不一样
 
 `main.rs` 顶上那行 `#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]`
 是为了双击 exe 不弹黑窗口。代价是**发布版的 `jitter.exe` 是 GUI 子系统程序**：
@@ -304,7 +323,7 @@ cd D:/fwd/code/Jitter
 
 | 共享状态 | 生产（`prod`） | 开发（`dev`） |
 | --- | --- | --- |
-| 配置 / 运行时文件 | `%APPDATA%\Jitter\` | `%APPDATA%\Jitter-dev\` |
+| 配置 / 运行时文件 | `%APPDATA%\Jitter\` | `%APPDATA%\Jitter\Jitter-dev\` |
 | 开机自启注册项 | `Startup\Jitter.cmd` | `Startup\Jitter-dev.cmd` |
 | 单实例互斥体 | `Local\JitterSingleInstance-prod` | `Local\JitterSingleInstance-dev` |
 
@@ -327,6 +346,54 @@ cd D:/fwd/code/Jitter
 ---
 
 ## 六、本轮已经做完的事（可以直接接手）
+
+### 6.0.12 稳定性闭环与最终隔离验收（未发布）
+
+- 调度执行改为进程级有界并发（默认 32）；100 个同时到期任务进入可取消队列，不因上限丢弃。最终二进制隔离验收 100/100 成功，相对计划时间 P50 7.962 秒、P95 8.056 秒，完成跨度 0.593 秒。
+- Windows 托盘关闭左键弹菜单，使用原生双击事件；runtime v2 以完整身份、nonce 与 `BroadcastChannel` 选出唯一响应标签，无响应才回退系统 opener。Playwright 双标签验证只 focus 一个标签，`openerAllowed=false`。
+- 防休眠增加 `Desired/Active/Degraded/Unsupported` 状态机；真实交流供电验证 Active→Desired。自启开发项已验证创建、隔离环境变量与删除。
+- startup task 使用 `(boot_id, task_id)` 幂等账本。Windows boot ID 不再依赖 uptime 或时间估算，改为查询 System 事件通道最新的 Event ID 6005，以 EventRecordID + SystemTime 组成身份；查询失败返回 None 并跳过启动任务，避免误判同 boot 重复执行。同 boot 内应用重启两次，启动任务日志始终为 1。
+- 修复打开页面时 `/api/quit` 被 SSE 长连接拖住的问题：关停先停止 scheduler，再关闭 SSE，Axum 优雅关闭才能返回并清理 runtime 文件。最终二进制保持 SSE 时实测 0.531 秒退出。
+- 审查修复：失败回填行可独立于游标重试，单批失败不再导致永久阻塞，对账时只计入 pending、不重复计入 mismatches；对账拆为有界批次，批次间释放全局异步数据库门；恢复换库后重置对账进度，且 generation 必须在取得恢复门后读取，避免等待期间换库沿用旧游标；关停等待已开始的有界迁移与任务状态转换，不再超时后脱离；深度对账即使存在 `verified_at` 也重算 blob，正常详情读取保留验证缓存以维持性能。
+- 审查修复：运行日志列表、分块读取和诊断健康检查使用轮次号丢弃迟到响应；刷新同一运行日志文件也会作废旧分块；页面隐藏时暂停健康轮询、恢复可见后补一轮，停止时清理监听器。独立复审确认以上三项修复无新增阻断问题。
+- 最终工作树验证：Rust 17 个测试目标共 531 项、前端 28 个文件共 205 项全绿；类型检查、前端生产构建、Windows release 构建均通过。最终二进制 100 任务验收同时确认 request version 1 份、body blob 2 份、100 条内容状态完整、SQLite `integrity_check=ok`；启动任务两次应用重启后日志始终为 1，`quick_check=ok`。
+- 最终包：`.tmp/release-v2.1.21/jitter-windows-x64.zip`（3,650,252 字节），ZIP SHA-256 `98bca44a3b3d72647543e9ed91060b6a0635d8d5220786a0bad43da238c88bf5`；`jitter.exe` 8,993,280 字节，SHA-256 `931a31030a118cddf9360553b071855fe84bca5e2570dab32b0f2f68d430e8bf`。ZIP 仅含 `jitter.exe`，解压后哈希与 release 二进制一致，sidecar 校验通过。
+- 未验证：Windows 原生托盘鼠标操作、真实 OS 重启/登录、电池供电与 Degraded 真机路径、macOS/Linux 真机行为。本轮只创建本地提交并打包，不推送、不打 tag、不发 Release。
+
+### 6.0.11 阶段 8：日志内容寻址迁移（未发布）
+
+按 `docs/superpowers/plans/2026-11-29-jitter-stability-rehearsal.md` 阶段 8 落地：
+
+- `SCHEMA_VERSION` 保持 1，纯加法迁移：新表 `request_versions`（身份哈希 UNIQUE，
+  长度前缀编码 + SHA-256 防拼接歧义）与 `body_blobs`（hash 主键、不可变，同哈希
+  不同字节直接报错、绝不覆盖）；`logs` 增加 `request_version_id`、三组
+  `*_hash/*_present`、`content_state/content_error` 列，旧正文列全部保留，
+  旧版程序仍可读写。
+- 写入：`insert_log` / `insert_log_with_content` 在同一事务里写日志行 + 版本 +
+  blob，任一失败整体回滚；双写默认关闭（`contentStorageDualWrite`）。
+- 回填：`content_backfill_batch/once` 游标持久化、可中断续跑、重入不新增身份；
+  单行事务失败标 `content_state=2`，不留下部分版本或 blob，也不拖垮整批；失败行可独立于游标重试。
+- 对账：`content_reconcile_batch/finish` 分批深校验（blob 重算哈希 + UTF-8 + 与旧列逐字节比对，
+  即使 `verified_at` 已存在也重新计算）；`pending=0 且 mismatches=0` 才置就绪标记，任何失败
+  都撤销就绪并阻止读切换。读切换会再次检查未回填/失败行，阻止并发新写入造成的竞态。
+- 读取：`get_log` 正常路径只读版本与 blob（旧正文列用 NULL 占位），复杂 JOIN
+  使用缓存语句避免每次重复准备；新结构不完整或损坏时回读旧列并逐字段合并。
+  列表仍是 slim 旧列，无 JOIN，详情逐字不变。
+- GC：删除任务、按保留策略清理日志时，只回收没有任何日志/版本引用的版本和
+  blob；共享内容不会误删。恢复数据库与迁移通过 `RESTORE_GATE` 串行，迁移批之间
+  释放全局 DB 锁，退出时先停止迁移再关闭数据库。
+- 测试：`jitter-core/tests/content_storage.rs` 12 项全绿（旧库升级、双写去重与
+  回滚、可重入回填、计数对账、双写详情一致、1000/10000 性能对照、失败行回滚与重试、
+  GC 安全、读切换竞态、新结构损坏回退、已校验 blob 深度复检）。全量 workspace 测试通过；最近一次
+  n=10000 列表 113→104ms、详情 1181→1384ms（2x + 20ms 阈值内）。
+- 本轮不做：旧正文列退役与物理压缩。当前双写仍保留完整旧列，因此本阶段建立
+  去重结构、安全迁移与 GC，但尚不减少物理存储；`LogContent.options_json` 仅预留，
+  日志行不携带请求选项，executor 不重复写入该敏感数据。开启顺序应为：双写 →
+  回填 → 对账 → 读切换 → 观察期。
+
+升级交接同时移除 ready 文件等待：旧进程持有单实例锁，successor 必须等旧进程
+退出才能启动并写 ready，父进程等待 ready 会形成循环等待。现在 spawn 成功即视为
+已交接，successor 通过 `JITTER_STARTUP_HANDOFF_MS` 有界等待实例锁。
 
 ### 6.0.10 v2.1.21：修正探针只读边界说明
 

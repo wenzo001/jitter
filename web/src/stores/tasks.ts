@@ -10,6 +10,16 @@ export const useTasksStore = defineStore('tasks', () => {
   /** 每秒推进一次，用于「执行中 · 已 x 秒」徽标。 */
   const now = ref(Date.now())
 
+  /**
+   * 竞态防护（阶段 9）：
+   * - generation：每次本地写入（重排 / 服务端身份 upsert）都推进版本号，
+   *   迟到的旧响应发现版本不一致就整包丢弃，不覆盖新状态；
+   * - inflight：并发触发的刷新合并为同一轮请求，避免互相踩踏。
+   */
+  let generation = 0
+  let loadRequest = 0
+  let inflight: Promise<void> | null = null
+
   const selectedTask = computed(
     () => tasks.value.find((task) => task.id === selectedId.value) ?? null,
   )
@@ -19,21 +29,31 @@ export const useTasksStore = defineStore('tasks', () => {
     selectedId.value = id
   }
 
-  async function load(): Promise<void> {
+  function load(force = false): Promise<void> {
+    if (inflight && !force) return inflight
+    const gen = ++generation
+    const request = ++loadRequest
     loading.value = true
-    try {
-      const data = await listTasks()
-      const next = data.tasks ?? []
-      const previous = selectedId.value
-      tasks.value = next
-      if (previous && !next.some((task) => task.id === previous)) {
-        selectedId.value = next[0]?.id ?? null
-      } else if (!previous && next.length > 0) {
-        selectedId.value = next[0].id
+    let pending!: Promise<void>
+    pending = (async () => {
+      try {
+        const data = await listTasks()
+        if (gen !== generation) return
+        const next = data.tasks ?? []
+        const previous = selectedId.value
+        tasks.value = next
+        if (previous && !next.some((task) => task.id === previous)) {
+          selectedId.value = next[0]?.id ?? null
+        } else if (!previous && next.length > 0) {
+          selectedId.value = next[0].id
+        }
+      } finally {
+        if (request === loadRequest) loading.value = false
+        if (inflight === pending) inflight = null
       }
-    } finally {
-      loading.value = false
-    }
+    })()
+    inflight = pending
+    return pending
   }
 
   function tick(): void {
@@ -43,7 +63,34 @@ export const useTasksStore = defineStore('tasks', () => {
   async function applyOrder(ids: string[]): Promise<void> {
     const data = await reorderTasks(ids)
     tasks.value = data.tasks ?? tasks.value
+    // 重排结果是新状态：作废在途的旧代响应。
+    generation += 1
+    inflight = null
   }
 
-  return { tasks, selectedId, selectedTask, loading, now, select, load, tick, applyOrder }
+  /** 保存成功后以服务端返回的身份直接更新列表（列表刷新失败时的兜底）。 */
+  function upsert(task: Task): void {
+    generation += 1
+    inflight = null
+    const index = tasks.value.findIndex((item) => item.id === task.id)
+    if (index >= 0) {
+      tasks.value = tasks.value.map((item) => (item.id === task.id ? task : item))
+    } else {
+      tasks.value = [...tasks.value, task]
+    }
+    selectedId.value = task.id
+  }
+
+  return {
+    tasks,
+    selectedId,
+    selectedTask,
+    loading,
+    now,
+    select,
+    load,
+    tick,
+    applyOrder,
+    upsert,
+  }
 })

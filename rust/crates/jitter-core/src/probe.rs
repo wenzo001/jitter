@@ -135,7 +135,9 @@ pub fn collect_report(
 /// 读全局设置（键值对）。
 pub fn read_settings(conn: &Connection) -> Result<Vec<(String, String)>, ProbeError> {
     let mut statement = conn.prepare("SELECT key, value FROM settings ORDER BY key")?;
-    let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
     Ok(rows.filter_map(|result| result.ok()).collect())
 }
 
@@ -183,10 +185,7 @@ pub fn read_tasks(conn: &Connection) -> Result<Vec<TaskSummary>, ProbeError> {
 }
 
 /// 读最近的执行记录（新的在前）。
-pub fn read_recent_logs(
-    conn: &Connection,
-    limit: i64,
-) -> Result<Vec<LogSummary>, ProbeError> {
+pub fn read_recent_logs(conn: &Connection, limit: i64) -> Result<Vec<LogSummary>, ProbeError> {
     let limit = limit.clamp(1, 500);
     let mut statement = conn.prepare(
         "SELECT l.id, l.task_id, COALESCE(t.name, ''), l.executed_at,
@@ -325,7 +324,11 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).expect("meta").len(), before);
         if let Some(before_time) = modified {
             let after_time = std::fs::metadata(&path).expect("meta").modified().ok();
-            assert_eq!(after_time, Some(before_time), "只读访问不能改动文件的修改时间");
+            assert_eq!(
+                after_time,
+                Some(before_time),
+                "只读访问不能改动文件的修改时间"
+            );
         }
     }
 

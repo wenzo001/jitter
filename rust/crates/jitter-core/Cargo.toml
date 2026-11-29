@@ -21,6 +21,7 @@ url.workspace = true
 percent-encoding.workspace = true
 base64.workspace = true
 http.workspace = true
+hyper-util = { version = "0.1.21", default-features = false, features = ["client-proxy"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # 升级检查在环境代理不可用时回退到 Windows 系统代理（注册表）。
@@ -31,6 +32,8 @@ winreg = "0.55"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_Power",
+    "Win32_System_SystemInformation",
+    "Win32_System_EventLog",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
@@ -43,4 +46,6 @@ windows-sys = { version = "0.59", features = [
 libc = "0.2"
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["hooks"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "process"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }

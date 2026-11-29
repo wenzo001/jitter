@@ -458,7 +458,7 @@ cargo build --release -p jitter-app --jobs 1
 | 共享的东西 | 生产实例（`prod`） | 开发实例（`JITTER_INSTANCE=dev`） |
 | --- | --- | --- |
 | 端口 | 3000 | 自己指定（建议 3111） |
-| 配置 / 运行时文件 | `%APPDATA%\Jitter\` | `%APPDATA%\Jitter-dev\` |
+| 配置 / 运行时文件 | `%APPDATA%\Jitter\` | `%APPDATA%\Jitter\Jitter-dev\` |
 | 开机自启注册项 | `Startup\Jitter.cmd` | `Startup\Jitter-dev.cmd` |
 | 单实例互斥体 | `JitterSingleInstance-prod` | `JitterSingleInstance-dev` |
 | 数据库 / 日志 | 由 `dbPath` 决定 | 由 `dbPath` 决定 |

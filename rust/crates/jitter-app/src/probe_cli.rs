@@ -33,7 +33,9 @@ pub fn run(args: &[String]) -> i32 {
         Ok(options) => options,
         Err(message) => {
             eprintln!("参数错误：{message}");
-            eprintln!("用法：jitter probe --db <数据库路径> [--logs <运行日志目录>] [--limit <条数>]");
+            eprintln!(
+                "用法：jitter probe --db <数据库路径> [--logs <运行日志目录>] [--limit <条数>]"
+            );
             return 2;
         }
     };
@@ -88,7 +90,10 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     .clamp(1, 500);
             }
             "--help" | "-h" => {
-                return Err("用法：jitter probe --db <数据库路径> [--logs <运行日志目录>] [--limit <条数>]".into());
+                return Err(
+                    "用法：jitter probe --db <数据库路径> [--logs <运行日志目录>] [--limit <条数>]"
+                        .into(),
+                );
             }
             other => return Err(format!("未知参数：{other}")),
         }

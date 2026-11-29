@@ -24,6 +24,24 @@ function healthOf(overrides: Partial<HealthInfo> = {}): HealthInfo {
   }
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function setVisibility(state: 'visible' | 'hidden'): void {
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    get: () => state,
+  })
+  document.dispatchEvent(new Event('visibilitychange'))
+}
+
 describe('stores/diagnostics', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
@@ -131,6 +149,54 @@ describe('stores/diagnostics', () => {
     }
   })
 
+  it('页面隐藏时暂停 health 轮询，恢复可见后只补一轮', async () => {
+    vi.useFakeTimers()
+    try {
+      getHealth.mockResolvedValue(healthOf())
+      const diagnostics = useDiagnosticsStore()
+      diagnostics.startHealthPolling(3_000)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(getHealth).toHaveBeenCalledTimes(1)
+
+      // 隐藏：不发任何 health 请求。
+      setVisibility('hidden')
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(getHealth).toHaveBeenCalledTimes(1)
+
+      // 恢复可见：立刻补一轮，而且只补这一轮。
+      setVisibility('visible')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(getHealth).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(getHealth).toHaveBeenCalledTimes(2)
+
+      diagnostics.stopHealthPolling()
+    } finally {
+      delete (document as unknown as Record<string, unknown>).visibilityState
+      vi.useRealTimers()
+    }
+  })
+
+  it('停止轮询后清理监听：可见性变化不再触发请求', async () => {
+    vi.useFakeTimers()
+    try {
+      getHealth.mockResolvedValue(healthOf())
+      const diagnostics = useDiagnosticsStore()
+      diagnostics.startHealthPolling(3_000)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(getHealth).toHaveBeenCalledTimes(1)
+
+      diagnostics.stopHealthPolling()
+      setVisibility('hidden')
+      setVisibility('visible')
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(getHealth).toHaveBeenCalledTimes(1)
+    } finally {
+      delete (document as unknown as Record<string, unknown>).visibilityState
+      vi.useRealTimers()
+    }
+  })
+
   it('轮询期间后台连续失败会切换到 down 并给出指引', async () => {
     vi.useFakeTimers()
     try {
@@ -149,5 +215,61 @@ describe('stores/diagnostics', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('连续失败次数只统计最新一轮之后的失败：旧失败不能把新成功改成 down', async () => {
+    const a = deferred<HealthInfo>()
+    const b = deferred<HealthInfo>()
+    const c = deferred<HealthInfo>()
+    getHealth
+      .mockReturnValueOnce(a.promise)
+      .mockReturnValueOnce(b.promise)
+      .mockReturnValueOnce(c.promise)
+    const diagnostics = useDiagnosticsStore()
+
+    const pa = diagnostics.checkHealth()
+    const pb = diagnostics.checkHealth()
+    const pc = diagnostics.checkHealth()
+
+    // 最新一轮先成功返回。
+    c.resolve(healthOf({ version: '3.0.0' }))
+    await pc
+    expect(diagnostics.serviceState).toBe('ok')
+    expect(diagnostics.checking).toBe(false)
+
+    // 两轮更早的在途请求随后失败：结果必须整体作废，不覆盖状态、不计数、不记异常。
+    const netError = new ApiError('连不上', 0, { kind: 'network' })
+    a.reject(netError)
+    b.reject(netError)
+    await pa
+    await pb
+
+    expect(diagnostics.serviceState).toBe('ok')
+    expect(diagnostics.health?.version).toBe('3.0.0')
+    expect(diagnostics.checking).toBe(false)
+    expect(diagnostics.entries).toHaveLength(0)
+  })
+
+  it('迟到的成功响应不覆盖更新一轮的成功结果', async () => {
+    const a = deferred<HealthInfo>()
+    const b = deferred<HealthInfo>()
+    getHealth.mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise)
+    const diagnostics = useDiagnosticsStore()
+
+    const pa = diagnostics.checkHealth()
+    const pb = diagnostics.checkHealth()
+
+    b.resolve(healthOf({ version: '2.2.0' }))
+    await pb
+    expect(diagnostics.health?.version).toBe('2.2.0')
+    expect(diagnostics.serviceState).toBe('ok')
+
+    // 旧请求带回 degraded 结果：不能覆盖最新状态。
+    a.resolve(healthOf({ version: '2.1.0', dbOk: false }))
+    await pa
+
+    expect(diagnostics.health?.version).toBe('2.2.0')
+    expect(diagnostics.serviceState).toBe('ok')
+    expect(diagnostics.checking).toBe(false)
   })
 })

@@ -1,6 +1,6 @@
 use std::fs;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use jitter_core::db::*;
 use jitter_core::types::LogKind;
@@ -84,7 +84,9 @@ fn task_with_guard(name: &str) -> NewTaskInput {
 #[test]
 fn run_on_startup_round_trips_and_defaults_off() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\app.db");
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
@@ -108,9 +110,38 @@ fn run_on_startup_round_trips_and_defaults_off() {
 }
 
 #[test]
+fn startup_runs_are_claimed_once_per_os_boot() {
+    let dir = temp_dir();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = format!("{dir}\\app.db");
+    init_db(Some(&path)).expect("init");
+    create_task(&task_input("startup-a"), "t1", 1).expect("task 1");
+    create_task(&task_input("startup-b"), "t2", 1).expect("task 2");
+    assert!(claim_startup_task("boot-a", "t1").expect("claim"));
+    assert!(!claim_startup_task("boot-a", "t1").expect("duplicate"));
+    assert!(claim_startup_task("boot-a", "t2").expect("other task"));
+    assert!(claim_startup_task("boot-b", "t1").expect("next boot"));
+    let count: i64 = with_connection(|conn| {
+        Ok(
+            conn.query_row("SELECT COUNT(*) FROM startup_task_runs", [], |row| {
+                row.get::<_, i64>(0)
+            })?,
+        )
+    })
+    .expect("count");
+    assert_eq!(count, 3);
+    cleanup(&path);
+    close_db();
+}
+
+#[test]
 fn creates_and_reads_a_task_with_notification_config() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\app.db");
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
@@ -120,10 +151,17 @@ fn creates_and_reads_a_task_with_notification_config() {
     assert_eq!(task.id, "t1");
     assert_eq!(task.status, "active");
     assert_eq!(task.notify_enabled, 1);
-    assert_eq!(task.notify_url.as_deref(), Some("https://notify.example/ping"));
+    assert_eq!(
+        task.notify_url.as_deref(),
+        Some("https://notify.example/ping")
+    );
     assert_eq!(task.notify_method.as_deref(), Some("POST"));
     assert_eq!(task.expect_status, Some(200));
-    assert!(task.request_headers.as_deref().unwrap_or("").contains("X-Test"));
+    assert!(task
+        .request_headers
+        .as_deref()
+        .unwrap_or("")
+        .contains("X-Test"));
 
     let loaded = get_task("t1").expect("read").expect("exists");
     assert_eq!(loaded.name, "notify me");
@@ -134,7 +172,9 @@ fn creates_and_reads_a_task_with_notification_config() {
 #[test]
 fn guard_is_only_enabled_with_a_real_condition() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\app.db");
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
@@ -159,7 +199,9 @@ fn guard_is_only_enabled_with_a_real_condition() {
 #[test]
 fn network_condition_round_trips() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\app.db");
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
@@ -180,7 +222,10 @@ fn network_condition_round_trips() {
         .expect("update")
         .expect("exists");
     assert_eq!(updated.precheck_require_network, 0);
-    assert_eq!(updated.precheck_enabled, 0, "没有其它条件时执行条件随之关闭");
+    assert_eq!(
+        updated.precheck_enabled, 0,
+        "没有其它条件时执行条件随之关闭"
+    );
 
     cleanup(&path);
     close_db();
@@ -189,7 +234,9 @@ fn network_condition_round_trips() {
 #[test]
 fn update_task_config_preserves_scheduling_state() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\app.db");
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
@@ -198,7 +245,9 @@ fn update_task_config_preserves_scheduling_state() {
 
     let mut input = task_input("after");
     input.request.url = "https://example.com/after".to_string();
-    let updated = update_task_config("t1", &input, 3000).expect("update").expect("exists");
+    let updated = update_task_config("t1", &input, 3000)
+        .expect("update")
+        .expect("exists");
     assert_eq!(updated.name, "after");
     assert_eq!(updated.request_url, "https://example.com/after");
     assert_eq!(updated.next_run_at, Some(5000), "调度状态不被配置更新覆盖");
@@ -209,9 +258,41 @@ fn update_task_config_preserves_scheduling_state() {
 }
 
 #[test]
+fn next_run_update_rejects_a_stale_plan() {
+    let dir = temp_dir();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = format!("{dir}\\app.db");
+    let _ = fs::remove_file(&path);
+    init_db(Some(&path)).expect("init");
+    create_task(&task_input("conditional-plan"), "t1", 1000).expect("create");
+    update_task_next_run("t1", Some(5000), 2000).expect("seed plan");
+
+    assert!(update_task_next_run_if("t1", Some(5000), Some(6000), 3000).expect("new plan"));
+    assert!(!update_task_next_run_if("t1", Some(5000), Some(7000), 4000).expect("stale plan"));
+    assert_eq!(
+        get_task("t1").expect("read").expect("task").next_run_at,
+        Some(6000)
+    );
+
+    update_task_next_run("t1", None, 5000).expect("clear plan");
+    assert!(update_task_next_run_if("t1", None, Some(8000), 6000).expect("initial plan"));
+    assert!(!update_task_next_run_if("t1", None, None, 7000).expect("stale clear"));
+    assert_eq!(
+        get_task("t1").expect("read").expect("task").next_run_at,
+        Some(8000)
+    );
+    cleanup(&path);
+    close_db();
+}
+
+#[test]
 fn delete_task_removes_all_related_rows() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\app.db");
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
@@ -236,7 +317,9 @@ fn delete_task_removes_all_related_rows() {
 #[test]
 fn log_summaries_paging_and_since_window() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\app.db");
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
@@ -255,7 +338,10 @@ fn log_summaries_paging_and_since_window() {
     let first_page = list_log_summaries("t1", 3, None, None, LogOutcome::All).expect("page");
     assert_eq!(first_page.len(), 3);
     assert_eq!(first_page[0].executed_at, 11000);
-    assert!(first_page[0].request_url.is_none(), "测试没写 url，轻量行如实返回 None");
+    assert!(
+        first_page[0].request_url.is_none(),
+        "测试没写 url，轻量行如实返回 None"
+    );
 
     let cursor = LogCursor {
         executed_at: first_page[2].executed_at,
@@ -265,8 +351,7 @@ fn log_summaries_paging_and_since_window() {
         list_log_summaries("t1", 3, Some(cursor), None, LogOutcome::All).expect("page");
     assert_eq!(second_page[0].executed_at, 8000);
 
-    let recent =
-        list_log_summaries("t1", 100, None, Some(7000), LogOutcome::All).expect("page");
+    let recent = list_log_summaries("t1", 100, None, Some(7000), LogOutcome::All).expect("page");
     assert_eq!(recent.len(), 5);
     assert_eq!(recent[0].executed_at, 11000);
 
@@ -284,8 +369,13 @@ fn log_outcome_filter_selects_by_result() {
     // 用户每分钟跑一次、只有半夜那一小时真执行，
     // 大量跳过记录会把成功记录挤到列表后面，翻页才能看到——那就不好用了。
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let path = std::path::Path::new(&dir).join("app.db").to_string_lossy().to_string();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = std::path::Path::new(&dir)
+        .join("app.db")
+        .to_string_lossy()
+        .to_string();
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
     create_task(&task_input("outcome"), "t1", 1000).expect("create");
@@ -354,7 +444,10 @@ fn log_outcome_filter_selects_by_result() {
     assert_eq!(skipped[0].executed_at, 4000);
 
     // 计数是「全部匹配」，不含翻页游标。
-    assert_eq!(count_log_summaries("t1", None, LogOutcome::All).expect("count"), 4);
+    assert_eq!(
+        count_log_summaries("t1", None, LogOutcome::All).expect("count"),
+        4
+    );
     assert_eq!(
         count_log_summaries("t1", None, LogOutcome::Success).expect("count"),
         1
@@ -378,14 +471,8 @@ fn log_outcome_filter_selects_by_result() {
         executed_at: skipped[0].executed_at,
         id: skipped[0].id,
     };
-    let older = list_log_summaries(
-        "t1",
-        10,
-        Some(cursor),
-        None,
-        LogOutcome::Skipped,
-    )
-    .expect("older");
+    let older =
+        list_log_summaries("t1", 10, Some(cursor), None, LogOutcome::Skipped).expect("older");
     assert_eq!(older.len(), 1);
     assert_eq!(older[0].executed_at, 3000);
 
@@ -407,9 +494,14 @@ fn log_outcome_parse_rejects_unknown_values() {
 fn logs_are_ordered_newest_first() {
     // 界面上的执行记录必须「最新在最上面」，这条测试锁住这个顺序。
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     // 用 Path 拼路径（不要手写反斜杠），Linux 上才是一般的子目录。
-    let path = std::path::Path::new(&dir).join("app.db").to_string_lossy().to_string();
+    let path = std::path::Path::new(&dir)
+        .join("app.db")
+        .to_string_lossy()
+        .to_string();
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
     create_task(&task_input("ordered"), "t1", 1000).expect("create");
@@ -473,13 +565,18 @@ fn quote_identifier_escapes_embedded_quotes() {
     // 表名会被拼进 SQL，标识符里的双引号必须翻倍，否则语句会被破坏。
     assert_eq!(quote_identifier("tasks"), "\"tasks\"");
     assert_eq!(quote_identifier("a\"b"), "\"a\"\"b\"");
-    assert_eq!(quote_identifier("\"; DROP TABLE tasks; --"), "\"\"\"; DROP TABLE tasks; --\"");
+    assert_eq!(
+        quote_identifier("\"; DROP TABLE tasks; --"),
+        "\"\"\"; DROP TABLE tasks; --\""
+    );
 }
 
 #[test]
 fn retention_prunes_by_age_and_per_task_count() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\app.db");
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
@@ -508,10 +605,133 @@ fn retention_prunes_by_age_and_per_task_count() {
     close_db();
 }
 
+#[tokio::test]
+async fn cancelling_blocking_future_keeps_the_database_gate_until_the_closure_exits() {
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let (finished_tx, mut finished_rx) = oneshot::channel();
+    let first = tokio::spawn(jitter_core::db::blocking(move || {
+        started_tx.send(()).expect("signal first closure");
+        release_rx.blocking_recv().expect("release first closure");
+        finished_tx.send(()).expect("signal first closure exit");
+        Ok(())
+    }));
+    tokio::time::timeout(Duration::from_secs(2), started_rx)
+        .await
+        .expect("first closure start timeout")
+        .expect("first closure started");
+    first.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(1), first)
+        .await
+        .expect("cancelled future exit timeout");
+
+    let (second_started_tx, mut second_started_rx) = oneshot::channel();
+    let mut second = tokio::spawn(jitter_core::db::blocking(move || {
+        second_started_tx.send(()).expect("signal second closure");
+        Ok(())
+    }));
+    let started_early = tokio::time::timeout(Duration::from_millis(100), &mut second)
+        .await
+        .is_ok();
+    release_tx.send(()).expect("release first closure");
+    if !started_early {
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut second)
+            .await
+            .expect("second closure after release")
+            .expect("second closure");
+    }
+    assert!(
+        !started_early && second_started_rx.try_recv().is_ok(),
+        "外层 future 取消后，第二个数据库闭包仍抢在第一个闭包前开始了"
+    );
+    assert!(finished_rx.try_recv().is_ok(), "第一个闭包应继续执行到结束");
+}
+
 #[test]
-fn cleanup_logs_vacuums_and_reports() {
+fn opening_a_legacy_database_enables_incremental_vacuum_without_losing_rows() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = format!("{dir}\\app.db");
+    let _ = fs::remove_file(&path);
+    {
+        let conn = rusqlite::Connection::open(&path).expect("create legacy database");
+        conn.execute_batch(
+            "CREATE TABLE legacy_marker (value TEXT NOT NULL);
+             INSERT INTO legacy_marker VALUES ('keep me');
+             PRAGMA auto_vacuum = NONE;",
+        )
+        .expect("seed legacy database");
+        assert_eq!(
+            conn.query_row("PRAGMA auto_vacuum", [], |row| row.get::<_, i64>(0))
+                .expect("read legacy mode"),
+            0
+        );
+    }
+
+    init_db(Some(&path)).expect("open legacy database");
+
+    assert_eq!(get_auto_vacuum_mode().expect("read migrated mode"), 2);
+    let marker: String = rusqlite::Connection::open(&path)
+        .expect("read migrated database")
+        .query_row("SELECT value FROM legacy_marker", [], |row| row.get(0))
+        .expect("legacy row survived migration");
+    assert_eq!(marker, "keep me");
+    cleanup(&path);
+    close_db();
+}
+
+#[test]
+fn legacy_auto_vacuum_migration_reclaims_existing_free_pages() {
+    let dir = temp_dir();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = std::path::PathBuf::from(&dir).join("app.db");
+    {
+        let conn = rusqlite::Connection::open(&path).expect("create legacy database");
+        conn.execute_batch("PRAGMA auto_vacuum = NONE; PRAGMA journal_mode = DELETE;")
+            .expect("legacy mode");
+        conn.execute_batch("CREATE TABLE bulky (payload BLOB NOT NULL);")
+            .expect("create bulky table");
+        for _ in 0..1500 {
+            conn.execute(
+                "INSERT INTO bulky (payload) VALUES (?1)",
+                rusqlite::params![vec![7u8; 8192]],
+            )
+            .expect("seed free pages");
+        }
+        conn.execute_batch("DELETE FROM bulky;")
+            .expect("free pages");
+    }
+    let before = fs::metadata(&path).expect("legacy size").len();
+
+    init_db(path.to_str()).expect("migrate legacy database");
+
+    let after = fs::metadata(&path).expect("migrated size").len();
+    assert!(
+        after < before / 2,
+        "旧库空闲页应随迁移回收：before={before}, after={after}"
+    );
+    cleanup(path.to_str().expect("database path"));
+    close_db();
+}
+
+#[test]
+fn cleanup_logs_checkpoints_without_full_vacuum() {
+    use rusqlite::hooks::{AuthAction, Authorization};
+
+    let dir = temp_dir();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\app.db");
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
@@ -524,10 +744,53 @@ fn cleanup_logs_vacuums_and_reports() {
         })
         .expect("log");
     }
+    let vacuum_attaches = Arc::new(AtomicUsize::new(0));
+    let checkpoints = Arc::new(AtomicUsize::new(0));
+    let incremental_vacuums = Arc::new(AtomicUsize::new(0));
+    let observed_attaches = vacuum_attaches.clone();
+    let observed_checkpoints = checkpoints.clone();
+    let observed_incremental = incremental_vacuums.clone();
+    with_connection(|conn| {
+        conn.authorizer(Some(
+            move |context: rusqlite::hooks::AuthContext<'_>| match context.action {
+                AuthAction::Attach { .. } => {
+                    observed_attaches.fetch_add(1, Ordering::SeqCst);
+                    Authorization::Deny
+                }
+                AuthAction::Pragma { pragma_name, .. } => {
+                    if pragma_name.eq_ignore_ascii_case("wal_checkpoint") {
+                        observed_checkpoints.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if pragma_name.eq_ignore_ascii_case("incremental_vacuum") {
+                        observed_incremental.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Authorization::Allow
+                }
+                _ => Authorization::Allow,
+            },
+        ));
+        Ok(())
+    })
+    .expect("install authorizer");
+
     let outcome = cleanup_logs(Some(1003), None).expect("cleanup");
     assert_eq!(outcome.deleted, 3);
     assert_eq!(outcome.remaining, 2);
     assert_eq!(outcome.cutoff, Some(1003));
+    assert_eq!(
+        vacuum_attaches.load(Ordering::SeqCst),
+        0,
+        "清理仍尝试完整 VACUUM"
+    );
+    assert_eq!(outcome.vacuum_error, None);
+    assert!(
+        checkpoints.load(Ordering::SeqCst) >= 2,
+        "删除后应截断 WAL，并再次确认 checkpoint"
+    );
+    assert!(
+        incremental_vacuums.load(Ordering::SeqCst) > 0,
+        "增量 auto-vacuum 模式必须实际执行分页回收"
+    );
 
     let all = cleanup_logs(None, None).expect("cleanup all");
     assert_eq!(all.deleted, 2);
@@ -540,7 +803,9 @@ fn cleanup_logs_vacuums_and_reports() {
 #[test]
 fn cleanup_logs_can_target_a_single_task() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\app.db");
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
@@ -565,7 +830,11 @@ fn cleanup_logs_can_target_a_single_task() {
     assert_eq!(outcome.deleted, 3);
     assert_eq!(outcome.remaining, 0, "剩余按这个任务算");
     assert_eq!(list_logs("t1", 100, None).expect("list").len(), 0);
-    assert_eq!(list_logs("t2", 100, None).expect("list").len(), 3, "别的任务不受影响");
+    assert_eq!(
+        list_logs("t2", 100, None).expect("list").len(),
+        3,
+        "别的任务不受影响"
+    );
     cleanup(&path);
     close_db();
 }
@@ -574,7 +843,9 @@ fn cleanup_logs_can_target_a_single_task() {
 #[test]
 fn prune_logs_respects_per_task_retention() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\app.db");
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
@@ -603,8 +874,16 @@ fn prune_logs_respects_per_task_retention() {
 
     // 全局保留 10 天：t2 跟着删，t1 自己设了 30 天所以留着。
     prune_logs(now, 10, 0).expect("prune");
-    assert_eq!(list_logs("t1", 100, None).expect("list").len(), 2, "任务级保留更久");
-    assert_eq!(list_logs("t2", 100, None).expect("list").len(), 0, "跟随全局被清理");
+    assert_eq!(
+        list_logs("t1", 100, None).expect("list").len(),
+        2,
+        "任务级保留更久"
+    );
+    assert_eq!(
+        list_logs("t2", 100, None).expect("list").len(),
+        0,
+        "跟随全局被清理"
+    );
     cleanup(&path);
     close_db();
 }
@@ -612,7 +891,9 @@ fn prune_logs_respects_per_task_retention() {
 #[test]
 fn settings_override_the_config_default() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\app.db");
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
@@ -620,7 +901,11 @@ fn settings_override_the_config_default() {
     set_setting(LOG_RETENTION_SETTING, Some("90")).expect("save");
     assert_eq!(get_effective_retention_days(30).expect("value"), 90);
     set_setting(LOG_RETENTION_SETTING, Some("9999")).expect("save");
-    assert_eq!(get_effective_retention_days(30).expect("value"), 30, "超范围值回落到默认");
+    assert_eq!(
+        get_effective_retention_days(30).expect("value"),
+        30,
+        "超范围值回落到默认"
+    );
     set_setting(LOG_RETENTION_SETTING, None).expect("clear");
     assert_eq!(get_effective_retention_days(30).expect("value"), 30);
     cleanup(&path);
@@ -630,7 +915,9 @@ fn settings_override_the_config_default() {
 #[test]
 fn test_runs_keep_the_newest_per_task() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\app.db");
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
@@ -653,7 +940,9 @@ fn test_runs_keep_the_newest_per_task() {
 #[test]
 fn sort_order_and_reordering() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\app.db");
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
@@ -673,7 +962,9 @@ fn sort_order_and_reordering() {
 #[test]
 fn migrations_repair_legacy_rows() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\legacy.db");
     let _ = fs::remove_file(&path);
     // 手工建一个"旧版"库：缺 schedule_kind / sort_order / paused_from 等新列。
@@ -723,7 +1014,9 @@ fn migrations_repair_legacy_rows() {
 #[test]
 fn legacy_pause_and_cron_rows_are_backfilled() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\legacy2.db");
     let _ = fs::remove_file(&path);
     {
@@ -766,7 +1059,9 @@ fn legacy_pause_and_cron_rows_are_backfilled() {
 #[test]
 fn run_totals_count_successes() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\app.db");
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
@@ -802,7 +1097,9 @@ fn run_totals_count_successes() {
 #[test]
 fn database_browser_lists_tables_and_rows() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = format!("{dir}\\app.db");
     let _ = fs::remove_file(&path);
     init_db(Some(&path)).expect("init");
@@ -823,14 +1120,20 @@ fn database_browser_lists_tables_and_rows() {
         !names.iter().any(|name| name.starts_with("sqlite_")),
         "内部表不应出现：{names:?}"
     );
-    let tasks_table = tables.iter().find(|table| table.name == "tasks").expect("tasks");
+    let tasks_table = tables
+        .iter()
+        .find(|table| table.name == "tasks")
+        .expect("tasks");
     assert_eq!(tasks_table.row_count, 1);
     assert!(tasks_table.columns.iter().any(|column| column.name == "id"));
 
     let rows = list_database_rows("tasks", 10, 0).expect("rows");
     assert_eq!(rows.total, 1);
     assert_eq!(rows.rows.len(), 1);
-    assert_eq!(rows.rows[0].get("id").and_then(|value| value.as_str()), Some("t1"));
+    assert_eq!(
+        rows.rows[0].get("id").and_then(|value| value.as_str()),
+        Some("t1")
+    );
 
     // 分页：偏移后没有更多行。
     let page = list_database_rows("tasks", 1, 1).expect("page");
@@ -847,11 +1150,19 @@ fn database_browser_lists_tables_and_rows() {
 #[test]
 fn new_databases_verify_tls_and_record_the_schema_version() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let path = std::path::Path::new(&dir).join("app.db").to_string_lossy().to_string();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = std::path::Path::new(&dir)
+        .join("app.db")
+        .to_string_lossy()
+        .to_string();
     init_db(Some(&path)).expect("init");
 
-    assert_eq!(get_schema_version().expect("schema version"), SCHEMA_VERSION);
+    assert_eq!(
+        get_schema_version().expect("schema version"),
+        SCHEMA_VERSION
+    );
     assert!(!get_skip_tls_verify(), "新安装默认验证 TLS 证书");
     create_task(&task_input("new tls"), "t1", 1000).expect("create");
 
@@ -860,8 +1171,12 @@ fn new_databases_verify_tls_and_record_the_schema_version() {
     assert!(!get_skip_tls_verify(), "新库重开后仍必须验证 TLS 证书");
     let task = get_task("t1").expect("read").expect("exists");
     let options: serde_json::Value =
-        serde_json::from_str(task.request_options.as_deref().expect("options")).expect("options json");
-    assert!(options.get("insecure").is_none(), "新库任务不能被注入 insecure=true");
+        serde_json::from_str(task.request_options.as_deref().expect("options"))
+            .expect("options json");
+    assert!(
+        options.get("insecure").is_none(),
+        "新库任务不能被注入 insecure=true"
+    );
 
     cleanup(&path);
     close_db();
@@ -870,8 +1185,13 @@ fn new_databases_verify_tls_and_record_the_schema_version() {
 #[test]
 fn upgrading_a_legacy_database_preserves_its_tls_behavior() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let path = std::path::Path::new(&dir).join("app.db").to_string_lossy().to_string();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = std::path::Path::new(&dir)
+        .join("app.db")
+        .to_string_lossy()
+        .to_string();
     init_db(Some(&path)).expect("init");
     create_task(&task_input("legacy tls"), "t1", 1000).expect("create");
     close_db();
@@ -903,7 +1223,10 @@ fn upgrading_a_legacy_database_preserves_its_tls_behavior() {
         serde_json::from_str(task.notify_options.as_deref().expect("notify options"))
             .expect("notify options json");
     assert_eq!(notify.get("insecure"), Some(&serde_json::json!(true)));
-    assert_eq!(get_schema_version().expect("schema version"), SCHEMA_VERSION);
+    assert_eq!(
+        get_schema_version().expect("schema version"),
+        SCHEMA_VERSION
+    );
 
     cleanup(&path);
     close_db();
@@ -912,8 +1235,13 @@ fn upgrading_a_legacy_database_preserves_its_tls_behavior() {
 #[test]
 fn upgrading_a_legacy_database_skips_non_object_option_json() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let path = std::path::Path::new(&dir).join("app.db").to_string_lossy().to_string();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = std::path::Path::new(&dir)
+        .join("app.db")
+        .to_string_lossy()
+        .to_string();
     init_db(Some(&path)).expect("init");
     create_task(&task_input("legacy scalar options"), "t1", 1000).expect("create");
     close_db();
@@ -943,8 +1271,13 @@ fn upgrading_a_legacy_database_skips_non_object_option_json() {
 #[test]
 fn a_newer_database_is_rejected_without_being_migrated() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let path = std::path::Path::new(&dir).join("app.db").to_string_lossy().to_string();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = std::path::Path::new(&dir)
+        .join("app.db")
+        .to_string_lossy()
+        .to_string();
     init_db(Some(&path)).expect("init");
     close_db();
     {
@@ -954,7 +1287,10 @@ fn a_newer_database_is_rejected_without_being_migrated() {
     }
 
     let error = init_db(Some(&path)).expect_err("newer schema must be rejected");
-    assert!(error.0.contains("版本"), "错误应说明数据库版本不兼容：{error}");
+    assert!(
+        error.0.contains("版本"),
+        "错误应说明数据库版本不兼容：{error}"
+    );
     let conn = rusqlite::Connection::open(&path).expect("inspect");
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -968,8 +1304,13 @@ fn a_newer_database_is_rejected_without_being_migrated() {
 #[test]
 fn a_failed_migration_rolls_back_added_columns() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let path = std::path::Path::new(&dir).join("app.db").to_string_lossy().to_string();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = std::path::Path::new(&dir)
+        .join("app.db")
+        .to_string_lossy()
+        .to_string();
     init_db(Some(&path)).expect("init");
     create_task(&task_input("rollback"), "t1", 1000).expect("create");
     close_db();
@@ -1007,8 +1348,13 @@ fn a_failed_migration_rolls_back_added_columns() {
 #[test]
 fn copied_tasks_can_be_created_stopped() {
     let dir = temp_dir();
-    let _db_guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let path = std::path::Path::new(&dir).join("app.db").to_string_lossy().to_string();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = std::path::Path::new(&dir)
+        .join("app.db")
+        .to_string_lossy()
+        .to_string();
     init_db(Some(&path)).expect("init");
     let mut input = task_input("copy");
     input.status = Some("stopped".to_string());

@@ -5,17 +5,19 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod api;
+mod content_migration;
 mod probe_cli;
+mod runtime;
 mod scheduler;
 mod tray;
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
+use tracing_subscriber::EnvFilter;
 
 pub static ACTUAL_PORT: AtomicU16 = AtomicU16::new(0);
 
@@ -122,10 +124,11 @@ fn show_fatal_dialog(log_dir: &std::path::Path, message: &str) {
          3) 端口是否被其它程序占用\n\n\
          完整日志见：{}",
         jitter_core::config::get_active_config().db_path,
-        log_dir.join(jitter_core::logging::file_name_for(
-            &jitter_core::logging::today_stamp(now_ms()),
-        ))
-        .display()
+        log_dir
+            .join(jitter_core::logging::file_name_for(
+                &jitter_core::logging::today_stamp(now_ms()),
+            ))
+            .display()
     );
     #[cfg(windows)]
     {
@@ -133,7 +136,10 @@ fn show_fatal_dialog(log_dir: &std::path::Path, message: &str) {
             MessageBoxW, MB_ICONERROR, MB_OK, MB_TOPMOST,
         };
         let wide: Vec<u16> = hint.encode_utf16().chain(std::iter::once(0)).collect();
-        let title: Vec<u16> = "Jitter 启动失败".encode_utf16().chain(std::iter::once(0)).collect();
+        let title: Vec<u16> = "Jitter 启动失败"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),
@@ -155,7 +161,6 @@ fn now_ms() -> i64 {
         .map(|value| value.as_millis() as i64)
         .unwrap_or(0)
 }
-
 
 /// 删除一天前的 `jitter-update-*` 临时目录（尽力而为，失败忽略）。
 fn cleanup_stale_update_dirs() {
@@ -182,70 +187,79 @@ fn cleanup_stale_update_dirs() {
 }
 
 // ---------------------------------------------------------------------------
-// 单实例：重复启动只会打开已有实例的页面，绝不再起第二个调度器。
+// 单实例：重复启动只会唤醒已有实例的页面，绝不再起第二个调度器。
 // ---------------------------------------------------------------------------
 
-/// 实际监听端口写在配置目录，供重复启动/工具发现。
-fn runtime_file_path() -> std::path::PathBuf {
-    jitter_core::system::get_config_dir().join("jitter.runtime.json")
+/// 启动时写 runtime v2 身份文件（原子替换）并发布进程内身份，
+/// 供第二实例 / 托盘 / 页面激活协议核对。
+fn write_runtime_file(port: u16, db_path: &str) {
+    runtime::publish_runtime_file(port, db_path);
 }
 
-fn write_runtime_file(port: u16) {
-    let path = runtime_file_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let payload = serde_json::json!({
-        "port": port,
-        "pid": std::process::id(),
-    })
-    .to_string();
-    if let Err(error) = std::fs::write(&path, payload) {
-        tracing::warn!("写运行时端口文件失败: {error}");
-    }
-}
-
+/// 退出时删除 runtime 文件；身份（nonce/pid/startTime）不符就不动它。
 fn remove_runtime_file() {
-    let _ = std::fs::remove_file(runtime_file_path());
+    match runtime::remove_published_runtime_file() {
+        runtime::RemoveOutcome::Removed | runtime::RemoveOutcome::Missing => {}
+        other => tracing::warn!("runtime 文件未删除（身份校验）: {other:?}"),
+    }
 }
 
-fn read_runtime_port() -> u16 {
-    std::fs::read_to_string(runtime_file_path())
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|value| value.get("port").and_then(|port| port.as_u64()))
-        .map(|port| port as u16)
-        .unwrap_or(3000)
-}
-
-/// 打开已运行实例的页面（用它的实际端口）。
+/// 唤醒已运行实例：读 runtime → 健康 + 完整身份核对 → activate，
+/// 只有没有任何页面 ack 时才回退 OS opener。绝不按默认端口猜测。
 fn open_existing_instance() {
-    let port = read_runtime_port();
-    let url = format!("http://127.0.0.1:{port}");
+    runtime::handoff_to_existing_instance(open_url);
+}
+
+/// OS 层打开 URL（唯一的 opener 出口）。
+fn open_url(url: &str) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("cmd")
-            .args(["/c", "start", "", &url])
+            .args(["/c", "start", "", url])
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .spawn();
     }
     #[cfg(not(windows))]
     {
-        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-        let _ = std::process::Command::new(opener).arg(&url).spawn();
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let _ = std::process::Command::new(opener).arg(url).spawn();
     }
 }
+
+/// 第二实例的交接：handoff 走阻塞 HTTP，挪到 blocking 线程并给总预算。
+async fn handoff_to_existing_instance() {
+    let _ = tokio::time::timeout(
+        Duration::from_millis(ACK_HANDOFF_BUDGET_MS),
+        tokio::task::spawn_blocking(open_existing_instance),
+    )
+    .await;
+}
+
+const ACK_HANDOFF_BUDGET_MS: u64 = 4_000;
 
 /// 抢一个命名互斥体；返回 false 表示已有实例在运行。
 ///
 /// 互斥体名**按实例区分**（`Local\JitterSingleInstance-prod` / `-dev`），
-/// 所以不同实例各自互斥、实例之间互不干扰。
+/// 所以不同实例各自互斥、实例之间互不干扰。当前实例 mutex 的命名与
+/// 创建方式逐字节保持不变；这里额外只读探测旧版（未分实例）二进制的
+/// `Local\JitterSingleInstance`：旧句柄命中说明还有一个旧调度器在跑，
+/// 必须让位，否则新旧各起一套任务。
 #[cfg(windows)]
 fn acquire_single_instance() -> std::io::Result<bool> {
+    // 旧 mutex 只探测、不创建、不持有（OpenMutexW 命中即关闭）。
+    let legacy_hit = runtime::legacy_mutex_held();
     #[link(name = "kernel32")]
     extern "system" {
-        fn CreateMutexW(attributes: *const std::ffi::c_void, initial_owner: i32, name: *const u16) -> isize;
+        fn CreateMutexW(
+            attributes: *const std::ffi::c_void,
+            initial_owner: i32,
+            name: *const u16,
+        ) -> isize;
         fn GetLastError() -> u32;
     }
     let mut name: Vec<u16> = jitter_core::instance::single_instance_mutex_name()
@@ -254,7 +268,9 @@ fn acquire_single_instance() -> std::io::Result<bool> {
     name.push(0);
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     let last_error = unsafe { GetLastError() };
-    if !mutex_creation_succeeded(handle, last_error)? {
+    let fresh = mutex_creation_succeeded(handle, last_error)?;
+    let current_hit = !fresh;
+    if runtime::mutex_indicates_existing(legacy_hit, current_hit) {
         return Ok(false);
     }
     // 句柄故意不关闭：互斥体要活到进程结束。
@@ -274,7 +290,31 @@ fn mutex_creation_succeeded(handle: isize, last_error: u32) -> std::io::Result<b
 
 #[cfg(not(windows))]
 fn acquire_single_instance(db_path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
-    jitter_core::instance::acquire_file_lock(&db_path.to_path_buf(), &jitter_core::instance::instance_name())
+    jitter_core::instance::acquire_file_lock(
+        &db_path.to_path_buf(),
+        &jitter_core::instance::instance_name(),
+    )
+}
+
+async fn acquire_instance_with_retry<F, Fut>(
+    handoff_ms: u64,
+    mut acquire: F,
+) -> std::io::Result<bool>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<bool>>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(handoff_ms);
+    loop {
+        if acquire().await? {
+            return Ok(true);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+    }
 }
 
 /// 读取指定路径的配置文件。
@@ -335,9 +375,7 @@ fn main() {
         // 配置坏了不能让程序起不来，但必须让用户看见：健康检查会把它回报给界面，
         // 顶部会弹出「后台降级」横幅告诉他去修配置文件。
         tracing::error!("{error}（已用默认配置继续启动）");
-        crate::api::set_startup_error(&format!(
-            "{error}（已用默认配置继续启动，请检查配置文件）"
-        ));
+        crate::api::set_startup_error(&format!("{error}（已用默认配置继续启动，请检查配置文件）"));
     }
 
     // 本地小工具：2 个工作线程足够（HTTP 轮询 + 定时器），
@@ -356,14 +394,11 @@ fn main() {
 }
 
 async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
-    // 升级/重启后新进程的启动延迟：等旧进程退出，释放端口与单实例锁。
-    let delay = std::env::var("JITTER_STARTUP_DELAY_MS")
+    // 升级/重启交接预算：等旧进程退出，释放端口与单实例锁。
+    let handoff_ms = std::env::var(jitter_core::updater::STARTUP_HANDOFF_ENV)
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(0);
-    if delay > 0 {
-        tokio::time::sleep(Duration::from_millis(delay.min(10_000))).await;
-    }
 
     // 清理上次升级遗留的 .old（旧进程已退出，文件锁已释放）。
     if let Some(exe) = jitter_core::system::get_binary_path() {
@@ -381,11 +416,21 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
     let db_path = config.db_path.clone();
     #[cfg(not(windows))]
     let _unix_instance_lock = if !allow_multi {
-        match acquire_single_instance(std::path::Path::new(&db_path)) {
-            Ok(Some(lock)) => Some(lock),
-            Ok(None) => {
-                tracing::info!("检测到已有 Jitter 实例，打开它的界面后退出");
-                open_existing_instance();
+        let mut locked_file = None;
+        let mut acquire = || -> std::io::Result<bool> {
+            match acquire_single_instance(std::path::Path::new(&db_path))? {
+                Some(lock) => {
+                    locked_file = Some(lock);
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        };
+        match acquire_instance_with_retry(handoff_ms, || std::future::ready(acquire())).await {
+            Ok(true) => locked_file,
+            Ok(false) => {
+                tracing::info!("检测到已有 Jitter 实例，激活它的界面后退出");
+                handoff_to_existing_instance().await;
                 std::process::exit(0);
             }
             Err(error) => {
@@ -397,11 +442,15 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
     };
     #[cfg(windows)]
     if !allow_multi {
-        match acquire_single_instance() {
+        match acquire_instance_with_retry(handoff_ms, || {
+            std::future::ready(acquire_single_instance())
+        })
+        .await
+        {
             Ok(true) => {}
             Ok(false) => {
-                tracing::info!("检测到已有 Jitter 实例，打开它的界面后退出");
-                open_existing_instance();
+                tracing::info!("检测到已有 Jitter 实例，激活它的界面后退出");
+                handoff_to_existing_instance().await;
                 std::process::exit(0);
             }
             Err(error) => {
@@ -411,15 +460,22 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
     }
 
     // 数据库。
-    jitter_core::db::init_db(Some(&db_path))?;
+    let init_path = db_path.clone();
+    jitter_core::db::blocking(move || jitter_core::db::init_db(Some(&init_path))).await?;
+    content_migration::enable_content_storage_writes().await?;
     tracing::info!("数据库: {db_path}");
     tracing::info!(
         "运行日志: {}",
         jitter_core::logging::log_dir(&db_path).display()
     );
+    jitter_core::holiday::warm_cache().await;
 
     // 全局设置：接通电源时防止系统休眠（默认关闭）。
-    jitter_core::host::set_prevent_sleep(jitter_core::db::get_prevent_sleep_on_ac());
+    let prevent_sleep_on_ac =
+        jitter_core::db::blocking(|| Ok(jitter_core::db::get_prevent_sleep_on_ac()))
+            .await
+            .unwrap_or(false);
+    jitter_core::host::set_prevent_sleep(prevent_sleep_on_ac);
 
     // 开机自启条目按当前程序路径重写一次：旧版本生成的 .cmd 可能在
     // 开机盘符未就绪时弹「找不到文件」，这里顺手升级成新版内容。
@@ -435,8 +491,11 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
     tracing::info!("已恢复 {recovered} 个 active 任务");
     scheduler::spawn_startup_runs();
 
+    let content_migration =
+        content_migration::ContentStorageMigration::spawn(content_migration::DEFAULT_BATCH_SIZE);
+
     // 启动时静默刷新节假日数据（去年 / 今年 / 明年；失败不做任何提示）。
-    tokio::spawn(jitter_core::holiday::refresh_years_silent());
+    scheduler::spawn_holiday_refresh();
 
     // HTTP 服务。
     let app = api::build_router();
@@ -456,7 +515,7 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
         }
     };
     ACTUAL_PORT.store(port, Ordering::SeqCst);
-    write_runtime_file(port);
+    write_runtime_file(port, &db_path);
     tracing::info!("Jitter 已启动: http://{host}:{port}");
 
     // 托盘（Windows；其它平台为空操作）。
@@ -468,9 +527,14 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
             _ = tokio::signal::ctrl_c() => {}
             _ = quit_token().cancelled() => tracing::info!("正在停止 Jitter..."),
         }
+        api::drain_task_transitions().await;
+        content_migration.stop().await;
         scheduler::stop().await;
+        runtime::shutdown_events();
     };
-    axum::serve(listener, app).with_graceful_shutdown(shutdown).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await?;
 
     // 给在途的中断执行留一点写日志的时间。
     tokio::time::sleep(Duration::from_millis(config.shutdown_grace_ms.max(0) as u64)).await;
@@ -481,6 +545,48 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_handoff_retries_until_the_instance_lock_is_released() {
+        tokio::time::pause();
+        let mut attempts = 0;
+        let acquired = acquire_instance_with_retry(15_000, || {
+            attempts += 1;
+            std::future::ready(Ok(attempts >= 3))
+        })
+        .await
+        .expect("acquire instance");
+        assert!(acquired);
+        assert_eq!(attempts, 3, "必须重试到真实获得单实例锁");
+    }
+
+    #[tokio::test]
+    async fn ordinary_duplicate_start_does_not_wait_for_the_lock() {
+        tokio::time::pause();
+        let mut attempts = 0;
+        let acquired = acquire_instance_with_retry(0, || {
+            attempts += 1;
+            std::future::ready(Ok(false))
+        })
+        .await
+        .expect("check instance");
+        assert!(!acquired);
+        assert_eq!(attempts, 1, "普通重复启动仍应立即让位");
+    }
+
+    #[tokio::test]
+    async fn startup_handoff_timeout_is_bounded() {
+        tokio::time::pause();
+        let mut attempts = 0;
+        let acquired = acquire_instance_with_retry(250, || {
+            attempts += 1;
+            std::future::ready(Ok(false))
+        })
+        .await
+        .expect("check instance");
+        assert!(!acquired);
+        assert_eq!(attempts, 4, "等待预算耗尽后必须停止重试");
+    }
 
     #[cfg(windows)]
     #[test]

@@ -574,33 +574,44 @@ async function submit() {
 
   submitting.value = true
   const wasEditing = editingId.value
+  let saved: Task | null = null
   try {
     const payload = buildPayload()
     const data = wasEditing
       ? await updateTask(wasEditing, payload)
       : await createTask(payload)
-    const task = data.task
-    app.setStatus(
-      !wasEditing
-        ? t('taskForm.created', { name: task.name })
-        : task.status === 'active'
-          ? t('taskForm.savedActive', { name: task.name })
-          : t('taskForm.savedInactive', { name: task.name }),
-      false,
-    )
-    resetForm()
-    await tasksStore.load()
-    tasksStore.select(task.id)
-    emit('saved', task)
-    emit('close')
+    saved = data.task
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     // 错误必须留在对话框里：弹窗开着的时候全局状态行既看不见也来不及读。
     submitError.value = localizeBackendMessage(message)
     app.setStatus(message, true)
+    return
   } finally {
     submitting.value = false
   }
+
+  const task = saved as Task
+  app.setStatus(
+    !wasEditing
+      ? t('taskForm.created', { name: task.name })
+      : task.status === 'active'
+        ? t('taskForm.savedActive', { name: task.name })
+        : t('taskForm.savedInactive', { name: task.name }),
+    false,
+  )
+  resetForm()
+  // 保存已经成功，列表刷新失败不能伪装成「保存失败」把用户留在表单里诱导重复创建：
+  // 用服务端返回的身份兜底更新本地列表，照常关闭对话框，只在状态行提示刷新失败。
+  try {
+    await tasksStore.load(true)
+  } catch (error) {
+    tasksStore.upsert(task)
+    app.setStatus(error instanceof Error ? error.message : String(error), true)
+  }
+  tasksStore.select(task.id)
+  emit('saved', task)
+  emit('close')
 }
 
 function focusFirstError(key: string) {

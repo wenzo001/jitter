@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     启动一个与生产实例完全隔离的 Jitter 开发实例。
 
@@ -7,7 +7,7 @@
 
     | 共享状态         | 生产实例                      | 开发实例                     |
     | ---------------- | ----------------------------- | ---------------------------- |
-    | 配置 / 运行时文件 | %APPDATA%\Jitter              | %APPDATA%\Jitter-dev         |
+    | 配置 / 运行时文件 | %APPDATA%\Jitter              | %APPDATA%\Jitter\Jitter-dev  |
     | 开机自启注册项   | Startup\Jitter.cmd            | Startup\Jitter-dev.cmd      |
     | 单实例互斥体     | JitterSingleInstance-prod     | JitterSingleInstance-dev    |
     | 数据库 / 日志     | 安装目录下的 data\            | .tmp\dev\                    |

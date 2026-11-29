@@ -5,6 +5,7 @@ import './styles.css'
 import App from './App.vue'
 import { useDiagnosticsStore } from '@/stores/diagnostics'
 import { i18n, translate } from '@/i18n'
+import { registerRuntimeBridge } from './runtime'
 
 const app = createApp(App)
 const pinia = createPinia()
@@ -47,3 +48,6 @@ window.addEventListener('error', (event) => {
 })
 
 app.mount('#app')
+
+// runtime v2 激活桥：拿实例身份 nonce、订阅激活事件、卸载时释放连接。
+registerRuntimeBridge()

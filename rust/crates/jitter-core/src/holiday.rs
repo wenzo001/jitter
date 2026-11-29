@@ -76,7 +76,15 @@ pub struct DayInfo {
     pub weekday_label: String,
 }
 
-const WEEKDAY_LABELS: [&str; 7] = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"];
+const WEEKDAY_LABELS: [&str; 7] = [
+    "星期一",
+    "星期二",
+    "星期三",
+    "星期四",
+    "星期五",
+    "星期六",
+    "星期日",
+];
 
 fn weekday_label(weekday: Weekday) -> &'static str {
     WEEKDAY_LABELS[weekday.num_days_from_monday() as usize]
@@ -88,17 +96,24 @@ fn weekday_label(weekday: Weekday) -> &'static str {
 
 fn cache() -> &'static RwLock<HashMap<i32, Arc<HolidayYear>>> {
     static CACHE: OnceLock<RwLock<HashMap<i32, Arc<HolidayYear>>>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        // 启动后首次访问时从数据库回填，进程内不再重复加载。
-        let map: HashMap<i32, Arc<HolidayYear>> = crate::db::list_holiday_years()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(year, days, _fetched_at)| {
-                parse_year(&days).ok().map(|data| (year, Arc::new(data)))
-            })
-            .collect();
-        RwLock::new(map)
-    })
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub async fn warm_cache() {
+    let years = match crate::db::blocking(crate::db::list_holiday_years).await {
+        Ok(years) => years,
+        Err(error) => {
+            tracing::warn!("启动时读取节假日缓存失败，将继续启动: {error}");
+            return;
+        }
+    };
+    if let Ok(mut map) = cache().write() {
+        for (year, days, _fetched_at) in years {
+            if let Ok(data) = parse_year(&days) {
+                map.insert(year, Arc::new(data));
+            }
+        }
+    }
 }
 
 fn cache_year(data: HolidayYear) {
@@ -123,8 +138,7 @@ pub fn parse_year_public(raw: &str) -> Result<HolidayYear, String> {
     let year = value
         .get("year")
         .and_then(Json::as_i64)
-        .ok_or_else(|| "节假日数据缺少 year 字段".to_string())?
-        as i32;
+        .ok_or_else(|| "节假日数据缺少 year 字段".to_string())? as i32;
     let days = value
         .get("days")
         .and_then(Json::as_array)
@@ -161,7 +175,8 @@ pub async fn fetch_year_public(year: i32) -> Result<HolidayYear, String> {
     let mut errors: Vec<String> = Vec::new();
     for template in MIRRORS {
         let url = template.replace("{year}", &year.to_string());
-        match crate::updater::get_with_proxy_fallback(&url, SOURCE_TIMEOUT, "application/json").await
+        match crate::updater::get_with_proxy_fallback(&url, SOURCE_TIMEOUT, "application/json")
+            .await
         {
             Ok(response) => match response.text().await {
                 Ok(text) => match parse_year(&text) {
@@ -187,7 +202,10 @@ pub async fn fetch_year_public(year: i32) -> Result<HolidayYear, String> {
 }
 
 fn target_years(now_ms: i64) -> Vec<i32> {
-    let year = Local.timestamp_millis_opt(now_ms).single().map_or(0, |d| d.year());
+    let year = Local
+        .timestamp_millis_opt(now_ms)
+        .single()
+        .map_or(0, |d| d.year());
     [year - 1, year, year + 1].into_iter().collect()
 }
 
@@ -200,15 +218,19 @@ pub async fn refresh_years() -> (Vec<i32>, Vec<String>) {
         match fetch_year(year).await {
             Ok(data) => {
                 let day_count = data.days.len() as i64;
+                let year = data.year;
+                let fetched_at = now_ms();
                 // 存完整对象（含 year / days）：读取端统一用 parse_year 解析。
-                let raw = serde_json::to_string(&data).unwrap_or_else(|_| {
-                    format!(r#"{{"year":{}}}"#, data.year)
-                });
-                match crate::db::upsert_holiday_year(data.year, &raw, now_ms(), day_count) {
-                    Ok(()) => {
-                        cache_year(data);
-                        refreshed.push(year);
-                    }
+                let raw = serde_json::to_string(&data)
+                    .unwrap_or_else(|_| format!(r#"{{"year":{}}}"#, data.year));
+                match crate::db::blocking(move || {
+                    crate::db::upsert_holiday_year(year, &raw, fetched_at, day_count)?;
+                    cache_year(data);
+                    Ok(())
+                })
+                .await
+                {
+                    Ok(()) => refreshed.push(year),
                     Err(error) => errors.push(format!("{} 年写库失败：{}", year, error.0)),
                 }
             }
@@ -222,7 +244,10 @@ pub async fn refresh_years() -> (Vec<i32>, Vec<String>) {
 pub async fn refresh_years_silent() {
     let (refreshed, errors) = refresh_years().await;
     if !errors.is_empty() {
-        tracing::info!("[holiday] 节假日数据更新失败（继续使用本地缓存）: {}", errors.join("；"));
+        tracing::info!(
+            "[holiday] 节假日数据更新失败（继续使用本地缓存）: {}",
+            errors.join("；")
+        );
     }
     if !refreshed.is_empty() {
         tracing::info!("[holiday] 节假日数据已更新: {:?} 年", refreshed);
@@ -238,12 +263,40 @@ pub async fn refresh_years_silent() {
 pub fn is_off_day(now_ms: i64) -> Option<bool> {
     let datetime = Local.timestamp_millis_opt(now_ms).single()?;
     let year = datetime.year();
-    let date = format!("{:04}-{:02}-{:02}", datetime.year(), datetime.month(), datetime.day());
+    let date = format!(
+        "{:04}-{:02}-{:02}",
+        datetime.year(),
+        datetime.month(),
+        datetime.day()
+    );
     let current = year_data(year);
     if let Some(is_off) = lookup_listed_day(&date, year, year_data) {
         return Some(is_off);
     }
     // 列表外的日期按星期判断；当年数据缺失时无法判断。
+    current.as_ref()?;
+    use chrono::Weekday;
+    Some(matches!(datetime.weekday(), Weekday::Sat | Weekday::Sun))
+}
+
+pub async fn is_off_day_async(now_ms: i64) -> Option<bool> {
+    let datetime = Local.timestamp_millis_opt(now_ms).single()?;
+    let year = datetime.year();
+    let date = format!(
+        "{:04}-{:02}-{:02}",
+        datetime.year(),
+        datetime.month(),
+        datetime.day()
+    );
+    let current = year_data_async(year).await;
+    for candidate in [year, year + 1] {
+        let Some(data) = year_data_async(candidate).await else {
+            continue;
+        };
+        if let Some(day) = data.days.iter().find(|day| day.date == date) {
+            return Some(day.is_off_day);
+        }
+    }
     current.as_ref()?;
     use chrono::Weekday;
     Some(matches!(datetime.weekday(), Weekday::Sat | Weekday::Sun))
@@ -359,6 +412,20 @@ fn year_data(year: i32) -> Option<Arc<HolidayYear>> {
 /// 缓存缺失时按年回查数据库；数据存在则填充缓存，仍无则 `None`。
 fn load_year_from_db(year: i32) -> Option<Arc<HolidayYear>> {
     let raw = crate::db::get_holiday_year_days(year).ok()??;
+    let data = Arc::new(parse_year(&raw).ok()?);
+    if let Ok(mut map) = cache().write() {
+        map.insert(year, data.clone());
+    }
+    Some(data)
+}
+
+async fn year_data_async(year: i32) -> Option<Arc<HolidayYear>> {
+    if let Some(data) = cache().read().ok()?.get(&year).cloned() {
+        return Some(data);
+    }
+    let raw = crate::db::blocking(move || crate::db::get_holiday_year_days(year))
+        .await
+        .ok()??;
     let data = Arc::new(parse_year(&raw).ok()?);
     if let Ok(mut map) = cache().write() {
         map.insert(year, data.clone());

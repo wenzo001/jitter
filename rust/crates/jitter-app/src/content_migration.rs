@@ -1,0 +1,564 @@
+use jitter_core::db;
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+pub(crate) const DEFAULT_BATCH_SIZE: i64 = 64;
+const ERROR_RETRY: Duration = Duration::from_secs(5);
+const BLOCKED_RETRY: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct ReconcileProgress {
+    cursor: i64,
+    report: db::ContentReconcileReport,
+}
+
+#[derive(Default)]
+struct MigrationProgress {
+    reconcile: Option<ReconcileProgress>,
+    restore_generation: u64,
+}
+
+static RESTORE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) static RESTORE_GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+static MIGRATION_NOTIFY: Notify = Notify::const_new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentMigrationStep {
+    Worked,
+    Ready,
+    Idle,
+    Blocked,
+}
+
+pub(crate) async fn enable_content_storage_writes() -> Result<(), db::DbError> {
+    db::blocking(|| db::content_dual_write_enable(true)).await
+}
+
+pub(crate) fn notify_content_storage_migration() {
+    RESTORE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    MIGRATION_NOTIFY.notify_one();
+}
+
+async fn run_content_migration_step(
+    batch_size: i64,
+    progress: &mut MigrationProgress,
+) -> Result<ContentMigrationStep, db::DbError> {
+    let _restore_permit = RESTORE_GATE.read().await;
+    // 必须等换库完成后再读代次，否则可能沿用等待期间已失效的游标。
+    let generation = RESTORE_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    if progress.restore_generation != generation {
+        *progress = MigrationProgress {
+            restore_generation: generation,
+            ..Default::default()
+        };
+    }
+    let status = db::blocking(|| db::content_storage_status()).await?;
+    if status.reads_active {
+        progress.reconcile = None;
+        return Ok(ContentMigrationStep::Idle);
+    }
+
+    let batch = db::blocking(move || db::content_backfill_batch(Some(batch_size))).await?;
+    if batch.processed > 0 || batch.failed > 0 {
+        progress.reconcile = None;
+        if batch.failed > 0 {
+            tracing::warn!("日志内容回填失败 {} 条，稍后重试", batch.failed);
+            return Ok(ContentMigrationStep::Blocked);
+        }
+        return Ok(ContentMigrationStep::Worked);
+    }
+    if batch.remaining > 0 {
+        tracing::warn!(
+            "日志内容回填无法继续：仍有 {} 条待处理，保留旧列读取",
+            batch.remaining
+        );
+        return Ok(ContentMigrationStep::Blocked);
+    }
+
+    let reconcile = progress.reconcile.get_or_insert_with(Default::default);
+    let cursor = reconcile.cursor;
+    let scan = db::blocking(move || db::content_reconcile_batch(cursor, Some(batch_size))).await?;
+    reconcile.report.total += scan.report.total;
+    reconcile.report.mismatches += scan.report.mismatches;
+    reconcile.report.backfillable += scan.report.backfillable;
+    reconcile.cursor = scan.next_cursor;
+    if !scan.done {
+        #[cfg(test)]
+        reconcile_step_test_gate().await;
+        return Ok(ContentMigrationStep::Worked);
+    }
+    let completed = reconcile.report;
+    let report = db::blocking(move || db::content_reconcile_finish(completed)).await?;
+    progress.reconcile = None;
+    if !report.ready {
+        tracing::warn!(
+            "日志内容对账未通过：{} 条不匹配，{} 条待处理；保留旧列读取",
+            report.mismatches,
+            report.pending
+        );
+        return Ok(ContentMigrationStep::Blocked);
+    }
+    db::blocking(|| db::content_reads_enable(true)).await?;
+    Ok(ContentMigrationStep::Ready)
+}
+
+async fn wait_for_wakeup(cancel: &CancellationToken, retry: Option<Duration>) {
+    if let Some(retry) = retry {
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            _ = MIGRATION_NOTIFY.notified() => {}
+            _ = tokio::time::sleep(retry) => {}
+        }
+    } else {
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            _ = MIGRATION_NOTIFY.notified() => {}
+        }
+    }
+}
+
+async fn run_content_migration_worker(batch_size: i64, cancel: CancellationToken) {
+    let mut progress = MigrationProgress::default();
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let step = match run_content_migration_step(batch_size, &mut progress).await {
+            Ok(step) => step,
+            Err(error) => {
+                tracing::warn!("日志内容迁移步骤失败，稍后重试: {error}");
+                wait_for_wakeup(&cancel, Some(ERROR_RETRY)).await;
+                continue;
+            }
+        };
+        #[cfg(test)]
+        worker_test_gate().await;
+        match step {
+            ContentMigrationStep::Worked => tokio::task::yield_now().await,
+            ContentMigrationStep::Ready => {
+                tracing::info!("日志内容寻址迁移与对账完成，详情读取已切换");
+                wait_for_wakeup(&cancel, None).await;
+            }
+            ContentMigrationStep::Idle => wait_for_wakeup(&cancel, None).await,
+            ContentMigrationStep::Blocked => wait_for_wakeup(&cancel, Some(BLOCKED_RETRY)).await,
+        }
+    }
+}
+
+pub(crate) struct ContentStorageMigration {
+    cancel: CancellationToken,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ContentStorageMigration {
+    pub(crate) fn spawn(batch_size: i64) -> Self {
+        let cancel = CancellationToken::new();
+        let worker_cancel = cancel.clone();
+        let handle = tokio::spawn(run_content_migration_worker(batch_size, worker_cancel));
+        Self {
+            cancel,
+            handle: Some(handle),
+        }
+    }
+
+    pub(crate) async fn stop(mut self) {
+        self.cancel.cancel();
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        // 每个步骤都是有界数据库工作；关停必须等已开始步骤真正释放连接和锁。
+        handle.await.expect("日志内容迁移任务异常退出");
+    }
+}
+
+#[cfg(test)]
+static WORKER_READY: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>> =
+    std::sync::Mutex::new(None);
+#[cfg(test)]
+static WORKER_RELEASE: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+async fn worker_test_gate() {
+    let release = WORKER_RELEASE.lock().expect("worker release").take();
+    if let Some(release) = release {
+        let ready = WORKER_READY.lock().expect("worker ready").take();
+        if let Some(ready) = ready {
+            let _ = ready.send(());
+        }
+        let _ = release.await;
+    }
+}
+
+#[cfg(test)]
+static RECONCILE_READY: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>> =
+    std::sync::Mutex::new(None);
+#[cfg(test)]
+static RECONCILE_RELEASE: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+async fn reconcile_step_test_gate() {
+    let release = RECONCILE_RELEASE.lock().expect("reconcile release").take();
+    if let Some(release) = release {
+        let ready = RECONCILE_READY.lock().expect("reconcile ready").take();
+        if let Some(ready) = ready {
+            let _ = ready.send(());
+        }
+        let _ = release.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jitter_core::db::{self, NewLogInput, NewTaskInput, RequestParts};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_db() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jitter-content-worker-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir.join("app.db")
+    }
+
+    fn seed_pending_log(path: &std::path::Path) {
+        db::init_db(Some(&path.to_string_lossy())).expect("init");
+        db::create_task(
+            &NewTaskInput {
+                name: "content migration".into(),
+                schedule_kind: Some("interval".into()),
+                interval_seconds: Some(3600),
+                request: RequestParts {
+                    url: "http://127.0.0.1:1/".into(),
+                    method: "GET".into(),
+                    headers: Some("{}".into()),
+                    body: None,
+                    options: Some("{}".into()),
+                },
+                ..Default::default()
+            },
+            "migration-task",
+            1000,
+        )
+        .expect("task");
+        db::insert_log(&NewLogInput {
+            task_id: "migration-task".into(),
+            executed_at: 1000,
+            request_url: Some("http://127.0.0.1:1/".into()),
+            request_method: Some("GET".into()),
+            request_headers: Some("{}".into()),
+            response_status: Some(200),
+            response_body: Some("legacy body".into()),
+            ..Default::default()
+        })
+        .expect("legacy log");
+    }
+
+    fn cleanup(path: &std::path::Path) {
+        db::close_db();
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[tokio::test]
+    async fn migration_backfills_small_batches_and_switches_reads_only_after_reconcile() {
+        let _serial = crate::api::tests::TEST_CONFIG_LOCK.lock().await;
+        let path = temp_db();
+        seed_pending_log(&path);
+        enable_content_storage_writes()
+            .await
+            .expect("enable dual write");
+
+        let mut progress = MigrationProgress::default();
+        assert_eq!(
+            run_content_migration_step(1, &mut progress)
+                .await
+                .expect("first batch"),
+            ContentMigrationStep::Worked
+        );
+        let status = db::blocking(|| db::content_storage_status())
+            .await
+            .expect("status");
+        assert_eq!(status.backfilled, 1);
+        assert_eq!(status.pending, 0);
+        assert!(!status.reads_active, "回填完成但尚未对账，不得切读");
+
+        assert_eq!(
+            run_content_migration_step(1, &mut progress)
+                .await
+                .expect("reconcile"),
+            ContentMigrationStep::Worked
+        );
+        assert_eq!(
+            run_content_migration_step(1, &mut progress)
+                .await
+                .expect("reconcile"),
+            ContentMigrationStep::Ready
+        );
+        let status = db::blocking(|| db::content_storage_status())
+            .await
+            .expect("status");
+        assert!(status.reads_active, "对账通过后才允许切读");
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn reconciliation_yields_the_database_gate_between_batches() {
+        let _serial = crate::api::tests::TEST_CONFIG_LOCK.lock().await;
+        let path = temp_db();
+        seed_pending_log(&path);
+        for executed_at in 1001..1003 {
+            db::insert_log(&NewLogInput {
+                task_id: "migration-task".into(),
+                executed_at,
+                request_url: Some("http://127.0.0.1:1/".into()),
+                request_method: Some("GET".into()),
+                response_status: Some(200),
+                response_body: Some("legacy body".into()),
+                ..Default::default()
+            })
+            .expect("legacy log");
+        }
+        enable_content_storage_writes().await.expect("dual write");
+        let backfill = db::blocking(|| db::content_backfill_batch(Some(10)))
+            .await
+            .expect("backfill");
+        assert_eq!(
+            (backfill.processed, backfill.failed, backfill.remaining),
+            (3, 0, 0)
+        );
+        let (ready_tx, mut ready_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *RECONCILE_READY.lock().expect("ready") = Some(ready_tx);
+        *RECONCILE_RELEASE.lock().expect("release") = Some(release_rx);
+        let mut progress = MigrationProgress::default();
+        let mut step = Box::pin(run_content_migration_step(1, &mut progress));
+        tokio::select! {
+            result = step.as_mut() => panic!("reconciliation completed before the test gate: {result:?}"),
+            ready = &mut ready_rx => ready.expect("ready"),
+        }
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                db::blocking(|| { db::content_storage_status() })
+            )
+            .await
+            .expect("unrelated database work must run between batches"),
+            Ok(db::content_storage_status().expect("status"))
+        );
+        release_tx.send(()).expect("release");
+        assert_eq!(
+            step.as_mut().await.expect("batch"),
+            ContentMigrationStep::Worked
+        );
+        drop(step);
+        for _ in 0..3 {
+            if run_content_migration_step(1, &mut progress)
+                .await
+                .expect("reconcile remaining")
+                == ContentMigrationStep::Ready
+            {
+                break;
+            }
+        }
+        assert!(
+            db::blocking(|| db::content_storage_status())
+                .await
+                .expect("status")
+                .reads_active
+        );
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn migration_waits_for_the_restore_gate_before_touching_the_database() {
+        let _serial = crate::api::tests::TEST_CONFIG_LOCK.lock().await;
+        let path = temp_db();
+        db::init_db(Some(&path.to_string_lossy())).expect("init");
+        enable_content_storage_writes()
+            .await
+            .expect("enable dual write");
+        let restore_permit = RESTORE_GATE.write().await;
+        let mut progress = MigrationProgress::default();
+        let step = run_content_migration_step(64, &mut progress);
+        tokio::pin!(step);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut step)
+                .await
+                .is_err(),
+            "恢复换库期间迁移步骤不能进入数据库"
+        );
+        assert!(
+            !db::blocking(|| db::content_storage_status())
+                .await
+                .expect("status")
+                .reads_ready,
+            "被恢复门挡住时不得提前写入对账结论"
+        );
+
+        drop(restore_permit);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), step)
+                .await
+                .expect("step completes")
+                .expect("step task"),
+            ContentMigrationStep::Ready
+        );
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn restore_generation_is_rechecked_after_waiting_for_the_gate() {
+        let _serial = crate::api::tests::TEST_CONFIG_LOCK.lock().await;
+        let path = temp_db();
+        seed_pending_log(&path);
+        enable_content_storage_writes()
+            .await
+            .expect("enable dual write");
+        db::blocking(|| db::content_backfill_batch(Some(64)))
+            .await
+            .expect("backfill");
+        let mut progress = MigrationProgress {
+            reconcile: Some(ReconcileProgress {
+                cursor: i64::MAX,
+                report: db::ContentReconcileReport {
+                    mismatches: 1,
+                    ..Default::default()
+                },
+            }),
+            restore_generation: RESTORE_GENERATION.load(std::sync::atomic::Ordering::SeqCst),
+        };
+        let restore_permit = RESTORE_GATE.write().await;
+        let mut step = Box::pin(run_content_migration_step(64, &mut progress));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), step.as_mut())
+                .await
+                .is_err(),
+            "迁移步骤应先进入恢复门等待"
+        );
+        notify_content_storage_migration();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), step.as_mut())
+                .await
+                .is_err(),
+            "迁移步骤必须等待恢复换库完成"
+        );
+        drop(restore_permit);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), step)
+                .await
+                .expect("step completes")
+                .expect("step task"),
+            ContentMigrationStep::Worked,
+            "等待恢复门期间发生的换库必须作废旧对账进度并重新扫描"
+        );
+        assert_eq!(
+            run_content_migration_step(64, &mut progress)
+                .await
+                .expect("reconcile replacement"),
+            ContentMigrationStep::Ready
+        );
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn stopping_the_worker_waits_for_an_in_flight_step() {
+        let _serial = crate::api::tests::TEST_CONFIG_LOCK.lock().await;
+        let path = temp_db();
+        db::init_db(Some(&path.to_string_lossy())).expect("init");
+        enable_content_storage_writes()
+            .await
+            .expect("enable dual write");
+        let (ready, release) = arm_worker_gate();
+        let worker = ContentStorageMigration::spawn(64);
+        tokio::time::timeout(Duration::from_secs(2), ready)
+            .await
+            .expect("worker reaches the in-flight gate")
+            .expect("worker ready");
+
+        let mut stopping = tokio::spawn(worker.stop());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut stopping)
+                .await
+                .is_err(),
+            "关停必须等待已经开始的迁移步骤收尾"
+        );
+        release.send(()).expect("release worker");
+        tokio::time::timeout(Duration::from_secs(2), stopping)
+            .await
+            .expect("worker stop completes")
+            .expect("worker stop task");
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn restore_notification_rechecks_the_replacement_database() {
+        let _serial = crate::api::tests::TEST_CONFIG_LOCK.lock().await;
+        let path = temp_db();
+        db::init_db(Some(&path.to_string_lossy())).expect("init");
+        enable_content_storage_writes()
+            .await
+            .expect("enable dual write");
+        let worker = ContentStorageMigration::spawn(64);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if db::blocking(|| db::content_storage_status())
+                    .await
+                    .expect("status")
+                    .reads_active
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial database reaches reads");
+
+        db::close_db();
+        std::fs::remove_file(&path).expect("remove old database");
+        seed_pending_log(&path);
+        enable_content_storage_writes()
+            .await
+            .expect("enable replacement dual write");
+        notify_content_storage_migration();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if db::blocking(|| db::content_storage_status())
+                    .await
+                    .expect("status")
+                    .reads_active
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("replacement database reaches reads");
+        worker.stop().await;
+        cleanup(&path);
+    }
+
+    #[cfg(test)]
+    fn arm_worker_gate() -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *WORKER_READY.lock().expect("worker ready") = Some(ready_tx);
+        *WORKER_RELEASE.lock().expect("worker release") = Some(release_rx);
+        (ready_rx, release_tx)
+    }
+}

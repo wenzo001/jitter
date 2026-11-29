@@ -18,6 +18,8 @@ const { t } = useI18n()
 const { copy } = useClipboard()
 
 const CHUNK_BYTES = 64 * 1024
+/** 分块读取总量上限：再愿意翻也不能把几十 MB 全拖进浏览器。 */
+const MAX_TOTAL_BYTES = 2 * 1024 * 1024
 
 const dir = ref('')
 const retentionDays = ref(0)
@@ -29,10 +31,26 @@ const totalSize = ref(0)
 const loading = ref(false)
 const reading = ref(false)
 const error = ref('')
+const truncated = ref(false)
+
+/**
+ * 在途读取失效（阶段 9）：关闭弹窗 / 切换文件都会推进 epoch，
+ * 晚到的分块发现自己已经不是当前轮次，直接丢弃，不再 append。
+ */
+let readEpoch = 0
+
+/**
+ * 列表请求轮次：每次 loadFiles（打开 / 刷新）都会推进，关闭弹窗同样推进。
+ * 晚到的列表响应发现已不是当前轮次，就不再写状态、不再触发读取，
+ * 防止关闭重开或连续刷新时旧响应覆盖当前状态。
+ */
+let loadGeneration = 0
 
 const currentFile = computed(() => files.value.find((file) => file.name === current.value) ?? null)
 
-const hasMore = computed(() => nextOffset.value > 0 && nextOffset.value < totalSize.value)
+const hasMore = computed(
+  () => !truncated.value && nextOffset.value > 0 && nextOffset.value < totalSize.value,
+)
 
 function formatSize(size: number): string {
   if (size < 1024) return `${size} B`
@@ -46,42 +64,68 @@ function formatTime(ms: number): string {
 }
 
 async function loadFiles(): Promise<void> {
+  const gen = (loadGeneration += 1)
   loading.value = true
   error.value = ''
   try {
     const data = await listRuntimeLogs()
+    // 迟到列表响应：弹窗已关闭重开 / 又发起了新一轮加载，这一轮作废。
+    if (gen !== loadGeneration) return
     dir.value = data.dir ?? ''
     retentionDays.value = data.retentionDays ?? 0
     files.value = data.files ?? []
-    if (!files.value.find((file) => file.name === current.value)) {
-      current.value = files.value[0]?.name ?? ''
-    }
-    if (current.value) await readFrom(0)
-    else {
+    const keep = files.value.find((file) => file.name === current.value)
+    const next = keep?.name ?? files.value[0]?.name ?? ''
+    if (next !== current.value && next) {
+      // 交给 watch(current) 统一做失效 + 重读，避免双路读取互相作废。
+      current.value = next
+    } else if (next) {
+      await readFrom(0)
+    } else {
+      readEpoch += 1
+      reading.value = false
       content.value = ''
       nextOffset.value = 0
       totalSize.value = 0
+      truncated.value = false
     }
   } catch (e) {
+    if (gen !== loadGeneration) return
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
-    loading.value = false
+    if (gen === loadGeneration) loading.value = false
   }
 }
 
 async function readFrom(offset: number): Promise<void> {
   if (!current.value) return
+  if (offset >= MAX_TOTAL_BYTES) {
+    truncated.value = true
+    return
+  }
+  if (offset === 0) {
+    readEpoch += 1
+    truncated.value = false
+  }
+  const epoch = readEpoch
+  const name = current.value
   reading.value = true
   error.value = ''
   try {
-    const chunk = await readRuntimeLog(current.value, offset, CHUNK_BYTES)
+    const chunk = await readRuntimeLog(name, offset, CHUNK_BYTES)
+    // 迟到响应：弹窗已关 / 已切到别的文件，这一轮作废。
+    if (epoch !== readEpoch || current.value !== name) return
     content.value = offset === 0 ? chunk.content : content.value + chunk.content
-    nextOffset.value = chunk.next_offset
+    nextOffset.value = Math.min(chunk.next_offset, MAX_TOTAL_BYTES)
     totalSize.value = chunk.size
+    if (nextOffset.value >= MAX_TOTAL_BYTES && nextOffset.value < chunk.size) {
+      truncated.value = true
+    }
   } catch (e) {
+    if (epoch !== readEpoch) return
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
-    reading.value = false
+    if (epoch === readEpoch) reading.value = false
   }
 }
 
@@ -102,14 +146,26 @@ async function copyAll(): Promise<void> {
 watch(
   () => props.open,
   (open) => {
-    if (open) void loadFiles()
+    if (open) {
+      readEpoch += 1
+      void loadFiles()
+      return
+    }
+    // 关闭即作废在途读取与在途列表请求，并复位 spinner，避免重开时卡在转圈。
+    loadGeneration += 1
+    readEpoch += 1
+    reading.value = false
+    loading.value = false
   },
 )
 
 watch(current, (name, previous) => {
   if (!name || name === previous) return
+  readEpoch += 1
+  reading.value = false
   content.value = ''
   nextOffset.value = 0
+  truncated.value = false
   void readFrom(0)
 })
 
@@ -164,6 +220,8 @@ function onSelectChange(value: unknown): void {
     <div class="log-footer">
       <span class="muted">
         {{ $t('runtimeLogs.readProgress', { read: formatSize(nextOffset), total: formatSize(totalSize) }) }}
+        <!-- 达到读取上限的记号（文案文件不在改动范围，用语言中性符号提示截断） -->
+        <template v-if="truncated"> · ⋯</template>
       </span>
       <a-button size="small" :disabled="!hasMore" :loading="reading" @click="loadMore">
         {{ $t('runtimeLogs.loadMore') }}

@@ -4,7 +4,7 @@
 //! 所以现有数据库文件可以直接被 Rust 版接管，无需任何转换。
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use chrono::{DateTime, Local};
 use rusqlite::{params, Connection, Row};
@@ -135,11 +135,38 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS startup_task_runs (
+  boot_id    TEXT NOT NULL,
+  task_id    TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  claimed_at INTEGER NOT NULL,
+  PRIMARY KEY (boot_id, task_id)
+);
+
 CREATE TABLE IF NOT EXISTS holiday_years (
   year       INTEGER PRIMARY KEY,
   days       TEXT NOT NULL,
   fetched_at INTEGER NOT NULL,
   day_count  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS request_versions (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  hash               TEXT NOT NULL UNIQUE,
+  url                TEXT,
+  method             TEXT,
+  headers_json       TEXT,
+  request_body_hash  TEXT,
+  options_json       TEXT
+);
+
+CREATE TABLE IF NOT EXISTS body_blobs (
+  hash        TEXT PRIMARY KEY,
+  byte_len    INTEGER NOT NULL,
+  encoding    TEXT NOT NULL DEFAULT 'utf8',
+  data        BLOB NOT NULL,
+  -- 深校验（逐 blob 重算 SHA-256）通过时记录时刻；NULL = 从未校验。
+  -- 有缓存后对账可以随日志增长接近 O(1) 摊销，10000 条库也不再逐行重哈希。
+  verified_at INTEGER
 );
 "#;
 
@@ -259,7 +286,7 @@ fn map_task(row: &Row<'_>) -> rusqlite::Result<TaskRow> {
     })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogRow {
     pub id: i64,
     pub task_id: String,
@@ -470,9 +497,10 @@ fn task_columns(input: &NewTaskInput) -> TaskColumns {
         None
     };
     let day_type = if guard_enabled {
-        input.precheck_day_type.clone().filter(|value| {
-            value == "workday" || value == "offday"
-        })
+        input
+            .precheck_day_type
+            .clone()
+            .filter(|value| value == "workday" || value == "offday")
     } else {
         None
     };
@@ -503,6 +531,8 @@ pub struct Db {
 }
 
 static DB: OnceLock<Mutex<Option<Db>>> = OnceLock::new();
+static BLOCKING_GATE: LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Mutex::const_new(())));
 
 fn db_slot() -> &'static Mutex<Option<Db>> {
     DB.get_or_init(|| Mutex::new(None))
@@ -549,6 +579,22 @@ pub fn with_connection<T>(
         .as_mut()
         .ok_or_else(|| DbError("数据库尚未初始化，请先调用 initDb()".into()))?;
     callback(&db.conn)
+}
+
+pub async fn blocking<T>(
+    callback: impl FnOnce() -> Result<T, DbError> + Send + 'static,
+) -> Result<T, DbError>
+where
+    T: Send + 'static,
+{
+    // 门必须活到阻塞闭包结束；外层 future 取消不会撤掉已经启动的数据库工作。
+    let gate = BLOCKING_GATE.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let _gate = gate;
+        callback()
+    })
+    .await
+    .map_err(|error| DbError(format!("数据库后台任务执行失败：{error}")))?
 }
 
 pub fn close_db() {
@@ -748,9 +794,8 @@ fn preserve_legacy_tls(conn: &Connection) -> Result<(), DbError> {
             params![SKIP_TLS_VERIFY_SETTING],
         )?;
     }
-    let mut statement = conn.prepare(
-        "SELECT id, request_options, precheck_options, notify_options FROM tasks",
-    )?;
+    let mut statement =
+        conn.prepare("SELECT id, request_options, precheck_options, notify_options FROM tasks")?;
     let rows = statement
         .query_map([], |row| {
             Ok((
@@ -871,6 +916,40 @@ fn migrate(conn: &Connection, legacy: bool) -> Result<(), DbError> {
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     ensure_column(conn, "logs", "run_source", "TEXT")?;
+    // 阶段 8：日志内容寻址的加法列。旧列一律保留，旧版程序仍可直接读。
+    // content_state：0=待回填，1=已迁移并可解析，2=明确失败。
+    ensure_column(conn, "logs", "request_version_id", "INTEGER")?;
+    ensure_column(conn, "logs", "request_body_hash", "TEXT")?;
+    ensure_column(
+        conn,
+        "logs",
+        "request_body_present",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(conn, "logs", "response_headers_hash", "TEXT")?;
+    ensure_column(
+        conn,
+        "logs",
+        "response_headers_present",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(conn, "logs", "response_body_hash", "TEXT")?;
+    ensure_column(
+        conn,
+        "logs",
+        "response_body_present",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(conn, "logs", "content_state", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "logs", "content_error", "TEXT")?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_logs_content_state ON logs(content_state, id);
+         CREATE INDEX IF NOT EXISTS idx_logs_request_version ON logs(request_version_id);
+         CREATE INDEX IF NOT EXISTS idx_logs_request_body_hash ON logs(request_body_hash);
+         CREATE INDEX IF NOT EXISTS idx_logs_response_headers_hash ON logs(response_headers_hash);
+         CREATE INDEX IF NOT EXISTS idx_logs_response_body_hash ON logs(response_body_hash);
+         CREATE INDEX IF NOT EXISTS idx_request_versions_body_hash ON request_versions(request_body_hash);",
+    )?;
     let sort_order_added =
         ensure_column(conn, "tasks", "sort_order", "INTEGER NOT NULL DEFAULT 0")?;
     // 只在列刚加时按创建时间回填一次；之后必须尊重用户拖动后的顺序。
@@ -889,6 +968,11 @@ fn migrate(conn: &Connection, legacy: bool) -> Result<(), DbError> {
         )?;
     }
     Ok(())
+}
+
+fn enable_incremental_auto_vacuum(conn: &mut Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
 }
 
 /// 打开（或复用）数据库连接。
@@ -929,7 +1013,12 @@ pub fn init_db(path: Option<&str>) -> Result<(), DbError> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     // 必须在第一次建表之前设置：新库会以小块回收页，而不是等一次全量 VACUUM。
-    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+    if auto_vacuum != 2 {
+        if let Err(error) = enable_incremental_auto_vacuum(&mut conn) {
+            tracing::warn!("数据库 auto-vacuum 模式迁移失败，将继续使用当前模式: {error}");
+        }
+    }
     {
         let tx = conn.transaction()?;
         tx.execute_batch(SCHEMA)?;
@@ -946,8 +1035,24 @@ pub fn init_db(path: Option<&str>) -> Result<(), DbError> {
     Ok(())
 }
 
+pub fn claim_startup_task(boot_id: &str, task_id: &str) -> Result<bool, DbError> {
+    if boot_id.trim().is_empty() || task_id.trim().is_empty() {
+        return Ok(false);
+    }
+    with_db(|conn, _| {
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO startup_task_runs (boot_id, task_id, claimed_at) VALUES (?1, ?2, ?3)",
+            params![boot_id, task_id, chrono::Utc::now().timestamp_millis()],
+        )?;
+        Ok(changed == 1)
+    })
+}
+
 pub fn get_schema_version() -> Result<i64, DbError> {
-    with_connection(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(DbError::from))
+    with_connection(|conn| {
+        conn.pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(DbError::from)
+    })
 }
 
 /// 新任务的位置：比当前最靠前的还要靠前（历史行为「最新在前」）。
@@ -1162,6 +1267,34 @@ pub struct DeleteTaskOutcome {
     pub deleted_test_runs: i64,
 }
 
+fn collect_unreferenced_content(conn: &Connection) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM request_versions
+          WHERE NOT EXISTS (
+            SELECT 1 FROM logs WHERE logs.request_version_id = request_versions.id
+          )",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM body_blobs
+          WHERE NOT EXISTS (
+            SELECT 1 FROM request_versions
+             WHERE request_versions.request_body_hash = body_blobs.hash
+          )
+            AND NOT EXISTS (
+              SELECT 1 FROM logs WHERE logs.request_body_hash = body_blobs.hash
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM logs WHERE logs.response_headers_hash = body_blobs.hash
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM logs WHERE logs.response_body_hash = body_blobs.hash
+            )",
+        [],
+    )?;
+    Ok(())
+}
+
 /// 删除任务连带全部日志与测试留档（一个事务里完成）。
 pub fn delete_task(id: &str) -> Result<DeleteTaskOutcome, DbError> {
     with_db(|conn, _| {
@@ -1169,6 +1302,7 @@ pub fn delete_task(id: &str) -> Result<DeleteTaskOutcome, DbError> {
         let tests = tx.execute("DELETE FROM test_runs WHERE task_id = ?1", params![id])? as i64;
         let logs = tx.execute("DELETE FROM logs WHERE task_id = ?1", params![id])? as i64;
         let task = tx.execute("DELETE FROM tasks WHERE id = ?1", params![id])? as i64;
+        collect_unreferenced_content(&tx)?;
         tx.commit()?;
         Ok(DeleteTaskOutcome {
             deleted: task > 0,
@@ -1185,6 +1319,22 @@ pub fn update_task_next_run(id: &str, next_run_at: Option<i64>, now: i64) -> Res
             params![next_run_at, now, id],
         )?;
         Ok(())
+    })
+}
+
+pub fn update_task_next_run_if(
+    id: &str,
+    expected_next_run_at: Option<i64>,
+    next_run_at: Option<i64>,
+    now: i64,
+) -> Result<bool, DbError> {
+    with_db(|conn, _| {
+        let updated = conn.execute(
+            "UPDATE tasks SET next_run_at = ?1, updated_at = ?2
+             WHERE id = ?3 AND next_run_at IS ?4",
+            params![next_run_at, now, id, expected_next_run_at],
+        )?;
+        Ok(updated > 0)
     })
 }
 
@@ -1245,43 +1395,1078 @@ pub struct NewLogInput {
 }
 
 pub fn insert_log(input: &NewLogInput) -> Result<i64, DbError> {
+    let content = log_content_of(input);
+    insert_log_inner(input, Some(&content))
+}
+
+/// 从 `NewLogInput` 抽出内容寻址需要的六个正文字段（纯函数）。
+pub fn log_content_of(input: &NewLogInput) -> LogContent {
+    LogContent {
+        request_url: input.request_url.clone(),
+        request_method: input.request_method.clone(),
+        request_headers: input.request_headers.clone(),
+        request_body: input.request_body.clone(),
+        response_headers: input.response_headers.clone(),
+        response_body: input.response_body.clone(),
+        ..Default::default()
+    }
+}
+
+fn insert_log_inner(input: &NewLogInput, content: Option<&LogContent>) -> Result<i64, DbError> {
     with_db(|conn, _| {
-        conn.execute(
-            "INSERT INTO logs (
-              task_id, executed_at, request_url, request_method, request_headers, request_body,
-              response_status, response_headers, response_body, duration_ms, error, aborted,
-              kind, parent_log_id, matched, run_source
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-            params![
-                input.task_id,
-                input.executed_at,
-                input.request_url,
-                input.request_method,
-                input.request_headers,
-                input.request_body,
-                input.response_status,
-                input.response_headers,
-                input.response_body,
-                input.duration_ms,
-                input.error,
-                input.aborted,
-                input.kind.map(|kind| kind.as_str()).unwrap_or("task"),
-                input.parent_log_id,
-                input.matched,
-                input.run_source,
-            ],
-        )?;
-        Ok(conn.last_insert_rowid())
+        let tx = conn.transaction()?;
+        let log_id = insert_log_row(&tx, input)?;
+        if content_storage_settings(&tx)?.dual_write_enabled {
+            let content = content.map(LogContent::clone).unwrap_or_default();
+            match store_log_content(&tx, log_id, &content) {
+                Ok(()) => {}
+                Err(error) => {
+                    // 双写失败必须让整笔事务回滚，宁可少一份内容也不留不一致的引用。
+                    tracing::warn!("日志内容寻址双写失败，回滚本次写入: {error}");
+                    return Err(error);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(log_id)
     })
 }
 
+fn insert_log_row(conn: &Connection, input: &NewLogInput) -> Result<i64, DbError> {
+    conn.execute(
+        "INSERT INTO logs (
+          task_id, executed_at, request_url, request_method, request_headers, request_body,
+          response_status, response_headers, response_body, duration_ms, error, aborted,
+          kind, parent_log_id, matched, run_source
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+        params![
+            input.task_id,
+            input.executed_at,
+            input.request_url,
+            input.request_method,
+            input.request_headers,
+            input.request_body,
+            input.response_status,
+            input.response_headers,
+            input.response_body,
+            input.duration_ms,
+            input.error,
+            input.aborted,
+            input.kind.map(|kind| kind.as_str()).unwrap_or("task"),
+            input.parent_log_id,
+            input.matched,
+            input.run_source,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+// ---------------------------------------------------------------------------
+// 阶段 8：日志内容寻址（request_versions / body_blobs）
+// ---------------------------------------------------------------------------
+
+/// 一条日志的可寻址内容。缺省字段表示该部分没有内容（NULL 与空串严格区分）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogContent {
+    pub request_url: Option<String>,
+    pub request_method: Option<String>,
+    pub request_headers: Option<String>,
+    pub request_body: Option<String>,
+    /// 请求选项不参与本阶段版本身份哈希（日志行不携带），仅预留存储。
+    pub options_json: Option<String>,
+    pub response_headers: Option<String>,
+    pub response_body: Option<String>,
+}
+
+/// 内容寻址迁移的开关与进度快照（settings 表持久化）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentStorageSettings {
+    pub dual_write_enabled: bool,
+    pub reads_enabled: bool,
+    pub backfill_complete: bool,
+}
+
+/// 内容寻址状态与对账口径（列表 slim 读不依赖这些，也不受影响）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+pub struct ContentStorageStatus {
+    pub dual_write_enabled: bool,
+    pub reads_enabled: bool,
+    /// 全部行迁移完成且深校验通过（且从未被失败重置）。
+    pub reads_ready: bool,
+    /// 读切换开关（必须 reads_ready 才真正生效）。
+    pub reads_active: bool,
+    pub total: i64,
+    pub backfilled: i64,
+    pub failed: i64,
+    pub pending: i64,
+    pub cursor: i64,
+}
+
+/// 单批回填的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+pub struct ContentBackfillBatch {
+    pub processed: i64,
+    pub failed: i64,
+    pub remaining: i64,
+}
+
+/// 对账报告：`total = backfillable + mismatches + pending`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+pub struct ContentReconcileReport {
+    pub total: i64,
+    /// 迁移完成且深校验通过的行数。
+    pub backfillable: i64,
+    pub mismatches: i64,
+    pub pending: i64,
+    pub ready: bool,
+}
+
+const ABSENT_SENTINEL: &[u8] = b"\x00jitter-content-absent";
+
+/// 正文哈希：对**实际存储的 UTF-8 字节**求 SHA-256（小写十六进制）。
+/// 同一个函数用于写入、回填与校验，保证三处口径一致。
+pub fn content_blob_hash(bytes: &[u8]) -> String {
+    crate::updater::sha256_hex(bytes)
+}
+
+fn absent_hash() -> String {
+    content_blob_hash(ABSENT_SENTINEL)
+}
+
+/// 请求版本身份哈希：对版本五个字段的长度前缀编码求 SHA-256。
+/// 长度前缀避免字段拼接歧义；`present` 标记区分 NULL 与空串。
+fn canonical_request_hash(content: &LogContent, request_body_hash: &str) -> String {
+    let mut buffer: Vec<u8> = Vec::new();
+    push_field(&mut buffer, content.request_url.as_deref());
+    push_field(&mut buffer, content.request_method.as_deref());
+    push_field(&mut buffer, content.request_headers.as_deref());
+    push_bytes(&mut buffer, request_body_hash.as_bytes());
+    push_field(&mut buffer, content.options_json.as_deref());
+    content_blob_hash(&buffer)
+}
+
+fn push_field(buffer: &mut Vec<u8>, value: Option<&str>) {
+    match value {
+        None => buffer.push(0),
+        Some(value) => {
+            buffer.push(1);
+            push_bytes(buffer, value.as_bytes());
+        }
+    }
+}
+
+fn push_bytes(buffer: &mut Vec<u8>, bytes: &[u8]) {
+    buffer.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    buffer.extend_from_slice(bytes);
+}
+
+fn content_storage_settings(conn: &Connection) -> Result<ContentStorageSettings, DbError> {
+    let read = |key: &str| -> bool {
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap_or_else(|_| "0".to_string())
+            == "1"
+    };
+    Ok(ContentStorageSettings {
+        dual_write_enabled: read(CONTENT_DUAL_WRITE_SETTING),
+        reads_enabled: read(CONTENT_READS_SETTING),
+        backfill_complete: read(CONTENT_BACKFILL_DONE_SETTING),
+    })
+}
+
+const CONTENT_DUAL_WRITE_SETTING: &str = "contentStorageDualWrite";
+const CONTENT_READS_SETTING: &str = "contentStorageReads";
+const CONTENT_BACKFILL_DONE_SETTING: &str = "contentStorageBackfillDone";
+const CONTENT_BACKFILL_CURSOR_SETTING: &str = "contentStorageBackfillCursor";
+
+/// 打开/关闭双写（默认关闭，保持旧写入语义直到显式启用）。
+pub fn content_dual_write_enable(enable: bool) -> Result<(), DbError> {
+    set_setting(
+        CONTENT_DUAL_WRITE_SETTING,
+        Some(if enable { "1" } else { "0" }),
+    )
+}
+
+/// 读切换开关。只有对账就绪时才允许真正生效；未就绪时调用等于关闭，不报错。
+pub fn content_reads_enable(enable: bool) -> Result<(), DbError> {
+    with_db(|conn, _| {
+        let effective = enable && content_reads_ready(conn)?;
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![CONTENT_READS_SETTING, if effective { "1" } else { "0" }],
+        )?;
+        Ok(())
+    })
+}
+
+fn content_reads_ready(conn: &Connection) -> Result<bool, DbError> {
+    if !reconciled_ready(conn)? {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT NOT EXISTS (
+            SELECT 1 FROM logs WHERE content_state != 1 LIMIT 1
+        )",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn reconciled_ready(conn: &Connection) -> Result<bool, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![CONTENT_BACKFILL_DONE_SETTING],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap_or_else(|_| "0".to_string())
+        == "1")
+}
+
+/// 在**调用方事务**内写入版本 + blob 并回填 logs 引用列。任一步失败返回 Err，
+/// 由调用方回滚整个事务（logs 行也一起消失，不留孤儿引用）。
+fn store_log_content(conn: &Connection, log_id: i64, content: &LogContent) -> Result<(), DbError> {
+    let request_body_hash = match content.request_body.as_deref() {
+        None => absent_hash(),
+        Some(body) => store_blob(conn, body.as_bytes())?,
+    };
+    let version_hash = canonical_request_hash(content, &request_body_hash);
+    let version_id: i64 = upsert_request_version(conn, &version_hash, content, &request_body_hash)?;
+    let (headers_hash, headers_present) = match content.response_headers.as_deref() {
+        None => (absent_hash(), 0i64),
+        Some(value) => (store_blob(conn, value.as_bytes())?, 1),
+    };
+    let (body_hash, body_present) = match content.response_body.as_deref() {
+        None => (absent_hash(), 0i64),
+        Some(value) => (store_blob(conn, value.as_bytes())?, 1),
+    };
+    conn.execute(
+        "UPDATE logs
+            SET request_version_id = ?1,
+                request_body_hash = ?2, request_body_present = ?3,
+                response_headers_hash = ?4, response_headers_present = ?5,
+                response_body_hash = ?6, response_body_present = ?7,
+                content_state = 1, content_error = NULL
+          WHERE id = ?8",
+        params![
+            version_id,
+            request_body_hash,
+            if content.request_body.is_some() {
+                1i64
+            } else {
+                0
+            },
+            headers_hash,
+            headers_present,
+            body_hash,
+            body_present,
+            log_id,
+        ],
+    )?;
+    Ok(())
+}
+
+/// 写入 blob（内容寻址、不可变）。同哈希已存在时**必须逐字节一致**，
+/// 否则视为内容库损坏并报错——绝不覆盖旧 blob。
+fn store_blob(conn: &Connection, bytes: &[u8]) -> Result<String, DbError> {
+    let hash = content_blob_hash(bytes);
+    let existing: Option<(i64, Vec<u8>)> = conn
+        .query_row(
+            "SELECT byte_len, data FROM body_blobs WHERE hash = ?1",
+            params![hash],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok();
+    match existing {
+        Some((byte_len, data)) => {
+            if byte_len as usize != bytes.len() || data.as_slice() != bytes {
+                return Err(DbError(format!(
+                    "body_blobs 内容冲突：哈希 {hash} 已存在但字节不同，拒绝覆盖"
+                )));
+            }
+        }
+        None => {
+            conn.execute(
+                "INSERT INTO body_blobs (hash, byte_len, encoding, data) VALUES (?1, ?2, 'utf8', ?3)",
+                params![hash, bytes.len() as i64, bytes],
+            )?;
+        }
+    }
+    Ok(hash)
+}
+
+fn upsert_request_version(
+    conn: &Connection,
+    hash: &str,
+    content: &LogContent,
+    request_body_hash: &str,
+) -> Result<i64, DbError> {
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM request_versions WHERE hash = ?1",
+            params![hash],
+            |row| row.get(0),
+        )
+        .ok();
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    conn.execute(
+        "INSERT INTO request_versions
+            (hash, url, method, headers_json, request_body_hash, options_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            hash,
+            content.request_url,
+            content.request_method,
+            content.request_headers,
+            request_body_hash,
+            content.options_json,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// 双写版插入：日志行 + 版本/blob 引用在同一事务里落库，失败整体回滚。
+pub fn insert_log_with_content(input: &NewLogInput, content: &LogContent) -> Result<i64, DbError> {
+    insert_log_inner(input, Some(content))
+}
+
+/// 分批回填旧日志行到内容寻址结构（可重入、可中断续跑）。
+/// 游标按 `logs.id` 升序持久化，重复执行只会跳过已完成行，不新增身份。
+pub fn content_backfill_batch(limit: Option<i64>) -> Result<ContentBackfillBatch, DbError> {
+    let limit = limit.unwrap_or(500).clamp(1, 50_000);
+    with_db(|conn, _| {
+        let cursor: i64 = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![CONTENT_BACKFILL_CURSOR_SETTING],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let mut rows: Vec<(i64, LogContent, Option<i64>)> = {
+            let mut statement = conn.prepare(
+                "SELECT id, request_url, request_method, request_headers, request_body,
+                        response_headers, response_body, request_version_id
+                   FROM logs
+                  WHERE content_state = 0 AND id > ?1
+                  ORDER BY id ASC
+                  LIMIT ?2",
+            )?;
+            let collected = statement
+                .query_map(params![cursor, limit], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        LogContent {
+                            request_url: row.get(1)?,
+                            request_method: row.get(2)?,
+                            request_headers: row.get(3)?,
+                            request_body: row.get(4)?,
+                            response_headers: row.get(5)?,
+                            response_body: row.get(6)?,
+                            options_json: None,
+                        },
+                        row.get::<_, Option<i64>>(7)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            collected
+        };
+        if rows.is_empty() {
+            let mut statement = conn.prepare(
+                "SELECT id, request_url, request_method, request_headers, request_body,
+                        response_headers, response_body, request_version_id
+                   FROM logs
+                  WHERE content_state = 2
+                  ORDER BY id ASC
+                  LIMIT ?1",
+            )?;
+            rows = statement
+                .query_map(params![limit], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        LogContent {
+                            request_url: row.get(1)?,
+                            request_method: row.get(2)?,
+                            request_headers: row.get(3)?,
+                            request_body: row.get(4)?,
+                            response_headers: row.get(5)?,
+                            response_body: row.get(6)?,
+                            options_json: None,
+                        },
+                        row.get::<_, Option<i64>>(7)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+        }
+        let retrying = if rows.is_empty() {
+            false
+        } else {
+            conn.query_row(
+                "SELECT content_state = 2 FROM logs WHERE id = ?1",
+                params![rows[0].0],
+                |row| row.get(0),
+            )?
+        };
+        let mut processed = 0i64;
+        let mut failed = 0i64;
+        let mut last_id = cursor;
+        for (log_id, content, existing_version) in &rows {
+            if !retrying {
+                last_id = *log_id;
+            }
+            let result = (|| -> Result<(), DbError> {
+                let tx = conn.transaction()?;
+                let request_body_hash = match content.request_body.as_deref() {
+                    None => absent_hash(),
+                    Some(body) => store_blob(&tx, body.as_bytes())?,
+                };
+                let version_hash = canonical_request_hash(content, &request_body_hash);
+                let version_id =
+                    upsert_request_version(&tx, &version_hash, content, &request_body_hash)?;
+                let (headers_hash, headers_present) = match content.response_headers.as_deref() {
+                    None => (absent_hash(), 0i64),
+                    Some(value) => (store_blob(&tx, value.as_bytes())?, 1),
+                };
+                let (body_hash, body_present) = match content.response_body.as_deref() {
+                    None => (absent_hash(), 0i64),
+                    Some(value) => (store_blob(&tx, value.as_bytes())?, 1),
+                };
+                tx.execute(
+                    "UPDATE logs
+                        SET request_version_id = ?1,
+                            request_body_hash = ?2, request_body_present = ?3,
+                            response_headers_hash = ?4, response_headers_present = ?5,
+                            response_body_hash = ?6, response_body_present = ?7,
+                            content_state = 1, content_error = NULL
+                      WHERE id = ?8",
+                    params![
+                        version_id,
+                        request_body_hash,
+                        if content.request_body.is_some() {
+                            1i64
+                        } else {
+                            0
+                        },
+                        headers_hash,
+                        headers_present,
+                        body_hash,
+                        body_present,
+                        log_id,
+                    ],
+                )?;
+                tx.commit()?;
+                let _ = existing_version;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => processed += 1,
+                Err(error) => {
+                    failed += 1;
+                    conn.execute(
+                        "UPDATE logs SET content_state = 2, content_error = ?1 WHERE id = ?2",
+                        params![error.to_string(), log_id],
+                    )?;
+                }
+            }
+        }
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![CONTENT_BACKFILL_CURSOR_SETTING, last_id.to_string()],
+        )?;
+        let remaining: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM logs WHERE content_state IN (0, 2)",
+            [],
+            |row| row.get(0),
+        )?;
+        if remaining == 0 && failed == 0 && processed > 0 {
+            // 有新完成的行：就绪标记必须重新走对账才能恢复。
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, '0')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![CONTENT_BACKFILL_DONE_SETTING],
+            )?;
+        }
+        Ok(ContentBackfillBatch {
+            processed,
+            failed,
+            remaining,
+        })
+    })
+}
+
+/// 一直回填到没有 pending 行为止（每批一个事务，中断后重跑自动续）。
+pub fn content_backfill_once() -> Result<ContentBackfillBatch, DbError> {
+    let mut total = ContentBackfillBatch::default();
+    loop {
+        let batch = content_backfill_batch(Some(1000))?;
+        total.processed += batch.processed;
+        total.failed += batch.failed;
+        total.remaining = batch.remaining;
+        if batch.processed == 0 && batch.failed == 0 {
+            return Ok(total);
+        }
+        if batch.failed > 0 {
+            return Ok(total);
+        }
+    }
+}
+
+/// 计数 + 哈希对账：旧日志数 = 可解析数 + 明确失败数 + 未完成数。
+/// 只有 pending=0 且 mismatches=0 才置「就绪」标记，允许读切换。
+#[cfg(test)]
+static RECONCILE_BATCH_READY: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
+#[cfg(test)]
+static RECONCILE_BATCH_RELEASE: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn reconcile_batch_gate() {
+    let release = RECONCILE_BATCH_RELEASE.lock().expect("release lock").take();
+    if let Some(release) = release {
+        if let Some(ready) = RECONCILE_BATCH_READY.lock().expect("ready lock").take() {
+            let _ = ready.send(());
+        }
+        let _ = release.recv();
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ContentReconcileBatch {
+    pub report: ContentReconcileReport,
+    pub next_cursor: i64,
+    pub done: bool,
+}
+
+pub fn content_reconcile_batch(
+    cursor: i64,
+    batch_limit: Option<i64>,
+) -> Result<ContentReconcileBatch, DbError> {
+    let batch_limit = batch_limit.unwrap_or(2000).clamp(1, 50_000);
+    let (total, mismatches, backfillable, pending, next_cursor) = with_db(|conn, _| {
+        let mut statement = conn.prepare(
+            "SELECT id, request_version_id, request_body_hash, request_body_present,
+                    response_headers_hash, response_headers_present,
+                    response_body_hash, response_body_present, content_state,
+                    request_url, request_method, request_headers, request_body,
+                    response_headers, response_body
+               FROM logs
+              WHERE content_state IN (1, 2) AND id > ?1
+              ORDER BY id ASC
+              LIMIT ?2",
+        )?;
+        let rows = statement
+            .query_map(params![cursor, batch_limit], |row| {
+                Ok(ContentRowRefs {
+                    id: row.get(0)?,
+                    request_version_id: row.get(1)?,
+                    request_body_hash: row.get(2)?,
+                    request_body_present: row.get(3)?,
+                    response_headers_hash: row.get(4)?,
+                    response_headers_present: row.get(5)?,
+                    response_body_hash: row.get(6)?,
+                    response_body_present: row.get(7)?,
+                    content_state: row.get(8)?,
+                    legacy_request_url: row.get(9)?,
+                    legacy_request_method: row.get(10)?,
+                    legacy_request_headers: row.get(11)?,
+                    legacy_request_body: row.get(12)?,
+                    legacy_response_headers: row.get(13)?,
+                    legacy_response_body: row.get(14)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.is_empty() {
+            return Ok((0, 0, 0, 0, cursor));
+        }
+        let mut mismatches = 0;
+        let mut backfillable = 0;
+        let mut pending = 0;
+        for row in &rows {
+            if row.content_state != 1 {
+                pending += 1;
+            } else if !verify_row_refs(conn, row)? {
+                mismatches += 1;
+            } else {
+                backfillable += 1;
+            }
+        }
+        Ok((
+            rows.len() as i64,
+            mismatches,
+            backfillable,
+            pending,
+            rows.last().expect("row").id,
+        ))
+    })?;
+    Ok(ContentReconcileBatch {
+        report: ContentReconcileReport {
+            total,
+            backfillable,
+            mismatches,
+            pending,
+            ..Default::default()
+        },
+        next_cursor,
+        done: total == 0,
+    })
+}
+
+pub fn content_reconcile_finish(
+    mut report: ContentReconcileReport,
+) -> Result<ContentReconcileReport, DbError> {
+    with_db(|conn, _| {
+        report.pending = conn.query_row(
+            "SELECT COUNT(*) FROM logs WHERE content_state IN (0, 2)",
+            [],
+            |row| row.get(0),
+        )?;
+        report.ready = report.pending == 0 && report.mismatches == 0;
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![
+                CONTENT_BACKFILL_DONE_SETTING,
+                if report.ready { "1" } else { "0" }
+            ],
+        )?;
+        Ok(report)
+    })
+}
+
+pub fn content_reconcile(batch_limit: Option<i64>) -> Result<ContentReconcileReport, DbError> {
+    let mut report = ContentReconcileReport::default();
+    let mut cursor = 0;
+    loop {
+        let batch = content_reconcile_batch(cursor, batch_limit)?;
+        if batch.done {
+            break;
+        }
+        report.total += batch.report.total;
+        report.mismatches += batch.report.mismatches;
+        report.backfillable += batch.report.backfillable;
+        cursor = batch.next_cursor;
+        #[cfg(test)]
+        reconcile_batch_gate();
+    }
+    content_reconcile_finish(report)
+}
+
+#[derive(Debug, Clone)]
+struct ContentRowRefs {
+    id: i64,
+    request_version_id: Option<i64>,
+    request_body_hash: Option<String>,
+    request_body_present: i64,
+    response_headers_hash: Option<String>,
+    response_headers_present: i64,
+    response_body_hash: Option<String>,
+    response_body_present: i64,
+    content_state: i64,
+    legacy_request_url: Option<String>,
+    legacy_request_method: Option<String>,
+    legacy_request_headers: Option<String>,
+    legacy_request_body: Option<String>,
+    legacy_response_headers: Option<String>,
+    legacy_response_body: Option<String>,
+}
+
+/// 单行深校验：版本存在、引用 blob 存在且哈希-内容一致（带 verified_at 缓存），
+/// 并与旧列逐字节相等，保证「新旧详情逐字相等」后才允许读切换。
+fn verify_row_refs(conn: &Connection, row: &ContentRowRefs) -> Result<bool, DbError> {
+    let Some(version_id) = row.request_version_id else {
+        return Ok(false);
+    };
+    let version: Option<(Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT url, method, headers_json FROM request_versions WHERE id = ?1",
+            params![version_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    let Some((version_url, version_method, version_headers)) = version else {
+        return Ok(false);
+    };
+    if let Some(value) = version_url.as_deref() {
+        if row.legacy_request_url.as_deref() != Some(value) {
+            return Ok(false);
+        }
+    }
+    if let Some(value) = version_method.as_deref() {
+        if row.legacy_request_method.as_deref() != Some(value) {
+            return Ok(false);
+        }
+    }
+    if let Some(value) = version_headers.as_deref() {
+        if row.legacy_request_headers.as_deref() != Some(value) {
+            return Ok(false);
+        }
+    }
+    for (hash, present, legacy) in [
+        (
+            row.request_body_hash.as_deref(),
+            row.request_body_present,
+            row.legacy_request_body.as_deref(),
+        ),
+        (
+            row.response_headers_hash.as_deref(),
+            row.response_headers_present,
+            row.legacy_response_headers.as_deref(),
+        ),
+        (
+            row.response_body_hash.as_deref(),
+            row.response_body_present,
+            row.legacy_response_body.as_deref(),
+        ),
+    ] {
+        let Some(hash) = hash else {
+            // present=0 的引用允许哈希列为空（NULL 正文，absent 哨兵未写入时也合法）；
+            // 但双写/回填完成后必须存哨兵哈希，缺列视为未完成。
+            return Ok(false);
+        };
+        if present == 0 {
+            // absent 哨兵可以没有实体 blob，但旧列必须同为 NULL。
+            if hash == absent_hash() {
+                if legacy.is_some() {
+                    return Ok(false);
+                }
+                continue;
+            }
+            return Ok(false);
+        }
+        if !verify_blob(conn, hash)? {
+            return Ok(false);
+        }
+        let data: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT data FROM body_blobs WHERE hash = ?1",
+                params![hash],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(data) = data else {
+            return Ok(false);
+        };
+        match legacy {
+            Some(value) if value.as_bytes() == data.as_slice() => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+fn verify_blob(conn: &Connection, hash: &str) -> Result<bool, DbError> {
+    let row: Option<(i64, Vec<u8>, Option<i64>)> = conn
+        .query_row(
+            "SELECT byte_len, data, verified_at FROM body_blobs WHERE hash = ?1",
+            params![hash],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    let Some((byte_len, data, _)) = row else {
+        return Ok(false);
+    };
+    // 对账是显式完整性扫描：即使曾验证过，也必须重算哈希，不能只信历史标记。
+    let ok = byte_len as usize == data.len()
+        && content_blob_hash(&data) == hash
+        && std::str::from_utf8(&data).is_ok();
+    if ok {
+        conn.execute(
+            "UPDATE body_blobs SET verified_at = ?1 WHERE hash = ?2 AND verified_at IS NULL",
+            params![chrono::Utc::now().timestamp_millis(), hash],
+        )?;
+    }
+    Ok(ok)
+}
+
+/// 内容寻址详情解析所需的引用（版本 + 三个 blob），一次 JOIN 全部取回。
+/// 读取一条详情只需要两条 SQL：旧列行 + 本结构，避免逐 blob 往返。
+struct DetailResolution {
+    content_state: i64,
+    version_exists: bool,
+    version_url: Option<String>,
+    version_method: Option<String>,
+    version_headers: Option<String>,
+    request_body_hash: Option<String>,
+    request_body_present: i64,
+    request_body_data: Option<Vec<u8>>,
+    _request_body_verified: Option<i64>,
+    response_headers_hash: Option<String>,
+    response_headers_present: i64,
+    response_headers_data: Option<Vec<u8>>,
+    _response_headers_verified: Option<i64>,
+    response_body_hash: Option<String>,
+    response_body_present: i64,
+    response_body_data: Option<Vec<u8>>,
+    _response_body_verified: Option<i64>,
+}
+
+fn load_detail_resolution(
+    conn: &Connection,
+    log_id: i64,
+) -> Result<Option<DetailResolution>, DbError> {
+    let loaded = conn
+        .query_row(
+            "SELECT l.content_state,
+                    l.request_version_id IS NOT NULL AND rv.id IS NOT NULL,
+                    rv.url, rv.method, rv.headers_json,
+                    l.request_body_hash, l.request_body_present, rb.data, rb.verified_at,
+                    l.response_headers_hash, l.response_headers_present, rh.data, rh.verified_at,
+                    l.response_body_hash, l.response_body_present, rbd.data, rbd.verified_at
+               FROM logs l
+               LEFT JOIN request_versions rv ON rv.id = l.request_version_id
+               LEFT JOIN body_blobs rb ON rb.hash = l.request_body_hash
+               LEFT JOIN body_blobs rh ON rh.hash = l.response_headers_hash
+               LEFT JOIN body_blobs rbd ON rbd.hash = l.response_body_hash
+              WHERE l.id = ?1",
+            params![log_id],
+            |r| {
+                Ok(DetailResolution {
+                    content_state: r.get(0)?,
+                    version_exists: r.get(1)?,
+                    version_url: r.get(2)?,
+                    version_method: r.get(3)?,
+                    version_headers: r.get(4)?,
+                    request_body_hash: r.get(5)?,
+                    request_body_present: r.get(6)?,
+                    request_body_data: r.get(7)?,
+                    _request_body_verified: r.get(8)?,
+                    response_headers_hash: r.get(9)?,
+                    response_headers_present: r.get(10)?,
+                    response_headers_data: r.get(11)?,
+                    _response_headers_verified: r.get(12)?,
+                    response_body_hash: r.get(13)?,
+                    response_body_present: r.get(14)?,
+                    response_body_data: r.get(15)?,
+                    _response_body_verified: r.get(16)?,
+                })
+            },
+        )
+        .ok();
+    Ok(loaded)
+}
+
+/// 解析单个 blob 引用。返回 `None` = 保持旧列值不动；
+/// `Some(v)` = 用内容寻址结果覆盖该字段（v 为 `None` 表示该内容不存在=NULL）。
+/// 已经对账深校验过（verified_at 非空）的不可变 blob 直接信任，
+/// 未校验的 blob 才重算哈希（内容寻址保证改字节必改哈希）。
+fn decode_resolved_blob(
+    hash: Option<&str>,
+    present: i64,
+    data: Option<&[u8]>,
+    verified: Option<i64>,
+) -> Option<Option<String>> {
+    let hash = hash?;
+    if present == 0 {
+        // absent 哨兵：无实体 blob，语义即 NULL 正文。
+        return (hash == absent_hash()).then_some(None);
+    }
+    let data = data?;
+    if verified.is_none() && content_blob_hash(data) != hash {
+        return None;
+    }
+    let text = std::str::from_utf8(data).ok()?;
+    Some(Some(text.to_string()))
+}
+
+fn detail_resolution_complete(res: &DetailResolution) -> bool {
+    res.content_state == 1
+        && res.version_exists
+        && decode_resolved_blob(
+            res.request_body_hash.as_deref(),
+            res.request_body_present,
+            res.request_body_data.as_deref(),
+            res._request_body_verified,
+        )
+        .is_some()
+        && decode_resolved_blob(
+            res.response_headers_hash.as_deref(),
+            res.response_headers_present,
+            res.response_headers_data.as_deref(),
+            res._response_headers_verified,
+        )
+        .is_some()
+        && decode_resolved_blob(
+            res.response_body_hash.as_deref(),
+            res.response_body_present,
+            res.response_body_data.as_deref(),
+            res._response_body_verified,
+        )
+        .is_some()
+}
+
+/// 把内容寻址引用合并进旧列读出的行；逐字段回退，绝不放大损坏面。
+fn apply_detail_resolution(row: &LogRow, res: &DetailResolution) -> LogRow {
+    let mut resolved = row.clone();
+    if res.content_state != 1 {
+        return resolved;
+    }
+    if let Some(value) = res.version_url.clone() {
+        resolved.request_url = Some(value);
+    }
+    if let Some(value) = res.version_method.clone() {
+        resolved.request_method = Some(value);
+    }
+    if let Some(value) = res.version_headers.clone() {
+        resolved.request_headers = Some(value);
+    }
+    if let Some(value) = decode_resolved_blob(
+        res.request_body_hash.as_deref(),
+        res.request_body_present,
+        res.request_body_data.as_deref(),
+        res._request_body_verified,
+    ) {
+        resolved.request_body = value;
+    }
+    if let Some(value) = decode_resolved_blob(
+        res.response_headers_hash.as_deref(),
+        res.response_headers_present,
+        res.response_headers_data.as_deref(),
+        res._response_headers_verified,
+    ) {
+        resolved.response_headers = value;
+    }
+    if let Some(value) = decode_resolved_blob(
+        res.response_body_hash.as_deref(),
+        res.response_body_present,
+        res.response_body_data.as_deref(),
+        res._response_body_verified,
+    ) {
+        resolved.response_body = value;
+    }
+    resolved
+}
+
+/// 按内容寻址结构解析一条日志的正文字段（不经读切换开关，供校验/工具使用）。
+/// 任一引用缺失或哈希不符时对应字段回退为旧列值。
+pub fn resolve_log_content(row: &LogRow) -> Result<LogRow, DbError> {
+    let resolution = with_db(|conn, _| load_detail_resolution(conn, row.id))?;
+    Ok(match resolution {
+        Some(resolution) => apply_detail_resolution(row, &resolution),
+        None => row.clone(),
+    })
+}
+
+/// 内容寻址状态快照（供 API 对账面板/接入方判断能否切读）。
+pub fn content_storage_status() -> Result<ContentStorageStatus, DbError> {
+    with_db(|conn, _| {
+        let settings = content_storage_settings(conn)?;
+        let cursor: i64 = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![CONTENT_BACKFILL_CURSOR_SETTING],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let mut status = conn.query_row(
+            "SELECT COUNT(*),
+                    SUM(CASE WHEN content_state = 1 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN content_state = 2 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN content_state = 0 THEN 1 ELSE 0 END)
+               FROM logs",
+            [],
+            |row| {
+                Ok(ContentStorageStatus {
+                    dual_write_enabled: settings.dual_write_enabled,
+                    reads_enabled: settings.reads_enabled,
+                    reads_ready: false,
+                    reads_active: false,
+                    total: row.get::<_, i64>(0)?,
+                    backfilled: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                    failed: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                    pending: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                    cursor,
+                })
+            },
+        )?;
+        status.reads_ready = reconciled_ready(conn)? && status.pending == 0 && status.failed == 0;
+        status.reads_active = settings.reads_enabled && status.reads_ready;
+        Ok(status)
+    })
+}
+
+/// 详情读取是否已切到内容寻址（列表读取不受影响，仍是 slim 旧列）。
+fn content_reads_active(conn: &Connection) -> Result<bool, DbError> {
+    let settings = content_storage_settings(conn)?;
+    Ok(settings.reads_enabled && reconciled_ready(conn)?)
+}
+
+/// 正常路径只读取版本与 blob，旧正文列用 NULL 占位，避免同一内容重复 I/O。
+const LOG_CONTENT_COLUMNS_L: &str = "l.id, l.task_id, l.executed_at, NULL, NULL, NULL, NULL, l.response_status, NULL, NULL, l.duration_ms, l.error, l.aborted, l.kind, l.parent_log_id, l.matched, l.run_source";
+
 pub fn get_log(id: i64) -> Result<Option<LogRow>, DbError> {
     with_db(|conn, _| {
+        if content_reads_active(conn)? {
+            let mut statement = conn.prepare_cached(&format!(
+                        "SELECT {LOG_CONTENT_COLUMNS_L}, l.content_state,
+                                l.request_version_id IS NOT NULL AND rv.id IS NOT NULL,
+                                rv.url, rv.method, rv.headers_json,
+                                l.request_body_hash, l.request_body_present, rb.data, rb.verified_at,
+                                l.response_headers_hash, l.response_headers_present, rh.data, rh.verified_at,
+                                l.response_body_hash, l.response_body_present, rbd.data, rbd.verified_at
+                           FROM logs l
+                           LEFT JOIN request_versions rv ON rv.id = l.request_version_id
+                           LEFT JOIN body_blobs rb ON rb.hash = l.request_body_hash
+                           LEFT JOIN body_blobs rh ON rh.hash = l.response_headers_hash
+                           LEFT JOIN body_blobs rbd ON rbd.hash = l.response_body_hash
+                          WHERE l.id = ?1"
+                    ))?;
+            let resolved = statement
+                .query_row(params![id], |row| {
+                    Ok((
+                        map_log(row)?,
+                        DetailResolution {
+                            content_state: row.get(17)?,
+                            version_exists: row.get(18)?,
+                            version_url: row.get(19)?,
+                            version_method: row.get(20)?,
+                            version_headers: row.get(21)?,
+                            request_body_hash: row.get(22)?,
+                            request_body_present: row.get(23)?,
+                            request_body_data: row.get(24)?,
+                            _request_body_verified: row.get(25)?,
+                            response_headers_hash: row.get(26)?,
+                            response_headers_present: row.get(27)?,
+                            response_headers_data: row.get(28)?,
+                            _response_headers_verified: row.get(29)?,
+                            response_body_hash: row.get(30)?,
+                            response_body_present: row.get(31)?,
+                            response_body_data: row.get(32)?,
+                            _response_body_verified: row.get(33)?,
+                        },
+                    ))
+                })
+                .ok();
+            if let Some((row, resolution)) = resolved {
+                if detail_resolution_complete(&resolution) {
+                    return Ok(Some(apply_detail_resolution(&row, &resolution)));
+                }
+            }
+        }
         let mut statement = conn.prepare(&format!(
             "SELECT {LOG_FULL_COLUMNS} FROM logs WHERE id = ?1"
         ))?;
         let mut rows = statement.query_map(params![id], map_log)?;
-        Ok(rows.next().transpose()?)
+        match rows.next() {
+            Some(result) => {
+                let row = result?;
+                if content_reads_active(conn)? {
+                    if let Some(resolution) = load_detail_resolution(conn, id)? {
+                        return Ok(Some(apply_detail_resolution(&row, &resolution)));
+                    }
+                }
+                Ok(Some(row))
+            }
+            None => Ok(None),
+        }
     })
 }
 
@@ -1393,8 +2578,9 @@ pub fn list_log_summaries(
 ) -> Result<Vec<LogSummary>, DbError> {
     with_db(|conn, _| {
         // 通知行不单独出现在列表里：作为父任务行的附属数据由 API 聚合返回。
-        let mut sql =
-            format!("SELECT {LOG_SUMMARY_COLUMNS} FROM logs WHERE task_id = ?1 AND kind != 'notify'");
+        let mut sql = format!(
+            "SELECT {LOG_SUMMARY_COLUMNS} FROM logs WHERE task_id = ?1 AND kind != 'notify'"
+        );
         let mut parameters: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(task_id.to_string())];
 
         if let Some(cursor) = before {
@@ -1442,18 +2628,15 @@ pub fn count_log_summaries(
         sql.push_str(outcome.sql_filter());
 
         let mut statement = conn.prepare(&sql)?;
-        let count = statement.query_row(rusqlite::params_from_iter(parameters), |row| row.get(0))?;
+        let count =
+            statement.query_row(rusqlite::params_from_iter(parameters), |row| row.get(0))?;
         Ok(count)
     })
 }
 
 /// 列表页附属通知：按 parent_log_id 批量取 notify 行摘要。
 pub fn list_notify_summaries(parent_ids: &[i64]) -> Result<Vec<LogSummary>, DbError> {
-    let ids: Vec<i64> = parent_ids
-        .iter()
-        .filter(|id| **id > 0)
-        .copied()
-        .collect();
+    let ids: Vec<i64> = parent_ids.iter().filter(|id| **id > 0).copied().collect();
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -1519,8 +2702,8 @@ pub fn upsert_holiday_year(
 /// 全部已缓存的年份（设置页展示与启动回填缓存）。
 pub fn list_holiday_years() -> Result<Vec<(i32, String, i64)>, DbError> {
     with_db(|conn, _| {
-        let mut statement = conn
-            .prepare("SELECT year, days, fetched_at FROM holiday_years ORDER BY year")?;
+        let mut statement =
+            conn.prepare("SELECT year, days, fetched_at FROM holiday_years ORDER BY year")?;
         let rows = statement.query_map([], |row| {
             Ok((row.get::<_, i64>(0)? as i32, row.get(1)?, row.get(2)?))
         })?;
@@ -1531,8 +2714,7 @@ pub fn list_holiday_years() -> Result<Vec<(i32, String, i64)>, DbError> {
 /// 某一年已缓存的节假日 JSON（判断时按年懒加载进内存缓存）。
 pub fn get_holiday_year_days(year: i32) -> Result<Option<String>, DbError> {
     with_db(|conn, _| {
-        let mut statement =
-            conn.prepare("SELECT days FROM holiday_years WHERE year = ?1")?;
+        let mut statement = conn.prepare("SELECT days FROM holiday_years WHERE year = ?1")?;
         let mut rows = statement.query_map(params![year], |row| row.get::<_, String>(0))?;
         match rows.next() {
             Some(result) => Ok(Some(result?)),
@@ -1797,6 +2979,9 @@ pub fn prune_logs(
                 )? as i64;
             }
         }
+        if by_age + by_count > 0 {
+            collect_unreferenced_content(conn)?;
+        }
         Ok(LogPruneOutcome {
             deleted: by_age + by_count,
             by_age,
@@ -1932,17 +3117,18 @@ pub struct LogCleanupOutcome {
     pub vacuum_error: Option<String>,
 }
 
-/// 删除旧日志（或全部），然后 VACUUM 并截断 WAL，让文件真正变小。
+/// 删除旧日志（或全部），截断 WAL，并有界回收增量 auto-vacuum 空闲页。
 ///
 /// `task_id` 限定只清某个任务的日志；None = 全部任务。
-pub fn cleanup_logs(cutoff: Option<i64>, task_id: Option<&str>) -> Result<LogCleanupOutcome, DbError> {
+pub fn cleanup_logs(
+    cutoff: Option<i64>,
+    task_id: Option<&str>,
+) -> Result<LogCleanupOutcome, DbError> {
     let before = get_log_storage_usage();
     let (deleted, vacuum_error) = with_db(|conn, _| {
         let deleted = match (cutoff, task_id) {
             (None, None) => conn.execute("DELETE FROM logs", [])?,
-            (None, Some(id)) => {
-                conn.execute("DELETE FROM logs WHERE task_id = ?1", params![id])?
-            }
+            (None, Some(id)) => conn.execute("DELETE FROM logs WHERE task_id = ?1", params![id])?,
             (Some(value), None) => {
                 conn.execute("DELETE FROM logs WHERE executed_at < ?1", params![value])?
             }
@@ -1951,18 +3137,29 @@ pub fn cleanup_logs(cutoff: Option<i64>, task_id: Option<&str>) -> Result<LogCle
                 params![id, value],
             )?,
         } as i64;
+        if deleted > 0 {
+            collect_unreferenced_content(conn)?;
+        }
         let mut vacuum_error = None;
-        let result = (|| -> rusqlite::Result<()> {
-            conn.execute_batch(
+        let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+        if auto_vacuum == 2 {
+            let result = (|| -> rusqlite::Result<()> {
+                conn.execute_batch(
+                    "PRAGMA wal_checkpoint(TRUNCATE);
+                     PRAGMA incremental_vacuum(64);
+                     PRAGMA wal_checkpoint(TRUNCATE);",
+                )?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                vacuum_error = Some(error.to_string());
+            }
+        } else {
+            vacuum_error = Some("数据库未启用增量 auto-vacuum，本次仅截断 WAL".to_string());
+            let _ = conn.execute_batch(
                 "PRAGMA wal_checkpoint(TRUNCATE);
-                 PRAGMA auto_vacuum = INCREMENTAL;
-                 VACUUM;
                  PRAGMA wal_checkpoint(TRUNCATE);",
-            )?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            vacuum_error = Some(error.to_string());
+            );
         }
         Ok((deleted, vacuum_error))
     })?;
@@ -2167,11 +3364,7 @@ pub fn list_database_tables() -> Result<Vec<DatabaseTable>, DbError> {
 /// 某张表的一页数据（只读）。
 ///
 /// 表名必须在 [`visible_table_names`] 里出现，否则拒绝执行——避免把表名拼进 SQL。
-pub fn list_database_rows(
-    table: &str,
-    limit: i64,
-    offset: i64,
-) -> Result<DatabaseRows, DbError> {
+pub fn list_database_rows(table: &str, limit: i64, offset: i64) -> Result<DatabaseRows, DbError> {
     let limit = limit.clamp(1, 500);
     let offset = offset.max(0);
     with_db(|conn, _| {
@@ -2181,7 +3374,9 @@ pub fn list_database_rows(
         let columns = table_columns(conn, table)?;
         // 表名按 SQL 标识符规则转义（内部双引号要写两遍），否则带引号的表名会破坏语句。
         let quoted = quote_identifier(table);
-        let total: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {quoted}"), [], |row| row.get(0))?;
+        let total: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {quoted}"), [], |row| {
+            row.get(0)
+        })?;
         let mut statement = conn.prepare(&format!("SELECT * FROM {quoted} LIMIT ?1 OFFSET ?2"))?;
         let mut rows = Vec::new();
         let mut query = statement.query(params![limit, offset])?;
@@ -2202,4 +3397,104 @@ pub fn list_database_rows(
             offset,
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::hooks::{AuthAction, Authorization};
+
+    #[test]
+    fn reconcile_releases_the_database_lock_between_batches() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let path =
+            std::env::temp_dir().join(format!("jitter-reconcile-lock-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        init_db(Some(&path.to_string_lossy())).expect("init");
+        with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO tasks (id, name, request_url, window_start, window_end, created_at, updated_at)
+                 VALUES ('lock-task', 'lock task', 'https://example.com', '10:10', '10:20', 1, 1)",
+                [],
+            )?;
+            for id in 1..=3 {
+                conn.execute(
+                    "INSERT INTO logs (task_id, executed_at, request_url, request_method, response_status, kind)
+                     VALUES ('lock-task', ?1, 'https://example.com', 'GET', 200, 'task')",
+                    params![id],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed logs");
+        content_backfill_once().expect("backfill");
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *RECONCILE_BATCH_READY.lock().expect("ready lock") = Some(ready_tx);
+        *RECONCILE_BATCH_RELEASE.lock().expect("release lock") = Some(release_rx);
+        let reconcile = std::thread::spawn(|| content_reconcile(Some(1)).expect("reconcile"));
+
+        if ready_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+            let _ = release_tx.send(());
+            let _ = reconcile.join();
+            panic!("对账未到达批次边界");
+        }
+
+        let (read_tx, read_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = get_schema_version();
+            let _ = read_tx.send(());
+        });
+        let read_during_batch_gap = read_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+        release_tx.send(()).expect("release reconcile");
+        reader.join().expect("reader");
+        let report = reconcile.join().expect("reconcile thread");
+
+        assert!(
+            read_during_batch_gap,
+            "对账批次之间必须释放全局数据库锁，不能阻塞普通读写"
+        );
+        assert_eq!(report.total, 3);
+        assert!(report.ready);
+        close_db();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn failed_auto_vacuum_migration_leaves_the_legacy_database_readable() {
+        let path =
+            std::env::temp_dir().join(format!("jitter-auto-vacuum-failure-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut conn = Connection::open(&path).expect("create legacy database");
+        conn.execute_batch(
+            "CREATE TABLE legacy_marker (value TEXT NOT NULL);
+             INSERT INTO legacy_marker VALUES ('still readable');
+             PRAGMA auto_vacuum = NONE;",
+        )
+        .expect("seed legacy database");
+        conn.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
+            if matches!(context.action, AuthAction::Attach { .. }) {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }));
+
+        let result = enable_incremental_auto_vacuum(&mut conn);
+
+        assert!(result.is_err(), "VACUUM 被拒绝时必须返回迁移失败");
+        let mode: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .expect("read mode");
+        assert_ne!(mode, 2, "失败的 VACUUM 不能伪报迁移成功");
+        let marker: String = conn
+            .query_row("SELECT value FROM legacy_marker", [], |row| row.get(0))
+            .expect("read legacy marker");
+        assert_eq!(marker, "still readable");
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
 }

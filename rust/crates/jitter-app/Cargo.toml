@@ -19,9 +19,12 @@ tokio = { workspace = true }
 axum.workspace = true
 include_dir.workspace = true
 mime_guess.workspace = true
+# runtime v2：第二实例激活客户端（blocking）+ SSE 流 + 测试内异步请求
+reqwest = { workspace = true, features = ["blocking"] }
+futures-util.workspace = true
 
 [dev-dependencies]
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["hooks"] }
 
 [build-dependencies]
 winresource = "0.1"

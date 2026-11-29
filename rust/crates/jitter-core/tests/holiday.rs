@@ -80,5 +80,13 @@ fn list_years_splits_off_and_makeup_days() {
     assert_eq!(entry.days[1].date, "2031-01-03");
     assert_eq!(entry.days[2].date, "2031-01-04");
     assert!(!entry.days[2].is_off_day);
+    jitter_core::db::close_db();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn cache_warmup_failure_does_not_prevent_startup() {
+    jitter_core::db::close_db();
+
+    let _: () = jitter_core::holiday::warm_cache().await;
+}

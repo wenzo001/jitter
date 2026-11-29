@@ -34,13 +34,23 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use crate::content_migration::RESTORE_GATE;
 use crate::ACTUAL_PORT;
 
 /// 进程启动时刻（健康检查里回报运行时长）。
 static STARTED_AT: OnceLock<Instant> = OnceLock::new();
 
-/// 恢复备份时独占持有；所有写请求共享持有，避免在换库期间写旧库或新库。
-static RESTORE_GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+struct TransitionRegistry {
+    draining: bool,
+    pending: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// 全局登记的独立状态转换任务：请求 future 取消后它们仍在收尾，
+/// 关停路径用 `drain_task_transitions` 等这些任务结束。
+static PENDING_TRANSITIONS: Mutex<TransitionRegistry> = Mutex::new(TransitionRegistry {
+    draining: false,
+    pending: Vec::new(),
+});
 
 /// 结果筛选模式下一次最多返回多少条记录。
 ///
@@ -508,12 +518,10 @@ fn parse_task_input(body: &Json) -> Result<NewTaskInput, String> {
     };
 
     if precheck_enabled {
-        let has_local = precheck_weekdays.is_some()
-            || precheck_time.is_some()
-            || precheck_day_type.is_some();
-        let has_host = precheck_require_ac
-            || precheck_require_network
-            || precheck_ip_pattern.is_some();
+        let has_local =
+            precheck_weekdays.is_some() || precheck_time.is_some() || precheck_day_type.is_some();
+        let has_host =
+            precheck_require_ac || precheck_require_network || precheck_ip_pattern.is_some();
         if !has_local && !has_host && precheck_request.is_none() {
             return Err(
                 "启用执行条件时，至少配置本地条件（星期 / 时段 / 工作日 / 电源 / 网络 / 本机 IP）或条件检查 curl 之一"
@@ -638,12 +646,31 @@ fn task_view(task: &db::TaskRow) -> Json {
     view
 }
 
+/// 读一个任务：数据库调用一律放进 `db::blocking` 的串行闭包，async 侧只拿行数据。
+///
+/// 调用方按各自的旧语义映射错误（有的把读失败算成「不存在」，有的算 500）。
+async fn read_task(id: String) -> Result<Option<db::TaskRow>, db::DbError> {
+    db::blocking(move || db::get_task(&id)).await
+}
+
+/// 用已经读到的任务行回一个 `{ task }` 视图。
+///
+/// `task_view` 还要读「上一次执行」，所以它只能在阻塞闭包里跑。
+async fn task_view_response(task: db::TaskRow) -> Response {
+    match db::blocking(move || Ok(task_view(&task))).await {
+        Ok(view) => AxumJson(json!({ "task": view })).into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
 async fn list_tasks() -> Response {
-    match db::list_tasks() {
-        Ok(tasks) => {
-            let views: Vec<Json> = tasks.iter().map(task_view).collect();
-            AxumJson(json!({ "tasks": views })).into_response()
-        }
+    match db::blocking(|| {
+        let tasks = db::list_tasks()?;
+        Ok(tasks.iter().map(task_view).collect::<Vec<_>>())
+    })
+    .await
+    {
+        Ok(views) => AxumJson(json!({ "tasks": views })).into_response(),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
     }
 }
@@ -654,24 +681,102 @@ async fn create_task(AxumJson(body): AxumJson<Json>) -> Response {
         Err(message) => return bad_request(message),
     };
     let id = uuid();
-    match db::create_task(&input, &id, executor::now_ms()) {
-        Ok(task) => {
-            scheduler::schedule_new_task(&task.id);
-            (
-                StatusCode::CREATED,
-                AxumJson(json!({ "task": task_view(&task) })),
-            )
-                .into_response()
-        }
-        Err(error) => bad_request(error.0),
-    }
+    // 插入与排期收尾放进独立转换任务：请求被取消，已落库的任务仍会被排期，
+    // 恢复门读许可同样由转换任务持有，restore 不会插进「写入后、排期前」的空档。
+    task_transition(id.clone(), move || async move {
+        let schedule_id = id.clone();
+        let create_id = id.clone();
+        // 写入与视图读放在同一个闭包：`task_view` 序列化的是本次插入的行，
+        // 排期（`schedule_new_task`）之后不再重读，响应内容与旧实现一致。
+        let view = match db::blocking(move || {
+            let task = db::create_task(&input, &create_id, executor::now_ms())?;
+            Ok(task_view(&task))
+        })
+        .await
+        {
+            Ok(view) => view,
+            Err(error) => return bad_request(error.0),
+        };
+        #[cfg(test)]
+        crate::api::tests::lifecycle_test_gate().await;
+        scheduler::schedule_new_task(&schedule_id).await;
+        (StatusCode::CREATED, AxumJson(json!({ "task": view }))).into_response()
+    })
+    .await
 }
 
 async fn get_task(Path(id): Path<String>) -> Response {
-    match db::get_task(&id) {
-        Ok(Some(task)) => AxumJson(json!({ "task": task_view(&task) })).into_response(),
+    match read_task(id).await {
+        Ok(Some(task)) => task_view_response(task).await,
         Ok(None) => not_found(),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+/// 关停前等待所有已登记的独立转换任务收尾（restore 换库、排期写入都不被打断）。
+/// 每个转换只包含有界数据库操作；必须等它们释放恢复门后才能继续关停。
+pub async fn drain_task_transitions() {
+    let mut pending = {
+        let mut registry = PENDING_TRANSITIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.draining = true;
+        std::mem::take(&mut registry.pending)
+    };
+    pending.retain(|entry| !entry.is_finished());
+    for handle in pending {
+        handle.await.expect("任务状态转换任务异常退出");
+    }
+}
+
+#[cfg(test)]
+fn reopen_task_transitions_for_tests() {
+    let mut registry = PENDING_TRANSITIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry.draining = false;
+    registry.pending.clear();
+}
+
+/// 状态转换的统一入口：真正的转换跑在独立登记的任务里。
+///
+/// 恢复门的读许可与准入守卫都在转换任务内部获取并持有到「写库 + 排期收尾」
+/// 完成：请求 future 被取消不会释放它们，restore 必须等转换结束才能关库换库，
+/// 排期收尾也不会因 scheduler::stop 清空准入而失去保护。
+async fn task_transition<F, Fut>(task_id: String, operation: F) -> Response
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Response> + Send + 'static,
+{
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    {
+        let mut registry = PENDING_TRANSITIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if registry.draining {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Jitter 正在关闭，不能再修改任务",
+            );
+        }
+        let handle = tokio::spawn(async move {
+            let response = {
+                let _restore_permit = RESTORE_GATE.read().await;
+                let _transition = scheduler::TaskTransitionGuard::new(&task_id);
+                operation().await
+            };
+            // 先释放两把锁再交接响应：调用方看到「完成」时读许可一定已经放开。
+            let _ = done_tx.send(response);
+        });
+        registry.pending.retain(|entry| !entry.is_finished());
+        registry.pending.push(handle);
+    };
+    match done_rx.await {
+        Ok(response) => response,
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("任务状态转换任务异常退出：{error}"),
+        ),
     }
 }
 
@@ -680,132 +785,174 @@ async fn update_task(Path(id): Path<String>, AxumJson(body): AxumJson<Json>) -> 
         Ok(input) => input,
         Err(message) => return bad_request(message),
     };
-    scheduler::block_task_runs(&id);
-    match db::update_task_config(&id, &input, executor::now_ms()) {
-        Ok(Some(task)) => {
-            #[cfg(test)]
-            crate::api::tests::lifecycle_test_gate().await;
-            scheduler::schedule_new_task(&task.id);
-            scheduler::finish_task_transition(&id);
-            AxumJson(json!({ "task": task_view(&task) })).into_response()
+    task_transition(id.clone(), move || async move {
+        let transition_id = id.clone();
+        let updated = db::blocking(move || {
+            Ok(
+                match db::update_task_config(&id, &input, executor::now_ms())? {
+                    Some(task) => Some(task_view(&task)),
+                    None => None,
+                },
+            )
+        })
+        .await;
+        #[cfg(test)]
+        crate::api::tests::lifecycle_test_gate().await;
+        match updated {
+            Ok(Some(view)) => {
+                scheduler::schedule_new_task(&transition_id).await;
+                AxumJson(json!({ "task": view })).into_response()
+            }
+            Ok(None) => not_found(),
+            Err(error) => {
+                scheduler::schedule_new_task(&transition_id).await;
+                bad_request(error.0)
+            }
         }
-        Ok(None) => {
-            scheduler::finish_task_transition(&id);
-            not_found()
-        }
-        Err(error) => {
-            scheduler::finish_task_transition(&id);
-            scheduler::schedule_new_task(&id);
-            bad_request(error.0)
-        }
-    }
+    })
+    .await
 }
 
 async fn delete_task(Path(id): Path<String>) -> Response {
-    scheduler::block_task_runs(&id);
-    #[cfg(test)]
-    crate::api::tests::lifecycle_test_gate().await;
-    match db::delete_task(&id) {
-        Ok(outcome) if outcome.deleted => {
-            scheduler::cancel_task(&id);
-            scheduler::finish_task_transition(&id);
-            AxumJson(json!({
-                "ok": true,
-                "id": id,
-                "deleted_logs": outcome.deleted_logs,
-                "deleted_test_runs": outcome.deleted_test_runs,
-            }))
-            .into_response()
+    task_transition(id.clone(), move || async move {
+        let transition_id = id.clone();
+        #[cfg(test)]
+        crate::api::tests::lifecycle_test_gate().await;
+        match db::blocking(move || db::delete_task(&id)).await {
+            Ok(outcome) if outcome.deleted => {
+                scheduler::cancel_task(&transition_id);
+                AxumJson(json!({
+                    "ok": true,
+                    "id": transition_id,
+                    "deleted_logs": outcome.deleted_logs,
+                    "deleted_test_runs": outcome.deleted_test_runs,
+                }))
+                .into_response()
+            }
+            Ok(_) => not_found(),
+            Err(error) => {
+                scheduler::schedule_new_task(&transition_id).await;
+                error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0)
+            }
         }
-        Ok(_) => {
-            scheduler::finish_task_transition(&id);
-            not_found()
-        }
-        Err(error) => {
-            scheduler::finish_task_transition(&id);
-            scheduler::schedule_new_task(&id);
-            error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0)
-        }
-    }
+    })
+    .await
 }
 
 async fn stop_task(Path(id): Path<String>) -> Response {
-    match db::get_task(&id) {
-        Ok(Some(task)) if task.status == "active" => {
-            scheduler::block_task_runs(&id);
-            #[cfg(test)]
-            crate::api::tests::lifecycle_test_gate().await;
-            match db::update_task_status(
+    let task = match read_task(id.clone()).await {
+        Ok(Some(task)) => task,
+        Ok(None) => return not_found(),
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    };
+    if task.status != "active" {
+        return task_view_response(task).await;
+    }
+    task_transition(id.clone(), move || async move {
+        let transition_id = id.clone();
+        #[cfg(test)]
+        crate::api::tests::lifecycle_test_gate().await;
+        let was_paused = task.paused_until.is_some();
+        let fallback = task.clone();
+        // 改状态、清暂停区间、回读并成图放在同一个闭包：
+        // 准入锁（`block_task_runs`）在这些写入收尾前不会放开，旧实现同样不允许插入。
+        let stopped = db::blocking(move || {
+            db::update_task_status(
                 &id,
                 jitter_core::types::TaskStatus::Stopped,
                 None,
                 executor::now_ms(),
-            ) {
-                Ok(()) => {
-                    scheduler::finish_task_transition(&id);
-                    // TS 版停止时一并清掉暂停区间。
-                    if task.paused_until.is_some() {
-                        let _ = db::set_task_pause(&id, None, None, executor::now_ms());
-                    }
-                    let task = db::get_task(&id).ok().flatten().unwrap_or(task);
-                    AxumJson(json!({ "task": task_view(&task) })).into_response()
-                }
-                Err(error) => {
-                    scheduler::finish_task_transition(&id);
-                    scheduler::schedule_new_task(&id);
-                    error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0)
-                }
+            )?;
+            // TS 版停止时一并清掉暂停区间。
+            if was_paused {
+                let _ = db::set_task_pause(&id, None, None, executor::now_ms());
+            }
+            let task = db::get_task(&id).ok().flatten().unwrap_or(fallback);
+            Ok(task_view(&task))
+        })
+        .await;
+        match stopped {
+            Ok(view) => AxumJson(json!({ "task": view })).into_response(),
+            Err(error) => {
+                scheduler::schedule_new_task(&transition_id).await;
+                error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0)
             }
         }
-        Ok(Some(task)) => AxumJson(json!({ "task": task_view(&task) })).into_response(),
-        Ok(None) => not_found(),
-        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
-    }
+    })
+    .await
 }
 
 async fn start_task(Path(id): Path<String>) -> Response {
-    match db::get_task(&id) {
-        Ok(Some(task)) if task.status == "stopped" => {
-            // 与 TS 版一致：恢复 = 状态回 active + 重新排计划。
-            if let Err(error) = db::update_task_status(
-                &id,
+    // 与 update/delete/stop 同一套独立转换收尾：active 提交后即使请求被取消，
+    // 排期（schedule_new_task）与恢复门读许可仍由转换任务持有到收尾完成。
+    task_transition(id.clone(), move || async move {
+        let schedule_id = id.clone();
+        let view_id = id.clone();
+        let read_id = id.clone();
+        let task = match db::blocking(move || db::get_task(&read_id)).await {
+            Ok(Some(task)) => task,
+            Ok(None) => return not_found(),
+            Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+        };
+        if task.status != "stopped" {
+            return task_view_response(task).await;
+        }
+        let was_paused = task.paused_until.is_some();
+        let fallback = task.clone();
+        let status_id = id;
+        // 与 TS 版一致：恢复 = 状态回 active + 清暂停区间。
+        if let Err(error) = db::blocking(move || {
+            db::update_task_status(
+                &status_id,
                 jitter_core::types::TaskStatus::Active,
                 None,
                 executor::now_ms(),
-            ) {
-                return error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0);
+            )?;
+            if was_paused {
+                let _ = db::set_task_pause(&status_id, None, None, executor::now_ms());
             }
-            if task.paused_until.is_some() {
-                let _ = db::set_task_pause(&id, None, None, executor::now_ms());
-            }
-            scheduler::schedule_new_task(&task.id);
-            let task = db::get_task(&id).ok().flatten().unwrap_or(task);
-            AxumJson(json!({ "task": task_view(&task) })).into_response()
+            Ok(())
+        })
+        .await
+        {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0);
         }
-        Ok(Some(task)) => AxumJson(json!({ "task": task_view(&task) })).into_response(),
-        Ok(None) => not_found(),
-        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
-    }
+        #[cfg(test)]
+        crate::api::tests::lifecycle_test_gate().await;
+        scheduler::schedule_new_task(&schedule_id).await;
+        // 回读放在排期之后：旧实现在这里重新取行，响应里带的是刚排好的下次执行时刻。
+        match db::blocking(move || {
+            let task = db::get_task(&view_id).ok().flatten().unwrap_or(fallback);
+            Ok(task_view(&task))
+        })
+        .await
+        {
+            Ok(view) => AxumJson(json!({ "task": view })).into_response(),
+            Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+        }
+    })
+    .await
 }
 
 async fn run_task(Path(id): Path<String>) -> Response {
-    if db::get_task(&id).ok().flatten().is_none() {
-        return not_found();
-    }
-    let Some((run, task)) = scheduler::begin_task_run(
+    let (run, task) = match scheduler::begin_task_run(
         &id,
         tokio_util::sync::CancellationToken::new(),
         scheduler::RunAdmission::Manual,
-    ) else {
-        return conflict("任务正在执行中，请等它结束再试");
+    )
+    .await
+    {
+        scheduler::RunAdmissionResult::Admitted(run, task) => (run, task),
+        scheduler::RunAdmissionResult::Missing => return not_found(),
+        scheduler::RunAdmissionResult::Busy => return conflict("任务正在执行中，请等它结束再试"),
+        scheduler::RunAdmissionResult::DatabaseError(error) => {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0)
+        }
+        _ => return conflict("任务正在更新或停止，请稍后再试"),
     };
     // 与 TS 版一致：同步执行，返回完整结果（页面显示判定与耗时）。
-    let outcome = executor::execute_task_run(
-        &task,
-        &run.cancel,
-        jitter_core::types::RunSource::Manual,
-    )
-    .await;
+    let outcome =
+        executor::execute_task_run(&task, &run.cancel, jitter_core::types::RunSource::Manual).await;
     drop(run);
     run_response(outcome)
 }
@@ -826,6 +973,19 @@ fn run_response(outcome: executor::RunOutcome) -> Response {
     .into_response()
 }
 
+/// 回读任务并成图：读库失败按旧语义退回手上那一行（不改成错误响应）。
+async fn refresh_task_view(id: String, fallback: db::TaskRow) -> Response {
+    match db::blocking(move || {
+        let task = db::get_task(&id).ok().flatten().unwrap_or(fallback);
+        Ok(task_view(&task))
+    })
+    .await
+    {
+        Ok(view) => AxumJson(json!({ "task": view })).into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
 async fn pause_task(Path(id): Path<String>, AxumJson(body): AxumJson<Json>) -> Response {
     let days = body
         .get("days")
@@ -843,46 +1003,61 @@ async fn pause_task(Path(id): Path<String>, AxumJson(body): AxumJson<Json>) -> R
     }
     let now = executor::now_ms();
     let pause = jitter_core::window::pause_interval(now, days, starts_today);
-    match db::get_task(&id) {
-        Ok(Some(task)) if task.status == "active" => {
-            scheduler::cancel_schedule(&id);
-            let stored = StoredSchedule {
-                schedule_kind: Some(task.schedule_kind.clone()),
-                window_start: Some(task.window_start.clone()),
-                window_end: Some(task.window_end.clone()),
-                daily_jitter_minutes: Some(task.daily_jitter_minutes),
-                interval_seconds: task.interval_seconds,
-                interval_jitter_seconds: Some(task.interval_jitter_seconds),
-                interval_start_at: task.interval_start_at,
-            };
-            let spec = match schedule_of(&stored) {
-                Ok(spec) => spec,
-                Err(error) => return bad_request(error.0),
-            };
-            let resume_at = jitter_core::window::pause_resume_at(now, days, starts_today);
-            let next = match jitter_core::schedule::plan_schedule_new(
-                resume_at,
-                &spec,
-                Some(pause),
-                &mut rand_thread(),
-            ) {
-                Ok(next) => next,
-                Err(error) => return bad_request(error.0),
-            };
-            let _ = db::set_task_pause(&id, Some((pause.from, pause.until)), Some(next), now);
-            scheduler::schedule_resume(&id, next);
-            let task = db::get_task(&id).ok().flatten().unwrap_or(task);
-            AxumJson(json!({ "task": task_view(&task) })).into_response()
+    let task = match read_task(id.clone()).await {
+        Ok(Some(task)) => task,
+        Ok(None) => return not_found(),
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    };
+    if task.status != "active" {
+        return bad_request("任务已停止，无法暂停；请先恢复任务");
+    }
+    scheduler::cancel_schedule(&id);
+    let stored = StoredSchedule {
+        schedule_kind: Some(task.schedule_kind.clone()),
+        window_start: Some(task.window_start.clone()),
+        window_end: Some(task.window_end.clone()),
+        daily_jitter_minutes: Some(task.daily_jitter_minutes),
+        interval_seconds: task.interval_seconds,
+        interval_jitter_seconds: Some(task.interval_jitter_seconds),
+        interval_start_at: task.interval_start_at,
+    };
+    let spec = match schedule_of(&stored) {
+        Ok(spec) => spec,
+        Err(error) => return bad_request(error.0),
+    };
+    let resume_at = jitter_core::window::pause_resume_at(now, days, starts_today);
+    let next = match jitter_core::schedule::plan_schedule_new(
+        resume_at,
+        &spec,
+        Some(pause),
+        &mut rand_thread(),
+    ) {
+        Ok(next) => next,
+        Err(error) => return bad_request(error.0),
+    };
+    let resume_id = id.clone();
+    let (pause_from, pause_until) = (pause.from, pause.until);
+    let fallback = task.clone();
+    // 暂停区间落库与回读成图放同一个闭包：中间不会有别的写入插进来。
+    // 定点恢复（schedule_resume）用的是已算好的 `next`，仍在写入之后登记。
+    let paused = db::blocking(move || {
+        let _ = db::set_task_pause(&id, Some((pause_from, pause_until)), Some(next), now);
+        let task = db::get_task(&id).ok().flatten().unwrap_or(fallback);
+        Ok(task_view(&task))
+    })
+    .await;
+    match paused {
+        Ok(view) => {
+            scheduler::schedule_resume(&resume_id, next).await;
+            AxumJson(json!({ "task": view })).into_response()
         }
-        Ok(Some(_)) => bad_request("任务已停止，无法暂停；请先恢复任务"),
-        Ok(None) => not_found(),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
     }
 }
 
 /// 取消暂停（active）或恢复一个已停止的任务（与 TS 版 resumeTask 对齐）。
 async fn resume_task(Path(id): Path<String>) -> Response {
-    let Some(task) = db::get_task(&id).ok().flatten() else {
+    let Some(task) = read_task(id.clone()).await.ok().flatten() else {
         return not_found();
     };
     let now = executor::now_ms();
@@ -906,31 +1081,49 @@ async fn resume_task(Path(id): Path<String>) -> Response {
             match jitter_core::schedule::plan_schedule_new(now, &spec, None, &mut rand_thread()) {
                 Ok(target) => {
                     scheduler::cancel_schedule(&id);
-                    let _ = db::set_task_pause(&id, None, Some(target), now);
-                    scheduler::schedule_resume(&id, target);
+                    let resume_id = id.clone();
+                    let fallback = task.clone();
+                    let cleared = db::blocking(move || {
+                        let _ = db::set_task_pause(&id, None, Some(target), now);
+                        let task = db::get_task(&id).ok().flatten().unwrap_or(fallback);
+                        Ok(task_view(&task))
+                    })
+                    .await;
+                    match cleared {
+                        Ok(view) => {
+                            scheduler::schedule_resume(&resume_id, target).await;
+                            return AxumJson(json!({ "task": view })).into_response();
+                        }
+                        Err(error) => {
+                            return error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0)
+                        }
+                    }
                 }
                 Err(_) => return bad_request("无法重新计算下一次执行"),
             }
         } else if task.next_run_at.is_none() {
             // 修复丢了计划的 active 任务。
-            scheduler::schedule_new_task(&id);
+            scheduler::schedule_new_task(&id).await;
         }
-        let task = db::get_task(&id).ok().flatten().unwrap_or(task);
-        return AxumJson(json!({ "task": task_view(&task) })).into_response();
+        return refresh_task_view(id, task).await;
     }
 
     // stopped → active：恢复调度。
-    if let Err(error) =
-        db::update_task_status(&id, jitter_core::types::TaskStatus::Active, None, now)
+    let was_paused = task.paused_until.is_some();
+    let write_id = id.clone();
+    if let Err(error) = db::blocking(move || {
+        db::update_task_status(&write_id, jitter_core::types::TaskStatus::Active, None, now)?;
+        if was_paused {
+            let _ = db::set_task_pause(&write_id, None, None, now);
+        }
+        Ok(())
+    })
+    .await
     {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0);
     }
-    if task.paused_until.is_some() {
-        let _ = db::set_task_pause(&id, None, None, now);
-    }
-    scheduler::schedule_new_task(&id);
-    let task = db::get_task(&id).ok().flatten().unwrap_or(task);
-    AxumJson(json!({ "task": task_view(&task) })).into_response()
+    scheduler::schedule_new_task(&id).await;
+    refresh_task_view(id, task).await
 }
 
 async fn reorder_tasks(AxumJson(body): AxumJson<Json>) -> Response {
@@ -941,25 +1134,30 @@ async fn reorder_tasks(AxumJson(body): AxumJson<Json>) -> Response {
         .iter()
         .filter_map(|value| value.as_str().map(str::to_string))
         .collect();
-    let existing: Vec<String> = db::list_tasks()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|task| task.id)
-        .collect();
-    let known: std::collections::HashSet<&String> = existing.iter().collect();
-    let unique: std::collections::HashSet<&String> = ids.iter().collect();
-    if ids.len() != existing.len()
-        || unique.len() != ids.len()
-        || ids.iter().any(|id| !known.contains(id))
-    {
-        return conflict("任务列表已变化，请刷新后重试");
-    }
-    match db::reorder_tasks(&ids) {
-        Ok(()) => {
-            let tasks = db::list_tasks().unwrap_or_default();
-            let views: Vec<Json> = tasks.iter().map(task_view).collect();
-            AxumJson(json!({ "ok": true, "tasks": views })).into_response()
+    // 读列表 → 校验 → 写入 → 回读成图：一次串行闭包，保持「校验的就是改的」这个旧顺序。
+    // 读列表失败沿用旧语义（当成空表 → 校验不过 → 409）。
+    let payload = db::blocking(move || {
+        let existing: Vec<String> = db::list_tasks()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|task| task.id)
+            .collect();
+        let known: std::collections::HashSet<&String> = existing.iter().collect();
+        let unique: std::collections::HashSet<&String> = ids.iter().collect();
+        if ids.len() != existing.len()
+            || unique.len() != ids.len()
+            || ids.iter().any(|id| !known.contains(id))
+        {
+            return Ok(None);
         }
+        db::reorder_tasks(&ids)?;
+        let tasks = db::list_tasks().unwrap_or_default();
+        Ok(Some(tasks.iter().map(task_view).collect::<Vec<_>>()))
+    })
+    .await;
+    match payload {
+        Ok(Some(views)) => AxumJson(json!({ "ok": true, "tasks": views })).into_response(),
+        Ok(None) => conflict("任务列表已变化，请刷新后重试"),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
     }
 }
@@ -968,7 +1166,7 @@ async fn list_logs(
     Path(id): Path<String>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let Some(task) = db::get_task(&id).ok().flatten() else {
+    let Some(task) = read_task(id.clone()).await.ok().flatten() else {
         return not_found();
     };
     let config = get_active_config();
@@ -1020,59 +1218,63 @@ async fn list_logs(
 
     // 保留窗口之外的日志不查询、不渲染。
     // 窗口按任务算：任务单独设置过天数就用它自己的，否则用全局的。
-    let global_retention = db::get_effective_retention_days(config.log_retention_days)
-        .unwrap_or(config.log_retention_days);
-    let retention_days = task.log_retention_days.unwrap_or(global_retention);
-    let since = if retention_days > 0 {
-        Some(executor::now_ms() - retention_days * 24 * 60 * 60 * 1000)
-    } else {
-        None
-    };
-
-    match db::list_log_summaries(&id, limit + 1, before, since, outcome) {
-        Ok(mut rows) => {
-            let has_more = rows.len() > limit as usize;
-            if has_more {
-                rows.truncate(limit as usize);
-            }
-            // 通知是任务执行的附属数据：并入父行返回，不再单独成行。
-            let parent_ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
-            let notify_rows = db::list_notify_summaries(&parent_ids).unwrap_or_default();
-            let logs: Vec<Json> = rows
-                .iter()
-                .map(|row| {
-                    let mut value =
-                        serde_json::to_value(row).unwrap_or(Json::Null);
-                    if let Some(object) = value.as_object_mut() {
-                        if let Some(notify) = notify_rows
-                            .iter()
-                            .find(|entry| entry.parent_log_id == Some(row.id))
-                        {
-                            object.insert(
-                                "notify".into(),
-                                serde_json::to_value(notify).unwrap_or(Json::Null),
-                            );
-                        }
-                    }
-                    value
-                })
-                .collect();
-            // 筛选模式下回报匹配总数：用户要知道「共 N 条」，
-            // 才知道看到的这些是不是全部。
-            let matched_total = if filtered {
-                db::count_log_summaries(&id, since, outcome).unwrap_or(0)
-            } else {
-                0
-            };
-            AxumJson(json!({
-                "logs": logs,
-                "has_more": has_more,
-                "retention_days": retention_days,
-                "outcome": outcome.as_str(),
-                "matched_total": matched_total,
-            }))
-            .into_response()
+    // 保留窗口 → 取页 → 并入通知 → 计数：整段读放在同一个闭包里，
+    // 一次读到的就是同一时刻的口径（旧实现里这几步之间也不会插入别的写入）。
+    let default_retention = config.log_retention_days;
+    let task_retention = task.log_retention_days;
+    let payload = db::blocking(move || {
+        let global_retention =
+            db::get_effective_retention_days(default_retention).unwrap_or(default_retention);
+        let retention_days = task_retention.unwrap_or(global_retention);
+        let since = if retention_days > 0 {
+            Some(executor::now_ms() - retention_days * 24 * 60 * 60 * 1000)
+        } else {
+            None
+        };
+        let mut rows = db::list_log_summaries(&id, limit + 1, before, since, outcome)?;
+        let has_more = rows.len() > limit as usize;
+        if has_more {
+            rows.truncate(limit as usize);
         }
+        // 通知是任务执行的附属数据：并入父行返回，不再单独成行。
+        let parent_ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+        let notify_rows = db::list_notify_summaries(&parent_ids).unwrap_or_default();
+        let logs: Vec<Json> = rows
+            .iter()
+            .map(|row| {
+                let mut value = serde_json::to_value(row).unwrap_or(Json::Null);
+                if let Some(object) = value.as_object_mut() {
+                    if let Some(notify) = notify_rows
+                        .iter()
+                        .find(|entry| entry.parent_log_id == Some(row.id))
+                    {
+                        object.insert(
+                            "notify".into(),
+                            serde_json::to_value(notify).unwrap_or(Json::Null),
+                        );
+                    }
+                }
+                value
+            })
+            .collect();
+        // 筛选模式下回报匹配总数：用户要知道「共 N 条」，
+        // 才知道看到的这些是不是全部。
+        let matched_total = if filtered {
+            db::count_log_summaries(&id, since, outcome).unwrap_or(0)
+        } else {
+            0
+        };
+        Ok(json!({
+            "logs": logs,
+            "has_more": has_more,
+            "retention_days": retention_days,
+            "outcome": outcome.as_str(),
+            "matched_total": matched_total,
+        }))
+    })
+    .await;
+    match payload {
+        Ok(body) => AxumJson(body).into_response(),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
     }
 }
@@ -1081,22 +1283,29 @@ async fn get_log_detail(Path(id): Path<String>) -> Response {
     let Ok(log_id) = id.parse::<i64>() else {
         return bad_request("日志 id 必须是数字");
     };
-    match db::get_log(log_id) {
-        Ok(Some(log)) => {
-            // 通知随它的执行详情一起返回；通知行本身不附带。
-            let mut value = serde_json::to_value(&log).unwrap_or(Json::Null);
-            if log.kind != "notify" {
-                if let Ok(Some(notify)) = db::get_notify_by_parent(log.id) {
-                    if let Some(object) = value.as_object_mut() {
-                        object.insert(
-                            "notify".into(),
-                            serde_json::to_value(&notify).unwrap_or(Json::Null),
-                        );
+    match db::blocking(move || {
+        Ok(match db::get_log(log_id)? {
+            Some(log) => {
+                // 通知随它的执行详情一起返回；通知行本身不附带。
+                let mut value = serde_json::to_value(&log).unwrap_or(Json::Null);
+                if log.kind != "notify" {
+                    if let Ok(Some(notify)) = db::get_notify_by_parent(log.id) {
+                        if let Some(object) = value.as_object_mut() {
+                            object.insert(
+                                "notify".into(),
+                                serde_json::to_value(&notify).unwrap_or(Json::Null),
+                            );
+                        }
                     }
                 }
+                Some(value)
             }
-            AxumJson(json!({ "log": value })).into_response()
-        }
+            None => None,
+        })
+    })
+    .await
+    {
+        Ok(Some(value)) => AxumJson(json!({ "log": value })).into_response(),
         Ok(None) => not_found(),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
     }
@@ -1104,7 +1313,9 @@ async fn get_log_detail(Path(id): Path<String>) -> Response {
 
 async fn metrics() -> Response {
     // 与 TS 版一致：报告对象直接作为响应体（页面读 data.overview）。
-    match get_metrics_report(executor::now_ms(), scheduler::running_count(), 20) {
+    // 在跑的报告数取自调度器内存表，先算好再进闭包，避免在阻塞线程里碰调度锁。
+    let running = scheduler::running_count();
+    match db::blocking(move || get_metrics_report(executor::now_ms(), running, 20)).await {
         Ok(report) => AxumJson(report).into_response(),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
     }
@@ -1112,9 +1323,13 @@ async fn metrics() -> Response {
 
 async fn config() -> Response {
     let config = get_active_config();
-    // 保留窗口取「实际生效」值（界面设置覆盖默认）。
-    let retention = db::get_effective_retention_days(config.log_retention_days)
-        .unwrap_or(config.log_retention_days);
+    let default_retention = config.log_retention_days;
+    // 保留窗口取「实际生效」值（界面设置覆盖默认）；读不到沿用旧语义退回默认值。
+    let retention = db::blocking(move || {
+        Ok(db::get_effective_retention_days(default_retention).unwrap_or(default_retention))
+    })
+    .await
+    .unwrap_or(default_retention);
     AxumJson(json!({
         "logsPageSize": config.logs_page_size,
         "defaultWindowMinutes": config.default_window_minutes,
@@ -1126,16 +1341,42 @@ async fn config() -> Response {
     .into_response()
 }
 
+/// 防休眠真实读数（阶段 7 状态机）：期望 desired 与实际 active/state 分开回报，
+/// 前端不得把 desired 当 active。
+fn prevent_sleep_status_json() -> Json {
+    let status = jitter_core::host::prevent_sleep_status();
+    json!({
+        "desired": status.desired,
+        "active": status.active,
+        "state": status.state.as_str(),
+        "onAcPower": status.on_ac_power,
+        "reason": status.reason,
+    })
+}
+
+fn attach_prevent_sleep_status(mut payload: Json) -> Json {
+    payload["preventSleepStatus"] = prevent_sleep_status_json();
+    payload
+}
+
 async fn get_settings() -> Response {
     let config = get_active_config();
-    let retention = db::get_effective_retention_days(config.log_retention_days).unwrap_or(30);
-    AxumJson(json!({
-        "logRetentionDays": retention,
-        "logMaxRowsPerTask": config.log_max_rows_per_task,
-        "skipTlsVerify": db::get_skip_tls_verify(),
-        "preventSleepOnAc": db::get_prevent_sleep_on_ac(),
-    }))
-    .into_response()
+    let default_retention = config.log_retention_days;
+    let log_max_rows_per_task = config.log_max_rows_per_task;
+    let payload = db::blocking(move || {
+        Ok(json!({
+            "logRetentionDays": db::get_effective_retention_days(default_retention).unwrap_or(30),
+            "logMaxRowsPerTask": log_max_rows_per_task,
+            "skipTlsVerify": db::get_skip_tls_verify(),
+            "preventSleepOnAc": db::get_prevent_sleep_on_ac(),
+        }))
+    })
+    .await;
+    match payload {
+        // preventSleepOnAc 保持「期望」语义（兼容旧版），另附真实状态读数。
+        Ok(payload) => AxumJson(attach_prevent_sleep_status(payload)).into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1153,21 +1394,31 @@ async fn update_settings(AxumJson(body): AxumJson<SettingsBody>) -> Response {
         if !(0..=3650).contains(&days) {
             return bad_request("保留天数必须是 0–3650");
         }
-        if let Err(error) = db::set_setting(db::LOG_RETENTION_SETTING, Some(&days.to_string())) {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0);
-        }
     }
-    if let Some(skip) = body.skip_tls_verify {
-        let value = if skip { "1" } else { "0" };
-        if let Err(error) = db::set_setting(db::SKIP_TLS_VERIFY_SETTING, Some(value)) {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0);
+    let days = body.log_retention_days;
+    let skip = body.skip_tls_verify;
+    let prevent = body.prevent_sleep_on_ac;
+    // 三项设置按原顺序写在同一个串行闭包里：任一项失败即中断，
+    // 已写入的前面几项保留（与旧实现逐项写入后早退出的结果一致）。
+    if let Err(error) = db::blocking(move || {
+        if let Some(days) = days {
+            db::set_setting(db::LOG_RETENTION_SETTING, Some(&days.to_string()))?;
         }
+        if let Some(skip) = skip {
+            let value = if skip { "1" } else { "0" };
+            db::set_setting(db::SKIP_TLS_VERIFY_SETTING, Some(value))?;
+        }
+        if let Some(prevent) = prevent {
+            let value = if prevent { "1" } else { "0" };
+            db::set_setting(db::PREVENT_SLEEP_ON_AC_SETTING, Some(value))?;
+        }
+        Ok(())
+    })
+    .await
+    {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0);
     }
-    if let Some(prevent) = body.prevent_sleep_on_ac {
-        let value = if prevent { "1" } else { "0" };
-        if let Err(error) = db::set_setting(db::PREVENT_SLEEP_ON_AC_SETTING, Some(value)) {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0);
-        }
+    if let Some(prevent) = prevent {
         jitter_core::host::set_prevent_sleep(prevent);
     }
     get_settings().await
@@ -1186,71 +1437,99 @@ async fn system_environment() -> Response {
             })
         })
         .collect();
+    // 设置项读库放在闭包里；读不到按旧语义算成「未开启」。
+    let prevent_sleep_on_ac = db::blocking(|| Ok(db::get_prevent_sleep_on_ac()))
+        .await
+        .unwrap_or(false);
     AxumJson(json!({
         "onAcPower": environment.on_ac_power,
         "localIps": environment.local_ips,
         "networks": networks,
-        "preventSleepOnAc": db::get_prevent_sleep_on_ac(),
+        "preventSleepOnAc": prevent_sleep_on_ac,
+        "preventSleepStatus": prevent_sleep_status_json(),
     }))
     .into_response()
 }
 
 /// 已缓存的节假日年份（设置页可视化 + 表单判断「工作日 / 休息日」选项是否可用）。
 async fn system_holiday() -> Response {
-    AxumJson(json!({
-        "years": jitter_core::holiday::list_years(),
-        "hasCurrentYear": jitter_core::holiday::has_current_year_data(executor::now_ms()),
-        "today": jitter_core::holiday::today_info(executor::now_ms()),
-    }))
-    .into_response()
+    // 节假日缓存首次访问要回填数据库，整段读放在闭包里。
+    let payload = db::blocking(|| {
+        Ok(json!({
+            "years": jitter_core::holiday::list_years(),
+            "hasCurrentYear": jitter_core::holiday::has_current_year_data(executor::now_ms()),
+            "today": jitter_core::holiday::today_info(executor::now_ms()),
+        }))
+    })
+    .await;
+    match payload {
+        Ok(payload) => AxumJson(payload).into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
 }
 
 /// 某年某月的逐日归类（日历面板：工作日 / 休息日 / 法定节假日 / 调休）。
-async fn system_holiday_month(Query(params): Query<std::collections::HashMap<String, String>>) -> Response {
+async fn system_holiday_month(
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
     let now = executor::now_ms();
-    let today = jitter_core::holiday::today_info(now);
-    let current_year = today
-        .date
-        .get(..4)
-        .and_then(|value| value.parse::<i32>().ok())
-        .unwrap_or(1970);
-    let current_month = today
-        .date
-        .get(5..7)
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(1);
-    let year = params
-        .get("year")
-        .and_then(|value| value.parse::<i32>().ok())
-        .filter(|value| (1970..=2999).contains(value))
-        .unwrap_or(current_year);
-    let month = params
-        .get("month")
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|value| (1..=12).contains(value))
-        .unwrap_or(current_month);
-    AxumJson(json!({
-        "year": year,
-        "month": month,
-        "today": today,
-        "days": jitter_core::holiday::month_info(year, month),
-    }))
-    .into_response()
+    // 年份缺数据时 today_info / month_info 会回查数据库，整段读放在同一个闭包里。
+    let payload = db::blocking(move || {
+        let today = jitter_core::holiday::today_info(now);
+        let current_year = today
+            .date
+            .get(..4)
+            .and_then(|value| value.parse::<i32>().ok())
+            .unwrap_or(1970);
+        let current_month = today
+            .date
+            .get(5..7)
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(1);
+        let year = params
+            .get("year")
+            .and_then(|value| value.parse::<i32>().ok())
+            .filter(|value| (1970..=2999).contains(value))
+            .unwrap_or(current_year);
+        let month = params
+            .get("month")
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|value| (1..=12).contains(value))
+            .unwrap_or(current_month);
+        Ok(json!({
+            "year": year,
+            "month": month,
+            "today": today,
+            "days": jitter_core::holiday::month_info(year, month),
+        }))
+    })
+    .await;
+    match payload {
+        Ok(payload) => AxumJson(payload).into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
 }
 
 /// 数据库里的全部表（只读浏览用）。
 async fn database_tables() -> Response {
-    match db::list_database_tables() {
+    match db::blocking(|| db::list_database_tables()).await {
         Ok(tables) => AxumJson(json!({ "tables": tables })).into_response(),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
     }
 }
 
 /// 某张表的一页数据（只读浏览用）。
-async fn database_rows(Query(params): Query<std::collections::HashMap<String, String>>) -> Response {
-    let Some(table) = params.get("table").map(|value| value.trim()).filter(|value| !value.is_empty()) else {
+async fn database_rows(
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(table) = params
+        .get("table")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    else {
         return bad_request("缺少 table 参数");
     };
+    let table = table.to_string();
     let limit = params
         .get("limit")
         .and_then(|value| value.parse::<i64>().ok())
@@ -1259,7 +1538,7 @@ async fn database_rows(Query(params): Query<std::collections::HashMap<String, St
         .get("offset")
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(0);
-    match db::list_database_rows(table, limit, offset) {
+    match db::blocking(move || db::list_database_rows(&table, limit, offset)).await {
         Ok(rows) => AxumJson(json!(rows)).into_response(),
         Err(error) => error_response(StatusCode::BAD_REQUEST, error.0),
     }
@@ -1268,14 +1547,21 @@ async fn database_rows(Query(params): Query<std::collections::HashMap<String, St
 /// 手动拉取节假日数据（去年 / 今年 / 明年三年，成功的覆盖本地）。
 async fn system_holiday_refresh() -> Response {
     let (refreshed, errors) = jitter_core::holiday::refresh_years().await;
-    AxumJson(json!({
-        "years": jitter_core::holiday::list_years(),
-        "hasCurrentYear": jitter_core::holiday::has_current_year_data(executor::now_ms()),
-        "today": jitter_core::holiday::today_info(executor::now_ms()),
-        "refreshed": refreshed,
-        "errors": errors,
-    }))
-    .into_response()
+    // 拉取本身在 core 的异步任务里完成；这里读缓存后的结果走闭包。
+    let payload = db::blocking(move || {
+        Ok(json!({
+            "years": jitter_core::holiday::list_years(),
+            "hasCurrentYear": jitter_core::holiday::has_current_year_data(executor::now_ms()),
+            "today": jitter_core::holiday::today_info(executor::now_ms()),
+            "refreshed": refreshed,
+            "errors": errors,
+        }))
+    })
+    .await;
+    match payload {
+        Ok(payload) => AxumJson(payload).into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
 }
 
 async fn cleanup_logs(AxumJson(body): AxumJson<Json>) -> Response {
@@ -1298,7 +1584,7 @@ async fn cleanup_logs(AxumJson(body): AxumJson<Json>) -> Response {
         if confirm != Json::from("DELETE_ALL") {
             return bad_request("全部清除需要二次确认：confirm 必须为 \"DELETE_ALL\"");
         }
-        return match db::cleanup_logs(None, task_id.as_deref()) {
+        return match db::blocking(move || db::cleanup_logs(None, task_id.as_deref())).await {
             Ok(outcome) => AxumJson(outcome).into_response(),
             Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
         };
@@ -1337,7 +1623,7 @@ async fn cleanup_logs(AxumJson(body): AxumJson<Json>) -> Response {
         }
         None => Some(executor::now_ms() - days * DAY_MS),
     };
-    match db::cleanup_logs(cutoff, task_id.as_deref()) {
+    match db::blocking(move || db::cleanup_logs(cutoff, task_id.as_deref())).await {
         Ok(outcome) => AxumJson(outcome).into_response(),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
     }
@@ -1352,12 +1638,16 @@ fn tier_list() -> String {
 }
 
 /// 清理预检：`?task_id=xxx` 只统计这个任务，不带则是全部任务。
-async fn cleanup_preview(Query(query): Query<std::collections::HashMap<String, String>>) -> Response {
+async fn cleanup_preview(
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
     let task_id = query
         .get("task_id")
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
-    match db::get_log_cleanup_preview(executor::now_ms(), task_id.as_deref()) {
+    match db::blocking(move || db::get_log_cleanup_preview(executor::now_ms(), task_id.as_deref()))
+        .await
+    {
         Ok(preview) => AxumJson(preview).into_response(),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
     }
@@ -1481,21 +1771,33 @@ async fn test_bench_run(AxumJson(body): AxumJson<Json>) -> Response {
         .get("task_id")
         .and_then(|value| value.as_str())
         .map(str::trim)
-        .filter(|text| !text.is_empty());
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
     if let Some(task_id) = task_id {
-        if db::get_task(task_id).ok().flatten().is_some() {
-            let ok = !result.summary.skipped
-                && result.summary.matched
-                && result.summary.error.is_none()
-                && !result.summary.notify_failed;
-            let summary =
-                serde_json::to_string(&result.summary).unwrap_or_else(|_| "{}".to_string());
-            let steps = serde_json::to_string(&result.steps).unwrap_or_else(|_| "[]".to_string());
-            match db::insert_test_run(task_id, ok, &summary, &steps, executor::now_ms()) {
-                Ok(id) => test_run_id = Some(id),
-                Err(error) => tracing::error!("保存测试记录失败: {error}"),
+        // 序列化在 async 侧做（纯计算），存在性检查与留档写入放在同一个闭包里，
+        // 保持「任务还在 → 才留档」这个旧判定与写入的先后关系。
+        let ok = !result.summary.skipped
+            && result.summary.matched
+            && result.summary.error.is_none()
+            && !result.summary.notify_failed;
+        let summary = serde_json::to_string(&result.summary).unwrap_or_else(|_| "{}".to_string());
+        let steps = serde_json::to_string(&result.steps).unwrap_or_else(|_| "[]".to_string());
+        test_run_id = db::blocking(move || {
+            if db::get_task(&task_id).ok().flatten().is_none() {
+                return Ok(None);
             }
-        }
+            Ok(
+                match db::insert_test_run(&task_id, ok, &summary, &steps, executor::now_ms()) {
+                    Ok(id) => Some(id),
+                    Err(error) => {
+                        tracing::error!("保存测试记录失败: {error}");
+                        None
+                    }
+                },
+            )
+        })
+        .await
+        .unwrap_or(None);
     }
     AxumJson(json!({ "result": result, "test_run_id": test_run_id })).into_response()
 }
@@ -1506,22 +1808,30 @@ fn parse_json_column(raw: &str) -> Json {
 
 /// 某个任务的测试留档（最近 10 次的概要）。
 async fn task_test_runs(Path(id): Path<String>) -> Response {
-    if db::get_task(&id).ok().flatten().is_none() {
-        return not_found();
-    }
-    let runs: Vec<Json> = db::list_test_runs(&id, 10)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|run| {
-            json!({
-                "id": run.id,
-                "created_at": run.created_at,
-                "ok": run.ok,
-                "summary": parse_json_column(&run.summary),
+    match db::blocking(move || {
+        if db::get_task(&id).ok().flatten().is_none() {
+            return Ok(None);
+        }
+        let runs: Vec<Json> = db::list_test_runs(&id, 10)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|run| {
+                json!({
+                    "id": run.id,
+                    "created_at": run.created_at,
+                    "ok": run.ok,
+                    "summary": parse_json_column(&run.summary),
+                })
             })
-        })
-        .collect();
-    AxumJson(json!({ "runs": runs })).into_response()
+            .collect();
+        Ok(Some(runs))
+    })
+    .await
+    {
+        Ok(Some(runs)) => AxumJson(json!({ "runs": runs })).into_response(),
+        Ok(None) => not_found(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
 }
 
 /// 单条测试留档（含全部步骤）。
@@ -1529,18 +1839,22 @@ async fn test_run_detail(Path(id): Path<String>) -> Response {
     let Ok(log_id) = id.parse::<i64>() else {
         return bad_request("测试记录 ID 无效");
     };
-    match db::get_test_run(log_id) {
-        Ok(Some(run)) => AxumJson(json!({
-            "run": {
+    match db::blocking(move || {
+        Ok(match db::get_test_run(log_id)? {
+            Some(run) => Some(json!({
                 "id": run.id,
                 "task_id": run.task_id,
                 "created_at": run.created_at,
                 "ok": run.ok,
                 "summary": parse_json_column(&run.summary),
                 "steps": parse_json_column(&run.steps),
-            }
-        }))
-        .into_response(),
+            })),
+            None => None,
+        })
+    })
+    .await
+    {
+        Ok(Some(run)) => AxumJson(json!({ "run": run })).into_response(),
         Ok(None) => error_response(StatusCode::NOT_FOUND, "测试记录不存在"),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
     }
@@ -1548,7 +1862,11 @@ async fn test_run_detail(Path(id): Path<String>) -> Response {
 
 /// 健康检查：顺带回报运行时长、路径与最近一次错误，界面据此提示用户。
 async fn health() -> Response {
-    health_response(db::list_tasks().is_ok())
+    // 「数据库能不能读」必须真的在数据库上探一次，读不动就报 503。
+    let db_ok = db::blocking(|| Ok(db::list_tasks().is_ok()))
+        .await
+        .unwrap_or(false);
+    health_response(db_ok)
 }
 
 fn health_response(db_ok: bool) -> Response {
@@ -1562,20 +1880,25 @@ fn health_response(db_ok: bool) -> Response {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (status, AxumJson(json!({
-        "ok": db_ok,
-        "now": executor::now_ms(),
-        "version": jitter_core::VERSION,
-        "uptimeMs": started_at().elapsed().as_millis() as u64,
-        "dbOk": db_ok,
-        "dbPath": config.db_path,
-        "logDir": jitter_core::logging::log_dir(&config.db_path).to_string_lossy().to_string(),
-        "lastError": match last_error {
-            Some((at, message)) => json!({ "at": at, "message": message }),
-            None => Json::Null,
-        },
-    })))
-    .into_response()
+    (
+        status,
+        AxumJson(json!({
+            "ok": db_ok,
+            "now": executor::now_ms(),
+            "version": jitter_core::VERSION,
+            "uptimeMs": started_at().elapsed().as_millis() as u64,
+            "dbOk": db_ok,
+            "dbPath": config.db_path,
+            "logDir": jitter_core::logging::log_dir(&config.db_path).to_string_lossy().to_string(),
+            "lastError": match last_error {
+                Some((at, message)) => json!({ "at": at, "message": message }),
+                None => Json::Null,
+            },
+            // 防休眠真实读数：health 轮询顺带回报 active/degraded。
+            "preventSleep": prevent_sleep_status_json(),
+        })),
+    )
+        .into_response()
 }
 
 /// 运行日志文件列表（界面「运行日志」面板用）。
@@ -1668,11 +1991,7 @@ code{background:#f1f4f9;border-radius:4px;padding:1px 5px;font-size:12.5px}
 <script>fetch('/api/system/logs').then(r=>r.json()).then(d=>{const el=document.getElementById('logdir');
 if(el&&d&&d.dir)el.textContent='日志目录：'+d.dir;}).catch(()=>{});</script>
 </body></html>"#;
-    (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        html,
-    )
-        .into_response()
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
 }
 
 async fn index() -> Response {
@@ -1734,7 +2053,13 @@ async fn backup_list() -> Response {
 
 async fn backup_create() -> Response {
     let db_path = current_db_path();
-    match backup::create_backup(&db_path, backup::now_ms()) {
+    // 快照要在库里跑 wal_checkpoint + VACUUM INTO，整段挪进串行闭包，
+    // 既不挡 async worker，也保证快照期间没有别的写插进来。
+    let create = db::blocking(move || {
+        backup::create_backup(&db_path, backup::now_ms()).map_err(|error| db::DbError(error.0))
+    })
+    .await;
+    match create {
         Ok(entry) => AxumJson(json!({ "ok": true, "backup": entry })).into_response(),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
     }
@@ -1779,7 +2104,14 @@ async fn backup_upload(
         return bad_request("缺少文件名（?name=）");
     }
     let db_path = current_db_path();
-    match backup::save_uploaded_backup(&db_path, &name, &body) {
+    // 落盘 + 只读打开校验都是重活，整体放进阻塞闭包；错误仍按旧语义回 400。
+    let name_for_db = name.clone();
+    let save = db::blocking(move || {
+        backup::save_uploaded_backup(&db_path, &name_for_db, &body)
+            .map_err(|error| db::DbError(error.0))
+    })
+    .await;
+    match save {
         Ok(entry) => AxumJson(json!({ "ok": true, "backup": entry })).into_response(),
         Err(error) => bad_request(error.0),
     }
@@ -1802,10 +2134,18 @@ async fn backup_delete(AxumJson(body): AxumJson<BackupNameBody>) -> Response {
 }
 
 async fn restart_service_after_restore(db_path: &str) -> Result<(), String> {
-    db::init_db(Some(db_path)).map_err(|error| format!("数据库重新打开失败：{error}"))?;
+    let path = db_path.to_string();
+    // 重新开库（建表 + 迁移）是同步 SQLite 工作，放进阻塞闭包。
+    db::blocking(move || db::init_db(Some(&path)).map_err(|error| db::DbError(error.0)))
+        .await
+        .map_err(|error| format!("数据库重新打开失败：{error}"))?;
+    crate::content_migration::enable_content_storage_writes()
+        .await
+        .map_err(|error| format!("日志内容双写启用失败：{error}"))?;
     scheduler::start()
         .await
         .map_err(|error| format!("调度重新启动失败：{error:#}"))?;
+    crate::content_migration::notify_content_storage_migration();
     Ok(())
 }
 
@@ -1842,16 +2182,45 @@ async fn backup_restore(AxumJson(body): AxumJson<BackupNameBody>) -> Response {
     let Some(name) = body.name.filter(|value| !value.is_empty()) else {
         return bad_request("缺少 name");
     };
+    // 请求断开不能撤回已经关库的恢复；丢弃 JoinHandle 也不会取消后台任务。
+    match tokio::spawn(restore_backup(name)).await {
+        Ok(response) => response,
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("恢复任务异常终止，请检查数据库状态：{error}"),
+        ),
+    }
+}
+
+async fn restore_backup(name: String) -> Response {
     let _restore_permit = RESTORE_GATE.write().await;
     let db_path = current_db_path();
     let db_path_string = get_active_config().db_path.clone();
-    let backup_path = match backup::validate_restore_backup(&db_path, &name) {
+    // 校验要只读打开 SQLite 跑 quick_check，放进闭包；失败仍按旧语义回 400。
+    let validate_path = db_path.clone();
+    let validate_name = name.clone();
+    let backup_path = match db::blocking(move || {
+        backup::validate_restore_backup(&validate_path, &validate_name)
+            .map_err(|error| db::DbError(error.0))
+    })
+    .await
+    {
         Ok(path) => path,
         Err(error) => return bad_request(error.0),
     };
 
     scheduler::stop().await;
-    let safety_name = match backup::create_backup(&db_path, backup::now_ms()) {
+    // 安全快照与关库必须在同一个串行闭包里：快照落地后立刻释放连接，
+    // 中间不会插入别的读写，也不会有别的请求把库重新打开。
+    let snapshot_path = db_path.clone();
+    let snapshot = db::blocking(move || {
+        let safety = backup::create_backup(&snapshot_path, backup::now_ms())
+            .map_err(|error| db::DbError(error.0))?;
+        db::close_db();
+        Ok(safety)
+    })
+    .await;
+    let safety_name = match snapshot {
         Ok(safety) => safety.name,
         Err(error) => {
             let recovery = restart_service_after_restore(&db_path_string).await;
@@ -1871,12 +2240,17 @@ async fn backup_restore(AxumJson(body): AxumJson<BackupNameBody>) -> Response {
             return error_response(status, message);
         }
     };
-    db::close_db();
-    if let Err(error) = backup::swap_database_with_version(
-        &db_path,
-        &backup_path,
-        db::SCHEMA_VERSION,
-    ) {
+    #[cfg(test)]
+    crate::api::tests::lifecycle_test_gate().await;
+    // 换文件（含拷贝与二次校验）也是重活，且此时库已关闭，串行闭包足够安全。
+    let swap_db_path = db_path.clone();
+    let swap_backup = backup_path.clone();
+    let swap = db::blocking(move || {
+        backup::swap_database_with_version(&swap_db_path, &swap_backup, db::SCHEMA_VERSION)
+            .map_err(|error| db::DbError(error.0))
+    })
+    .await;
+    if let Err(error) = swap {
         if let Err(recovery_error) = restart_service_after_restore(&db_path_string).await {
             return error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1893,7 +2267,12 @@ async fn backup_restore(AxumJson(body): AxumJson<BackupNameBody>) -> Response {
 
     match restored {
         Ok(()) => {
-            if let Err(error) = backup::finalize_swap(&db_path) {
+            let finalize_path = db_path.clone();
+            let finalize = db::blocking(move || {
+                backup::finalize_swap(&finalize_path).map_err(|error| db::DbError(error.0))
+            })
+            .await;
+            if let Err(error) = finalize {
                 tracing::warn!("恢复成功，但清理安全副本失败: {error}");
             }
             AxumJson(json!({
@@ -1906,8 +2285,14 @@ async fn backup_restore(AxumJson(body): AxumJson<BackupNameBody>) -> Response {
         Err(error) => {
             tracing::error!("恢复备份失败，正在回滚: {error}");
             scheduler::stop().await;
-            db::close_db();
-            let rollback = backup::rollback_swap(&db_path).map_err(|error| error.0);
+            // 关库与还原安全副本同处一个闭包，回滚期间不会有请求重新开库。
+            let rollback_path = db_path.clone();
+            let rollback = db::blocking(move || {
+                db::close_db();
+                backup::rollback_swap(&rollback_path).map_err(|error| db::DbError(error.0))
+            })
+            .await
+            .map_err(|error| error.0);
             let recovery = restart_service_after_restore(&db_path_string).await;
             let (status, message) = restore_failure(&error, rollback, recovery);
             error_response(status, message)
@@ -1934,18 +2319,44 @@ struct UpdateApplyBody {
 }
 
 async fn update_apply(AxumJson(body): AxumJson<UpdateApplyBody>) -> Response {
+    update_apply_using(
+        body,
+        || updater::check_for_update(),
+        |info| async move { updater::apply_update(&info).await },
+    )
+    .await
+}
+
+async fn update_apply_using<C, CF, A, AF>(body: UpdateApplyBody, check: C, apply: A) -> Response
+where
+    C: FnOnce() -> CF,
+    CF: std::future::Future<Output = updater::UpdateInfo>,
+    A: FnOnce(updater::UpdateInfo) -> AF + Send + 'static,
+    AF: std::future::Future<Output = (bool, String)> + Send + 'static,
+{
     if body.confirm != Some(true) {
         return AxumJson(json!({ "ok": false, "message": "需要确认后才能升级" })).into_response();
     }
-    let info = updater::check_for_update().await;
-    let (ok, message) = updater::apply_update(&info).await;
-    if ok {
-        // 新二进制已经被启动；本进程让位退出。
-        tokio::spawn(async {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            std::process::exit(0);
-        });
-    }
+    let info = check().await;
+    // 文件替换一旦开始，请求断开不能撤回安装或撤销随后的进程退出。
+    let result = tokio::spawn(async move {
+        let (ok, message) = apply(info).await;
+        if ok {
+            tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                std::process::exit(0);
+            });
+        }
+        (ok, message)
+    })
+    .await;
+    let (ok, message) = match result {
+        Ok(result) => result,
+        Err(error) => (
+            false,
+            format!("升级任务异常终止，请检查程序文件状态：{error}"),
+        ),
+    };
     AxumJson(json!({ "ok": ok, "message": message })).into_response()
 }
 
@@ -1988,7 +2399,10 @@ fn rand_thread() -> impl FnMut() -> f64 {
 
 fn split_host_port(value: &str) -> Option<(&str, Option<u16>)> {
     let value = value.trim();
-    if value.is_empty() || value.contains(['/', '@', '?', '#']) || value.chars().any(char::is_whitespace) {
+    if value.is_empty()
+        || value.contains(['/', '@', '?', '#'])
+        || value.chars().any(char::is_whitespace)
+    {
         return None;
     }
     if let Some(rest) = value.strip_prefix('[') {
@@ -2016,14 +2430,22 @@ fn host_is_allowed(host_header: &str, bound_host: &str, actual_port: u16) -> boo
     if port.unwrap_or(80) != actual_port {
         return false;
     }
-    let host = host.trim_matches('[').trim_matches(']').to_ascii_lowercase();
-    let bound = bound_host.trim_matches('[').trim_matches(']').to_ascii_lowercase();
+    let host = host
+        .trim_matches('[')
+        .trim_matches(']')
+        .to_ascii_lowercase();
+    let bound = bound_host
+        .trim_matches('[')
+        .trim_matches(']')
+        .to_ascii_lowercase();
     let loopback = matches!(bound.as_str(), "localhost" | "127.0.0.1" | "::1");
     if loopback {
         return matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1");
     }
     if matches!(bound.as_str(), "0.0.0.0" | "::") {
-        return host.parse::<std::net::IpAddr>().is_ok_and(|ip| !ip.is_unspecified());
+        return host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| !ip.is_unspecified());
     }
     host == bound
 }
@@ -2042,8 +2464,23 @@ fn origin_is_allowed(origin: &str, host_header: &str) -> bool {
     let Some((host, host_port)) = split_host_port(host_header) else {
         return false;
     };
-    origin_host.eq_ignore_ascii_case(host)
-        && origin_port.unwrap_or(80) == host_port.unwrap_or(80)
+    origin_host.eq_ignore_ascii_case(host) && origin_port.unwrap_or(80) == host_port.unwrap_or(80)
+}
+
+/// 使用独立转换任务收尾的路由：恢复门的读许可由转换任务自己获取。
+///
+/// 这些路由的请求侧必须不再共享持有读锁，否则一旦 restore 排队写锁，
+/// 转换任务排在写锁之后、请求又等待转换任务，会形成三方死锁。
+fn is_detached_transition_route(method: &axum::http::Method, path: &str) -> bool {
+    if method == axum::http::Method::PUT || method == axum::http::Method::DELETE {
+        return path.starts_with("/api/tasks/");
+    }
+    if method == axum::http::Method::POST {
+        return path == "/api/tasks"
+            || (path.starts_with("/api/tasks/")
+                && (path.ends_with("/stop") || path.ends_with("/start")));
+    }
+    false
 }
 
 async fn local_boundary_middleware(request: Request, next: Next) -> Response {
@@ -2053,10 +2490,13 @@ async fn local_boundary_middleware(request: Request, next: Next) -> Response {
     let is_scheduler_run = request.method() == axum::http::Method::POST
         && path.starts_with("/api/tasks/")
         && path.ends_with("/run");
+    // 转换路由的恢复门读许可移入独立转换任务，请求侧不持有，取消即失效的问题不复存在。
+    let is_detached_transition = is_detached_transition_route(request.method(), path);
     let _write_permit = if request.method() != axum::http::Method::GET
         && request.method() != axum::http::Method::HEAD
         && !is_restore
         && !is_scheduler_run
+        && !is_detached_transition
     {
         Some(RESTORE_GATE.read().await)
     } else {
@@ -2134,6 +2574,7 @@ pub fn build_router() -> Router {
         .route("/api/update/check", get(update_check))
         .route("/api/update/progress", get(update_progress))
         .route("/api/update/apply", post(update_apply))
+        .merge(crate::runtime::runtime_router())
         // 备份导入可能携带大文件（数据库快照）。
         .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024))
         .layer(middleware::from_fn(local_boundary_middleware))
@@ -2172,7 +2613,8 @@ pub(crate) mod tests {
 
     async fn test_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let router = Router::new()
-            .route("/api/tasks", post(|| async { StatusCode::OK }))
+            // 普通写路由（非转换收尾路由）：读许可仍由请求侧在中间件里持有。
+            .route("/api/settings", post(|| async { StatusCode::OK }))
             .route("/api/backup/restore", post(|| async { StatusCode::OK }))
             .layer(middleware::from_fn(local_boundary_middleware));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2190,13 +2632,749 @@ pub(crate) mod tests {
         let mut stream = tokio::net::TcpStream::connect(address)
             .await
             .expect("connect");
-        let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
-        );
+        let request =
+            format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
         stream.write_all(request.as_bytes()).await.expect("write");
         let mut response = String::new();
         stream.read_to_string(&mut response).await.expect("read");
         response
+    }
+
+    // ---------------- 防休眠状态（阶段 7） ----------------
+
+    #[test]
+    fn prevent_sleep_status_json_reports_real_fields() {
+        // 关闭状态下的确定性读数。
+        jitter_core::host::set_prevent_sleep(false);
+        let value = prevent_sleep_status_json();
+        for key in ["desired", "active", "state", "onAcPower", "reason"] {
+            assert!(value.get(key).is_some(), "缺少字段 {key}");
+        }
+        let state = value["state"].as_str().unwrap_or_default();
+        assert!(
+            matches!(state, "desired" | "active" | "degraded" | "unsupported"),
+            "非法状态读数 {state}"
+        );
+        assert_eq!(value["desired"].as_bool(), Some(false));
+        assert_eq!(value["active"].as_bool(), Some(false));
+        assert_ne!(state, "active", "关闭时不得报告生效");
+    }
+
+    #[test]
+    fn settings_payload_keeps_desired_compatible_and_adds_status() {
+        // 兼容性：preventSleepOnAc（desired）字段保留；新增 preventSleepStatus。
+        // desired 与 active 不得混同：库里存了期望开，真实读数仍是关。
+        jitter_core::host::set_prevent_sleep(false);
+        let payload = attach_prevent_sleep_status(json!({ "preventSleepOnAc": true }));
+        assert_eq!(
+            payload["preventSleepOnAc"].as_bool(),
+            Some(true),
+            "desired 字段语义不变"
+        );
+        let status = &payload["preventSleepStatus"];
+        assert!(status.is_object(), "必须返回真实状态对象");
+        assert_eq!(status["desired"].as_bool(), Some(false));
+        assert_eq!(status["active"].as_bool(), Some(false));
+        assert_ne!(status["state"].as_str(), Some("active"));
+    }
+
+    #[tokio::test]
+    async fn health_reports_prevent_sleep_status() {
+        jitter_core::host::set_prevent_sleep(false);
+        let response = health_response(true);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value: Json = serde_json::from_slice(&bytes).expect("json");
+        let sleep = &value["preventSleep"];
+        assert!(sleep.is_object(), "health 必须带防休眠真实读数");
+        assert_eq!(sleep["desired"].as_bool(), Some(false));
+        assert_eq!(sleep["active"].as_bool(), Some(false));
+        assert_ne!(sleep["state"].as_str(), Some("active"));
+    }
+
+    #[test]
+    fn list_tasks_waiting_for_the_database_does_not_block_the_async_worker() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _serial = TEST_CONFIG_LOCK.blocking_lock();
+        let previous_config = get_active_config();
+        let dir = std::env::temp_dir().join(format!("jitter-db-heartbeat-{}", uuid()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db_path = dir.join("app.db");
+        let mut config = previous_config.clone();
+        config.db_path = db_path.to_string_lossy().to_string();
+        jitter_core::config::set_active_config(config);
+        db::init_db(Some(&db_path.to_string_lossy())).expect("init");
+        db::create_task(
+            &NewTaskInput {
+                name: "database heartbeat".to_string(),
+                curl_command: Some("curl http://127.0.0.1:1/".to_string()),
+                request: RequestParts {
+                    url: "http://127.0.0.1:1/".to_string(),
+                    method: "GET".to_string(),
+                    headers: Some("{}".to_string()),
+                    body: None,
+                    options: Some("{}".to_string()),
+                },
+                schedule_kind: Some("interval".to_string()),
+                interval_seconds: Some(3600),
+                ..Default::default()
+            },
+            "heartbeat-task",
+            1000,
+        )
+        .expect("create task");
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            db::with_connection(|_| {
+                locked_tx.send(()).expect("signal database lock");
+                release_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("release database lock");
+                Ok(())
+            })
+            .expect("hold database lock");
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("database lock holder");
+
+        let (heartbeat_tx, heartbeat_rx) = mpsc::channel();
+        let (response_tx, response_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(1)
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(async move {
+                    let mut request = tokio::spawn(list_tasks());
+                    tokio::task::yield_now().await;
+                    let mut heartbeat = tokio::time::interval(Duration::from_millis(10));
+                    loop {
+                        tokio::select! {
+                            result = &mut request => {
+                                let response = result.expect("list task request");
+                                let status = response.status();
+                                let bytes = axum::body::to_bytes(
+                                    response.into_body(),
+                                    1024 * 1024,
+                                )
+                                .await
+                                .expect("response body");
+                                let body: Json = serde_json::from_slice(&bytes)
+                                    .expect("response json");
+                                response_tx.send((status, body)).expect("send response");
+                                break;
+                            }
+                            _ = heartbeat.tick() => {
+                                if heartbeat_tx.send(()).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+        });
+
+        let heartbeat_arrived = heartbeat_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let _ = release_tx.send(());
+        holder.join().expect("database lock holder thread");
+        worker.join().expect("async worker thread");
+        let (status, body) = response_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("list task response");
+        db::close_db();
+        jitter_core::config::set_active_config(previous_config);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(heartbeat_arrived, "数据库等待期间 async worker 心跳停止了");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["tasks"].as_array().map(Vec::len), Some(1));
+    }
+
+    async fn lifecycle_task(
+        name: &str,
+    ) -> (std::path::PathBuf, String, jitter_core::config::AppConfig) {
+        scheduler::stop().await;
+        let previous_config = get_active_config();
+        let dir = std::env::temp_dir().join(format!("jitter-lifecycle-{}-{}", name, uuid()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db_path = dir.join("app.db");
+        let mut config = previous_config.clone();
+        config.db_path = db_path.to_string_lossy().to_string();
+        jitter_core::config::set_active_config(config);
+        db::init_db(Some(&db_path.to_string_lossy())).expect("init");
+        scheduler::start().await.expect("start scheduler");
+        let id = format!("{name}-{}", uuid());
+        db::create_task(
+            &NewTaskInput {
+                name: name.to_string(),
+                curl_command: Some("curl http://127.0.0.1:1/".to_string()),
+                request: RequestParts {
+                    url: "http://127.0.0.1:1/".to_string(),
+                    method: "GET".to_string(),
+                    headers: Some("{}".to_string()),
+                    body: None,
+                    options: Some("{}".to_string()),
+                },
+                schedule_kind: Some("interval".to_string()),
+                interval_seconds: Some(3600),
+                ..Default::default()
+            },
+            &id,
+            1000,
+        )
+        .expect("create task");
+        (db_path, id, previous_config)
+    }
+
+    async fn cleanup_lifecycle_task(
+        db_path: &std::path::Path,
+        previous_config: jitter_core::config::AppConfig,
+    ) {
+        scheduler::stop().await;
+        db::close_db();
+        jitter_core::config::set_active_config(previous_config);
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn cancelling_update_request_does_not_cancel_a_started_installation() {
+        use std::time::Duration;
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        let request = tokio::spawn(update_apply_using(
+            UpdateApplyBody {
+                confirm: Some(true),
+            },
+            || {
+                std::future::ready(updater::UpdateInfo {
+                    current: "1.0.0".into(),
+                    latest: Some("1.1.0".into()),
+                    available: true,
+                    notes: None,
+                    url: None,
+                    published_at: None,
+                    asset: None,
+                    error: None,
+                })
+            },
+            move |_| async move {
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+                let _ = finished_tx.send(());
+                (false, "fixture complete".into())
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("installation starts")
+            .expect("installation ready");
+        request.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("cancelled request exits");
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), finished_rx)
+            .await
+            .expect("已开始的升级不得随请求取消而中止")
+            .expect("installation finishes");
+    }
+
+    #[tokio::test]
+    async fn stop_start_and_delete_do_not_leak_run_admission() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let (db_path, id, previous_config) = lifecycle_task("stop-start").await;
+        assert_eq!(stop_task(Path(id.clone())).await.status(), StatusCode::OK);
+        assert_eq!(start_task(Path(id.clone())).await.status(), StatusCode::OK);
+        let run = scheduler::begin_task_run(
+            &id,
+            tokio_util::sync::CancellationToken::new(),
+            scheduler::RunAdmission::Manual,
+        )
+        .await;
+        assert!(run.is_admitted(), "停止再启动后必须重新允许手动执行");
+        drop(run);
+
+        assert_eq!(delete_task(Path(id.clone())).await.status(), StatusCode::OK);
+        assert!(
+            matches!(
+                scheduler::begin_task_run(
+                    &id,
+                    tokio_util::sync::CancellationToken::new(),
+                    scheduler::RunAdmission::Manual,
+                )
+                .await,
+                scheduler::RunAdmissionResult::Missing
+            ),
+            "删除后应判定任务不存在，而不是残留阻塞"
+        );
+        cleanup_lifecycle_task(&db_path, previous_config).await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_stop_or_delete_releases_run_admission() {
+        use std::time::Duration;
+
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        for delete in [false, true] {
+            let name = if delete {
+                "cancel-delete"
+            } else {
+                "cancel-stop"
+            };
+            let (db_path, id, previous_config) = lifecycle_task(name).await;
+            let (ready, release) = arm_lifecycle_gate();
+            let operation_id = id.clone();
+            let operation = tokio::spawn(async move {
+                if delete {
+                    delete_task(Path(operation_id)).await
+                } else {
+                    stop_task(Path(operation_id)).await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(2), ready)
+                .await
+                .expect("operation reaches cancellation point")
+                .expect("operation ready");
+            operation.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), operation)
+                .await
+                .expect("cancelled operation exits");
+            let _ = release.send(());
+            let decision = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let decision = scheduler::begin_task_run(
+                        &id,
+                        tokio_util::sync::CancellationToken::new(),
+                        scheduler::RunAdmission::Manual,
+                    )
+                    .await;
+                    if !matches!(decision, scheduler::RunAdmissionResult::Blocked) {
+                        break decision;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("detached transition must finish and release admission");
+            let correct = if delete {
+                matches!(decision, scheduler::RunAdmissionResult::Missing)
+            } else {
+                decision.is_admitted()
+            };
+            drop(decision);
+            cleanup_lifecycle_task(&db_path, previous_config).await;
+            assert!(
+                correct,
+                "{name} 请求取消后，已开始的转换必须完成且不泄漏准入"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_stop_after_the_write_starts_keeps_admission_closed() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let (db_path, id, previous_config) = lifecycle_task("cancel-stop-writing").await;
+        let blocker = rusqlite::Connection::open(&db_path).expect("open blocker");
+        blocker
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("lock writes");
+
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        static BUSY_WITNESS: std::sync::OnceLock<(
+            tokio::sync::mpsc::UnboundedSender<()>,
+            std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+        )> = std::sync::OnceLock::new();
+        BUSY_WITNESS
+            .set((started_tx, std::sync::Mutex::new(Some(release_rx))))
+            .expect("install busy witness");
+        fn sqlite_busy(_: i32) -> bool {
+            let (started_tx, release) = BUSY_WITNESS.get().expect("busy witness installed");
+            let _ = started_tx.send(());
+            release
+                .lock()
+                .expect("busy release")
+                .take()
+                .expect("busy handler only runs once")
+                .recv_timeout(Duration::from_secs(7))
+                .is_ok()
+        }
+        db::with_connection(|conn| {
+            let _ = conn.busy_handler(Some(sqlite_busy));
+            Ok(())
+        })
+        .expect("install busy witness");
+
+        let request_id = id.clone();
+        let mut request = tokio::spawn(async move { stop_task(Path(request_id)).await });
+        tokio::time::timeout(Duration::from_secs(7), async {
+            tokio::select! {
+                _ = started_rx.recv() => {}
+                result = &mut request => {
+                    panic!("stop returned before reaching the locked write: {result:?}");
+                }
+            }
+        })
+        .await
+        .expect("stop write starts and reaches SQLite");
+        request.abort();
+        let _ = request.await;
+
+        let during_write = tokio::time::timeout(Duration::from_millis(200), async {
+            scheduler::begin_task_run(
+                &id,
+                tokio_util::sync::CancellationToken::new(),
+                scheduler::RunAdmission::Manual,
+            )
+            .await
+        })
+        .await
+        .expect("admission decision must not wait for the cancelled request's write");
+        let _ = release_tx.send(());
+        blocker
+            .execute_batch("ROLLBACK")
+            .expect("release SQLite lock");
+        db::blocking(|| Ok(()))
+            .await
+            .expect("wait for started write");
+        db::with_connection(|conn| {
+            let _ = conn.busy_handler(None);
+            Ok(())
+        })
+        .expect("clear busy witness");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if scheduler::begin_task_run(
+                    &id,
+                    tokio_util::sync::CancellationToken::new(),
+                    scheduler::RunAdmission::Manual,
+                )
+                .await
+                .is_admitted()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("admission reopens after the started transition finishes");
+        cleanup_lifecycle_task(&db_path, previous_config).await;
+
+        assert!(
+            matches!(during_write, scheduler::RunAdmissionResult::Blocked),
+            "请求断开不能提前解除已开始写入的准入阻塞"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_database_error_releases_run_admission() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let (db_path, id, previous_config) = lifecycle_task("delete-error").await;
+        db::with_connection(|conn| {
+            conn.execute_batch("CREATE TRIGGER reject_task_delete BEFORE DELETE ON tasks BEGIN SELECT RAISE(ABORT, 'forced delete failure'); END;")?;
+            Ok(())
+        })
+        .expect("install delete failure trigger");
+        assert_eq!(
+            delete_task(Path(id.clone())).await.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(
+            scheduler::begin_task_run(
+                &id,
+                tokio_util::sync::CancellationToken::new(),
+                scheduler::RunAdmission::Manual,
+            )
+            .await
+            .is_admitted(),
+            "删除失败后必须恢复任务准入"
+        );
+        cleanup_lifecycle_task(&db_path, previous_config).await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_task_transition_releases_run_admission() {
+        use std::time::Duration;
+
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        scheduler::stop().await;
+        let previous_config = get_active_config();
+        let dir = std::env::temp_dir().join(format!("jitter-transition-cancel-{}", uuid()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db_path = dir.join("app.db");
+        let mut config = previous_config.clone();
+        config.db_path = db_path.to_string_lossy().to_string();
+        jitter_core::config::set_active_config(config);
+        db::init_db(Some(&db_path.to_string_lossy())).expect("init");
+        scheduler::start().await.expect("start scheduler");
+        let id = format!("transition-cancel-{}", uuid());
+        db::create_task(
+            &NewTaskInput {
+                name: "transition cancellation".to_string(),
+                curl_command: Some("curl http://127.0.0.1:1/".to_string()),
+                request: RequestParts {
+                    url: "http://127.0.0.1:1/".to_string(),
+                    method: "GET".to_string(),
+                    headers: Some("{}".to_string()),
+                    body: None,
+                    options: Some("{}".to_string()),
+                },
+                schedule_kind: Some("interval".to_string()),
+                interval_seconds: Some(3600),
+                ..Default::default()
+            },
+            &id,
+            1000,
+        )
+        .expect("create task");
+        let (ready_rx, release_tx) = arm_lifecycle_gate();
+        let update_id = id.clone();
+        let update = tokio::spawn(async move {
+            update_task(
+                axum::extract::Path(update_id),
+                axum::Json(json!({
+                    "name": "cancelled update",
+                    "curl": "curl http://127.0.0.1:1/",
+                    "schedule_kind": "interval",
+                    "interval_seconds": 3600
+                })),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), ready_rx)
+            .await
+            .expect("transition must reach its cancellation point")
+            .expect("transition ready");
+        update.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(1), update)
+            .await
+            .expect("cancelled update must exit");
+        let _ = release_tx.send(());
+
+        let admitted = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if scheduler::begin_task_run(
+                    &id,
+                    tokio_util::sync::CancellationToken::new(),
+                    scheduler::RunAdmission::Manual,
+                )
+                .await
+                .is_admitted()
+                {
+                    break true;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("detached update must finish and release admission");
+        scheduler::stop().await;
+        db::close_db();
+        jitter_core::config::set_active_config(previous_config);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(admitted, "请求取消后不得永久泄漏任务准入阻塞计数");
+    }
+
+    #[tokio::test]
+    async fn cancelling_start_after_the_active_commit_still_finishes_scheduling() {
+        use std::time::Duration;
+
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let (db_path, id, previous_config) = lifecycle_task("cancel-start").await;
+        assert_eq!(stop_task(Path(id.clone())).await.status(), StatusCode::OK);
+        let stopped = db::blocking({
+            let read_id = id.clone();
+            move || db::get_task(&read_id)
+        })
+        .await
+        .expect("read stopped task")
+        .expect("stopped task");
+        assert_eq!(
+            stopped.next_run_at, None,
+            "测试基线：停止后不应残留执行计划"
+        );
+
+        let (ready, release) = arm_lifecycle_gate();
+        let start_id = id.clone();
+        let request = tokio::spawn(start_task(Path(start_id)));
+        tokio::time::timeout(Duration::from_secs(2), ready)
+            .await
+            .expect("start 必须在 active 状态提交后到达生命周期门")
+            .expect("start reaches the gate after the status commit");
+        request.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("cancelled start request must exit");
+        let _ = release.send(());
+
+        let (scheduled, final_status) = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let task = db::blocking({
+                    let read_id = id.clone();
+                    move || db::get_task(&read_id)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(task) = task {
+                    if task.next_run_at.is_some() {
+                        break (true, Some(task.status));
+                    }
+                    if task.status != "active" {
+                        // 状态被回滚说明收尾没有按旧语义继续。
+                        break (false, Some(task.status));
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or((false, None));
+        cleanup_lifecycle_task(&db_path, previous_config).await;
+
+        assert_eq!(
+            final_status.as_deref(),
+            Some("active"),
+            "取消后状态写入必须保留"
+        );
+        assert!(
+            scheduled,
+            "active 提交后请求被取消，start 也必须完成 schedule_new_task 收尾"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_transition_still_blocks_restore_until_it_finishes() {
+        use std::time::Duration;
+
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let (db_path, id, previous_config) = lifecycle_task("cancel-restore").await;
+        let source = backup::create_backup(&db_path, backup::now_ms()).expect("source backup");
+
+        let (ready, release) = arm_lifecycle_gate();
+        let delete_id = id.clone();
+        let request = tokio::spawn(delete_task(Path(delete_id)));
+        tokio::time::timeout(Duration::from_secs(2), ready)
+            .await
+            .expect("delete must reach the lifecycle gate")
+            .expect("delete ready");
+        request.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("cancelled delete request must exit");
+
+        let restoring = tokio::spawn(backup_restore(AxumJson(BackupNameBody {
+            name: Some(source.name.clone()),
+        })));
+        let mut restoring = restoring;
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut restoring).await;
+        let blocked = early.is_err();
+        let _ = release.send(());
+        let response = match early {
+            Ok(result) => result.expect("restore task"),
+            Err(_) => tokio::time::timeout(Duration::from_secs(10), &mut restoring)
+                .await
+                .expect("转换收尾后 restore 必须能继续完成")
+                .expect("restore task"),
+        };
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("restore body");
+
+        scheduler::stop().await;
+        db::close_db();
+        jitter_core::config::set_active_config(previous_config);
+        let _ = std::fs::remove_dir_all(&db_path.parent().unwrap());
+
+        assert!(
+            blocked,
+            "请求取消后，restore 必须等待独立转换任务收尾，不能立即关库换库"
+        );
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "restore failed: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_task_transitions_waits_for_unfinished_transitions() {
+        use std::time::Duration;
+
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        reopen_task_transitions_for_tests();
+        let (db_path, id, previous_config) = lifecycle_task("drain-wait").await;
+        let (ready, release) = arm_lifecycle_gate();
+        let stop_id = id.clone();
+        let request = tokio::spawn(stop_task(Path(stop_id)));
+        tokio::time::timeout(Duration::from_secs(2), ready)
+            .await
+            .expect("stop must reach the lifecycle gate")
+            .expect("stop ready");
+        request.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("cancelled stop request must exit");
+
+        let draining = tokio::spawn(drain_task_transitions());
+        let mut draining = draining;
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut draining).await;
+        let waiting = early.is_err();
+        let _ = release.send(());
+        match early {
+            Ok(result) => result.expect("drain task"),
+            Err(_) => {
+                tokio::time::timeout(Duration::from_secs(2), &mut draining)
+                    .await
+                    .expect("转换收尾后 drain 必须返回")
+                    .expect("drain task");
+            }
+        }
+        cleanup_lifecycle_task(&db_path, previous_config).await;
+
+        assert!(
+            waiting,
+            "drain_task_transitions 必须等待未完成的独立转换任务，不能让关停绕过收尾"
+        );
+        reopen_task_transitions_for_tests();
+    }
+
+    #[tokio::test]
+    async fn drain_task_transitions_rejects_new_transitions_after_closing_the_registry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        reopen_task_transitions_for_tests();
+        drain_task_transitions().await;
+        let ran = Arc::new(AtomicBool::new(false));
+        let operation_ran = ran.clone();
+        let response = task_transition("drain-closed".to_string(), move || async move {
+            operation_ran.store(true, Ordering::SeqCst);
+            StatusCode::OK.into_response()
+        })
+        .await;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!ran.load(Ordering::SeqCst), "关停后不得再启动转换任务");
+        reopen_task_transitions_for_tests();
     }
 
     #[tokio::test]
@@ -2251,7 +3429,9 @@ pub(crate) mod tests {
                 let mut buffer = [0u8; 4096];
                 let _ = stream.read(&mut buffer).await;
                 let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
                     .await;
             }
         });
@@ -2271,7 +3451,9 @@ pub(crate) mod tests {
             .await
             .expect("config save must reach the lifecycle gate")
             .expect("config save ready");
-        let committed = db::get_task(&id).expect("read committed task").expect("task");
+        let committed = db::get_task(&id)
+            .expect("read committed task")
+            .expect("task");
         assert_eq!(committed.interval_seconds, Some(300));
         let run = run_task(Path(id.clone())).await;
         let _ = release.send(());
@@ -2283,9 +3465,17 @@ pub(crate) mod tests {
         jitter_core::config::set_active_config(previous_config);
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(run.status(), StatusCode::CONFLICT, "新配置提交后、新计划安装前不得接纳执行");
+        assert_eq!(
+            run.status(),
+            StatusCode::CONFLICT,
+            "新配置提交后、新计划安装前不得接纳执行"
+        );
         assert_eq!(update.status(), StatusCode::OK);
-        assert_eq!(requests.load(Ordering::SeqCst), 0, "竞态请求不能到达目标服务");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "竞态请求不能到达目标服务"
+        );
     }
 
     #[tokio::test]
@@ -2340,7 +3530,9 @@ pub(crate) mod tests {
                 let mut buffer = [0u8; 4096];
                 let _ = stream.read(&mut buffer).await;
                 let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
                     .await;
             }
         });
@@ -2362,9 +3554,17 @@ pub(crate) mod tests {
         jitter_core::config::set_active_config(previous_config);
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(run.status(), StatusCode::CONFLICT, "停止写入期间不得接纳新执行");
+        assert_eq!(
+            run.status(),
+            StatusCode::CONFLICT,
+            "停止写入期间不得接纳新执行"
+        );
         assert_eq!(stop.status(), StatusCode::OK);
-        assert_eq!(requests.load(Ordering::SeqCst), 0, "竞态请求不能到达目标服务");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "竞态请求不能到达目标服务"
+        );
     }
 
     #[tokio::test]
@@ -2419,7 +3619,9 @@ pub(crate) mod tests {
                 let mut buffer = [0u8; 4096];
                 let _ = stream.read(&mut buffer).await;
                 let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
                     .await;
             }
         });
@@ -2441,9 +3643,54 @@ pub(crate) mod tests {
         jitter_core::config::set_active_config(previous_config);
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(run.status(), StatusCode::CONFLICT, "删除写入期间不得接纳新执行");
+        assert_eq!(
+            run.status(),
+            StatusCode::CONFLICT,
+            "删除写入期间不得接纳新执行"
+        );
         assert_eq!(delete.status(), StatusCode::OK);
-        assert_eq!(requests.load(Ordering::SeqCst), 0, "竞态请求不能到达目标服务");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "竞态请求不能到达目标服务"
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_activation_routes_are_mounted_behind_the_local_boundary() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let previous_config = get_active_config();
+        let previous_port = ACTUAL_PORT.load(Ordering::Relaxed);
+        let mut config = previous_config.clone();
+        config.host = "127.0.0.1".to_string();
+        jitter_core::config::set_active_config(config);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("runtime listener");
+        let address = listener.local_addr().expect("runtime address");
+        ACTUAL_PORT.store(address.port(), Ordering::Relaxed);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router()).await;
+        });
+        let client = reqwest::Client::new();
+
+        for path in [
+            "/api/runtime/identity",
+            "/api/runtime/events",
+            "/api/runtime/activate",
+            "/api/runtime/activate/ack",
+        ] {
+            let response = client
+                .get(format!("http://{address}{path}"))
+                .send()
+                .await
+                .expect("runtime response");
+            assert_ne!(response.status(), StatusCode::NOT_FOUND, "{path} 必须挂载");
+        }
+
+        server.abort();
+        jitter_core::config::set_active_config(previous_config);
+        ACTUAL_PORT.store(previous_port, Ordering::Relaxed);
     }
 
     #[tokio::test]
@@ -2457,7 +3704,7 @@ pub(crate) mod tests {
         let (address, server) = test_server().await;
         ACTUAL_PORT.store(address.port(), Ordering::Relaxed);
         let restore_permit = RESTORE_GATE.write().await;
-        let mut response = tokio::spawn(test_request(address, "POST", "/api/tasks"));
+        let mut response = tokio::spawn(test_request(address, "POST", "/api/settings"));
 
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), &mut response)
@@ -2499,6 +3746,55 @@ pub(crate) mod tests {
 
         jitter_core::config::set_active_config(previous_config);
         ACTUAL_PORT.store(previous_port, Ordering::Relaxed);
+    }
+
+    #[tokio::test]
+    async fn manual_run_distinguishes_missing_tasks_from_busy_tasks() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let previous_config = get_active_config();
+        let dir = std::env::temp_dir().join(format!("jitter-run-status-{}", uuid()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db_path = dir.join("app.db");
+        let mut config = previous_config.clone();
+        config.db_path = db_path.to_string_lossy().to_string();
+        jitter_core::config::set_active_config(config);
+        db::init_db(Some(&db_path.to_string_lossy())).expect("init");
+        scheduler::start().await.expect("start scheduler");
+
+        let missing = run_task(Path(format!("missing-{}", uuid()))).await;
+        let id = format!("busy-{}", uuid());
+        db::create_task(
+            &NewTaskInput {
+                name: "busy".to_string(),
+                schedule_kind: Some("interval".to_string()),
+                interval_seconds: Some(60),
+                ..Default::default()
+            },
+            &id,
+            1000,
+        )
+        .expect("create task");
+        let scheduler::RunAdmissionResult::Admitted(_run, _task) = scheduler::begin_task_run(
+            &id,
+            tokio_util::sync::CancellationToken::new(),
+            scheduler::RunAdmission::Manual,
+        )
+        .await
+        else {
+            panic!("reserve manual run");
+        };
+        let busy = run_task(Path(id.clone())).await;
+        drop(_run);
+        db::close_db();
+        let unreadable = run_task(Path(id)).await;
+
+        scheduler::stop().await;
+        jitter_core::config::set_active_config(previous_config);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(busy.status(), StatusCode::CONFLICT);
+        assert_eq!(unreadable.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]
@@ -2664,9 +3960,15 @@ pub(crate) mod tests {
                 "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:3111\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            stream.write_all(request.as_bytes()).await.expect("write api");
+            stream
+                .write_all(request.as_bytes())
+                .await
+                .expect("write api");
             let mut response = String::new();
-            stream.read_to_string(&mut response).await.expect("read api");
+            stream
+                .read_to_string(&mut response)
+                .await
+                .expect("read api");
             let (head, body) = response.split_once("\r\n\r\n").expect("response body");
             let status = head
                 .lines()
@@ -2677,7 +3979,10 @@ pub(crate) mod tests {
                 .expect("status code")
                 .parse::<u16>()
                 .expect("numeric status");
-            (StatusCode::from_u16(status).expect("valid status"), body.to_string())
+            (
+                StatusCode::from_u16(status).expect("valid status"),
+                body.to_string(),
+            )
         }
 
         let mut running = tokio::spawn(request(
@@ -2689,17 +3994,15 @@ pub(crate) mod tests {
             .await
             .expect("manual request must reach fixture")
             .expect("fixture arrival");
-        let restore_body = serde_json::to_string(&json!({ "name": source.name })).expect("restore json");
+        let restore_body =
+            serde_json::to_string(&json!({ "name": source.name })).expect("restore json");
         let mut restoring = tokio::spawn(request(
             api_address,
             "/api/backup/restore".to_string(),
             restore_body,
         ));
-        let restore_result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            &mut restoring,
-        )
-        .await;
+        let restore_result =
+            tokio::time::timeout(std::time::Duration::from_secs(2), &mut restoring).await;
         let restore_status = restore_result
             .as_ref()
             .ok()
@@ -2710,13 +4013,13 @@ pub(crate) mod tests {
         } else {
             String::new()
         };
-        let run_response = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            &mut running,
-        )
-        .await;
+        let run_response =
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut running).await;
         let (run_status, run_result) = if let Ok(Ok((status, body))) = run_response {
-            (Some(status), Some(serde_json::from_slice::<Json>(body.as_bytes()).expect("run json")))
+            (
+                Some(status),
+                Some(serde_json::from_slice::<Json>(body.as_bytes()).expect("run json")),
+            )
         } else {
             (None, None)
         };
@@ -2736,7 +4039,6 @@ pub(crate) mod tests {
             Some(StatusCode::OK),
             "restore 必须能取消在途手动执行，不能被 HTTP 读锁反堵：{}",
             restore_response_body
-
         );
         assert_eq!(running_count, 0, "restore 返回前必须等手动执行收尾");
         assert_eq!(run_status, Some(StatusCode::OK));
@@ -2745,6 +4047,88 @@ pub(crate) mod tests {
             true,
             "restore 应通过取消 token 中断在途请求"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelling_restore_after_the_database_closes_still_finishes_the_swap() {
+        use std::time::Duration;
+
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let previous_config = get_active_config();
+        let dir = std::env::temp_dir().join(format!("jitter-restore-cancel-{}", uuid()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db_path = dir.join("app.db");
+        let mut config = previous_config.clone();
+        config.db_path = db_path.to_string_lossy().to_string();
+        jitter_core::config::set_active_config(config);
+        db::init_db(Some(&db_path.to_string_lossy())).expect("init");
+        db::create_task(
+            &NewTaskInput {
+                name: "restored".to_string(),
+                schedule_kind: Some("interval".to_string()),
+                interval_seconds: Some(3600),
+                ..Default::default()
+            },
+            "restored",
+            1000,
+        )
+        .expect("create restored task");
+        let source = backup::create_backup(&db_path, backup::now_ms()).expect("source backup");
+        db::create_task(
+            &NewTaskInput {
+                name: "after backup".to_string(),
+                schedule_kind: Some("interval".to_string()),
+                interval_seconds: Some(3600),
+                ..Default::default()
+            },
+            "after-backup",
+            1000,
+        )
+        .expect("create later task");
+
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *LIFECYCLE_READY.lock().expect("lifecycle ready") = Some(closed_tx);
+        *LIFECYCLE_RELEASE.lock().expect("lifecycle release") = Some(release_rx);
+
+        let mut restoring = tokio::spawn(backup_restore(AxumJson(BackupNameBody {
+            name: Some(source.name),
+        })));
+        tokio::time::timeout(Duration::from_secs(2), closed_rx)
+            .await
+            .expect("restore must close the database")
+            .expect("closed signal");
+        restoring.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut restoring)
+            .await
+            .expect("cancelled restore request must exit");
+        let _ = release_tx.send(());
+        let _ = db::blocking(|| Ok(())).await;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let restored = loop {
+            match db::blocking(|| db::get_task("restored")).await {
+                Ok(Some(_)) => break true,
+                Ok(None) => break false,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    tokio::task::yield_now().await;
+                }
+                Err(_) => break false,
+            }
+        };
+        if !restored {
+            db::init_db(Some(&db_path.to_string_lossy())).expect("reopen after failed restore");
+        }
+        let later_task = db::blocking(|| db::get_task("after-backup"))
+            .await
+            .expect("read later task");
+        scheduler::stop().await;
+        db::close_db();
+        jitter_core::config::set_active_config(previous_config);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(restored, "请求取消后，已关库的恢复必须继续完成换库");
+        assert!(later_task.is_none(), "恢复完成后不得保留备份后的任务");
     }
 
     #[tokio::test]
@@ -2814,12 +4198,19 @@ pub(crate) mod tests {
         let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
             .expect("restore body");
-        assert_eq!(scheduler::running_count(), 0, "恢复前必须等真实调度执行收尾");
+        assert_eq!(
+            scheduler::running_count(),
+            0,
+            "恢复前必须等真实调度执行收尾"
+        );
         fixture.abort();
 
         let safety_name = if status == StatusCode::OK {
             let value: Json = serde_json::from_slice(&body).expect("restore json");
-            value["safety_backup"].as_str().expect("safety name").to_string()
+            value["safety_backup"]
+                .as_str()
+                .expect("safety name")
+                .to_string()
         } else {
             String::new()
         };
@@ -2838,13 +4229,23 @@ pub(crate) mod tests {
         };
 
         scheduler::stop().await;
-        scheduler::start().await.expect("restore scheduler test state");
+        scheduler::start()
+            .await
+            .expect("restore scheduler test state");
         db::close_db();
         jitter_core::config::set_active_config(previous_config);
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(status, StatusCode::OK, "restore failed: {}", String::from_utf8_lossy(&body));
-        assert_eq!(safety_log_count, 1, "安全快照必须包含停止调度前已收尾的在途执行");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "restore failed: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            safety_log_count, 1,
+            "安全快照必须包含停止调度前已收尾的在途执行"
+        );
     }
 
     #[tokio::test]
@@ -2888,11 +4289,8 @@ pub(crate) mod tests {
         )
         .await;
         assert!(foreign.starts_with("HTTP/1.1 403"));
-        let cross_origin = request(
-            address,
-            &format!("{host}Origin: http://evil.example\r\n"),
-        )
-        .await;
+        let cross_origin =
+            request(address, &format!("{host}Origin: http://evil.example\r\n")).await;
         assert!(cross_origin.starts_with("HTTP/1.1 403"));
         let local = request(address, &host).await;
         assert!(local.starts_with("HTTP/1.1 200"));
@@ -3005,7 +4403,10 @@ pub(crate) mod tests {
     #[test]
     fn health_is_not_ok_when_the_database_is_unreadable() {
         assert_eq!(health_response(true).status(), StatusCode::OK);
-        assert_eq!(health_response(false).status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            health_response(false).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     /// 4xx 是请求本身的问题，不该把后台标记成「降级」；

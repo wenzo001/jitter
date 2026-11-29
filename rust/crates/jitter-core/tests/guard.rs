@@ -1,8 +1,8 @@
 use chrono::{Local, NaiveDate, TimeZone};
 use jitter_core::guard::{
-    evaluate_host_guard, evaluate_local_guard, has_host_conditions, has_local_conditions,
-    ip_matches_any, ip_matches_pattern, local_guard_of, parse_day_type, parse_ip_pattern,
-    parse_time_range, parse_weekdays, DayType, HostGuardConfig, LocalGuardConfig,
+    evaluate_host_guard, evaluate_local_guard, evaluate_local_guard_async, has_host_conditions,
+    has_local_conditions, ip_matches_any, ip_matches_pattern, local_guard_of, parse_day_type,
+    parse_ip_pattern, parse_time_range, parse_weekdays, DayType, HostGuardConfig, LocalGuardConfig,
 };
 use jitter_core::host::{NetworkConnection, NetworkKind};
 use serde_json::json;
@@ -109,8 +109,14 @@ fn local_guard_of_treats_junk_as_no_restriction() {
 
 #[test]
 fn parse_day_type_accepts_only_known_values() {
-    assert_eq!(parse_day_type(Some(&json!("workday"))).expect("ok"), Some(DayType::Workday));
-    assert_eq!(parse_day_type(Some(&json!("offday"))).expect("ok"), Some(DayType::Offday));
+    assert_eq!(
+        parse_day_type(Some(&json!("workday"))).expect("ok"),
+        Some(DayType::Workday)
+    );
+    assert_eq!(
+        parse_day_type(Some(&json!("offday"))).expect("ok"),
+        Some(DayType::Offday)
+    );
     assert_eq!(parse_day_type(Some(&json!(""))).expect("ok"), None);
     assert_eq!(parse_day_type(Some(&json!(null))).expect("ok"), None);
     assert!(parse_day_type(Some(&json!("holiday"))).is_err());
@@ -122,7 +128,9 @@ fn parse_day_type_accepts_only_known_values() {
 static DB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn with_mock_year(year: i32, days: &[(&str, bool)]) -> std::sync::MutexGuard<'static, ()> {
-    let guard = DB_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = std::env::temp_dir().join(format!("jitter-guard-holiday-{year}"));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join("app.db").to_string_lossy().to_string();
@@ -243,6 +251,58 @@ fn missing_holiday_data_skips_the_day_type_condition() {
     let verdict = evaluate_local_guard(&workday_only, at(2099, 3, 10, 10, 0));
     assert!(verdict.passed);
     assert!(verdict.reason.contains("已跳过"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_guard_does_not_block_the_runtime_while_loading_holiday_data() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let _lock = with_mock_year(2098, &[("2098-05-01", true)]);
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder = tokio::spawn(jitter_core::db::blocking(move || {
+        started_tx.send(()).expect("signal database gate");
+        release_rx.recv().expect("release database gate");
+        Ok(())
+    }));
+    tokio::time::timeout(Duration::from_secs(1), started_rx)
+        .await
+        .expect("database gate start timeout")
+        .expect("database gate started");
+
+    let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let heartbeat_ticks = ticks.clone();
+    let heartbeat = tokio::spawn(async move {
+        loop {
+            heartbeat_ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let watchdog = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        release_tx
+            .send(())
+            .expect("release database gate from watchdog");
+    });
+
+    let config = LocalGuardConfig {
+        day_type: Some(DayType::Workday),
+        ..guard()
+    };
+    let verdict = evaluate_local_guard_async(&config, at(2098, 5, 1, 10, 0)).await;
+    heartbeat.abort();
+    let _ = watchdog.join();
+    let _ = holder.await;
+
+    assert!(
+        !verdict.passed,
+        "应读到数据库里的节假日数据并拒绝工作日任务"
+    );
+    assert!(
+        ticks.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "SQLite 等待期间 async worker 仍应推进其它任务"
+    );
 }
 
 #[test]
@@ -456,4 +516,3 @@ fn cross_midnight_window_uses_start_day_for_day_type() {
     assert!(!evaluate_local_guard(&workday, at(2032, 1, 3, 23, 0)).passed);
     assert!(evaluate_local_guard(&offday, at(2032, 1, 3, 23, 0)).passed);
 }
-

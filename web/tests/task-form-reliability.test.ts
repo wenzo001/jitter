@@ -10,6 +10,7 @@ import { nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import type { Task } from '@/types/task'
 import { i18n } from '@/i18n'
+import { useTasksStore } from '@/stores/tasks'
 import TaskForm from '@/components/task/TaskForm.vue'
 
 const createTask = vi.fn()
@@ -220,6 +221,77 @@ describe('TaskForm 计划预览竞态', () => {
     await flushPromises()
 
     expect(vm.preview).toBeNull()
+    wrapper.unmount()
+  })
+})
+
+describe('TaskForm 创建成功后的列表刷新失败', () => {
+  beforeEach(() => {
+    createTask.mockReset()
+    updateTask.mockReset()
+    listTasks.mockReset()
+    listTasks.mockResolvedValue({ tasks: [] })
+  })
+
+  it('保存前旧列表请求在途时，保存后仍强制刷新并保留新任务', async () => {
+    const wrapper = mountForm()
+    const vm = wrapper.vm as any
+    const tasksStore = useTasksStore()
+    let resolveOldLoad!: (value: { tasks: Task[] }) => void
+    const oldLoad = new Promise<{ tasks: Task[] }>((resolve) => {
+      resolveOldLoad = resolve
+    })
+    listTasks.mockReturnValueOnce(oldLoad)
+    const pendingOldLoad = tasksStore.load()
+
+    vm.startCreate()
+    vm.model.name = '新任务'
+    vm.model.curl = "curl 'https://example.com/x'"
+    const created = taskFixture({ id: 't10', name: '新任务' })
+    createTask.mockResolvedValue({ task: created })
+    listTasks.mockResolvedValue({ tasks: [created] })
+
+    const submitting = vm.submit()
+    await flushPromises()
+    expect(listTasks).toHaveBeenCalledTimes(2)
+
+    resolveOldLoad({ tasks: [] })
+    await Promise.all([pendingOldLoad, submitting])
+    await flushPromises()
+    expect(tasksStore.tasks.some((task) => task.id === 't10')).toBe(true)
+    expect(wrapper.emitted('close')).toBeTruthy()
+    wrapper.unmount()
+  })
+
+  it('create 成功但列表刷新失败：不显示保存错误、关闭表单、以服务端身份入列，不诱导重复创建', async () => {
+    const wrapper = mountForm()
+    const vm = wrapper.vm as any
+    const tasksStore = useTasksStore()
+    vm.startCreate()
+    vm.model.name = '新任务'
+    vm.model.curl = "curl 'https://example.com/x'"
+
+    const created = taskFixture({ id: 't9', name: '新任务' })
+    createTask.mockResolvedValue({ task: created })
+    listTasks.mockRejectedValueOnce(new Error('network down'))
+
+    await vm.submit()
+    await flushPromises()
+
+    // 只创建一次，且不能把「刷新失败」呈现为「保存失败」
+    expect(createTask).toHaveBeenCalledTimes(1)
+    expect(vm.submitError).toBe('')
+    expect(wrapper.text()).not.toContain('network down')
+    // 表单必须关闭，避免用户再次点击创建
+    expect(wrapper.emitted('close')).toBeTruthy()
+    // 列表刷新失败时，用服务端返回的身份补齐本地 store
+    expect(tasksStore.tasks.some((t) => t.id === 't9')).toBe(true)
+    expect(tasksStore.selectedId).toBe('t9')
+
+    // 表单已关闭：再次 submit 不应重复调用 createTask
+    await vm.submit()
+    await flushPromises()
+    expect(createTask).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 })

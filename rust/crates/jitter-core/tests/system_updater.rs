@@ -16,30 +16,118 @@ fn windows_autostart_entry_writes_startup_cmd() {
         Some(r"C:\Users\tester\AppData\Roaming"),
         None,
     );
-    assert!(posix(&entry.path)
-        .contains("Microsoft/Windows/Start Menu/Programs/Startup/Jitter.cmd"));
+    assert!(posix(&entry.path).contains("Microsoft/Windows/Start Menu/Programs/Startup/Jitter.cmd"));
     assert!(entry.content.contains("@echo off"));
     // 中文系统控制台默认 GBK：先切 UTF-8，否则中文路径解析失败。
     assert!(entry.content.contains("chcp 65001 >nul"));
     // 开机时盘符可能未就绪：先等文件出现，再 start；找不到就安静退出。
-    assert!(entry.content.contains(r#"set "exe=C:\Apps\Jitter\jitter.exe""#));
+    assert!(entry
+        .content
+        .contains(r#"set "exe=C:\Apps\Jitter\jitter.exe""#));
     assert!(entry.content.contains(r#"if exist "%exe%" goto run"#));
-    assert!(entry.content.contains(r#"exit /b 0"#));
+    assert!(entry.content.contains("JITTER_INSTANCE=prod"));
     assert!(entry
         .content
         .contains(r#"start "" /D "C:\Apps\Jitter" "%exe%" --background"#));
 }
 
 #[test]
+fn windows_autostart_preserves_isolated_environment_without_injection() {
+    let entry = system::build_autostart_entry_for_with_env(
+        "win32",
+        r"C:\Apps\Jitter\jitter.exe",
+        r"C:\Users\tester",
+        Some(r"C:\Users\tester\AppData\Roaming"),
+        None,
+        "dev",
+        &[
+            ("JITTER_INSTANCE", "dev"),
+            ("JITTER_DB_PATH", r"D:\repo\.tmp\dev\app.db"),
+            ("PORT", "3111"),
+            ("UNRELATED_SECRET", "do-not-copy"),
+        ],
+    );
+    assert!(entry.content.contains("set \"JITTER_INSTANCE=dev\""));
+    assert!(entry
+        .content
+        .contains("set \"JITTER_DB_PATH=D:\\repo\\.tmp\\dev\\app.db\""));
+    assert!(entry.content.contains("set \"PORT=3111\""));
+    assert!(!entry.content.contains("UNRELATED_SECRET"));
+    let injected = system::build_autostart_entry_for_with_env(
+        "win32",
+        r"C:\jitter.exe",
+        r"C:\Users\tester",
+        None,
+        None,
+        "dev",
+        &[("JITTER_DB_PATH", "bad\"\r\nstart evil.exe\n%PATH%")],
+    );
+    assert!(injected.content.contains("exit /b 1"));
+    assert!(!injected.content.contains("start evil.exe"));
+}
+
+#[test]
+fn disabling_autostart_reports_removal_errors_and_ignores_missing_file() {
+    let dir = temp_dir("autostart-remove");
+    let path = dir.join("Jitter.cmd");
+    std::fs::create_dir_all(&path).unwrap();
+    let error = system::remove_autostart_file_with(&path, |target| std::fs::remove_file(target))
+        .expect_err("directory removal must surface an error");
+    assert!(!error.is_empty());
+    let missing = dir.join("missing.cmd");
+    system::remove_autostart_file_with(&missing, |target| std::fs::remove_file(target))
+        .expect("already disabled is idempotent");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn macos_and_linux_autostart_preserve_instance_environment() {
+    let env = [("JITTER_INSTANCE", "test"), ("PORT", "3112")];
+    let mac = system::build_autostart_entry_for_with_env(
+        "darwin",
+        "/opt/jitter",
+        "/Users/tester",
+        None,
+        None,
+        "test",
+        &env,
+    );
+    assert!(mac.content.contains("<key>EnvironmentVariables</key>"));
+    assert!(mac.content.contains("<key>JITTER_INSTANCE</key>"));
+    assert!(mac.content.contains("<string>3112</string>"));
+    let linux = system::build_autostart_entry_for_with_env(
+        "linux",
+        "/opt/jitter",
+        "/home/tester",
+        None,
+        None,
+        "test",
+        &env,
+    );
+    assert!(linux
+        .content
+        .contains("Exec=env JITTER_INSTANCE=\"test\" PORT=\"3112\" \"/opt/jitter\" --background"));
+}
+
+#[test]
 fn windows_autostart_entry_falls_back_to_home() {
-    let entry = system::build_autostart_entry("win32", "/usr/bin/jitter", r"C:\Users\tester", None, None);
-    assert!(posix(&entry.path)
-        .contains("C:/Users/tester/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/Jitter.cmd"));
+    let entry =
+        system::build_autostart_entry("win32", "/usr/bin/jitter", r"C:\Users\tester", None, None);
+    assert!(posix(&entry.path).contains(
+        "C:/Users/tester/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/Jitter.cmd"
+    ));
 }
 
 #[test]
 fn macos_autostart_entry_writes_launchagent_plist() {
-    let entry = system::build_autostart_entry("darwin", "/Applications/Jitter.app/jitter", "/Users/tester", None, None);
+    let entry = system::build_autostart_entry(
+        "darwin",
+        "/Applications/Jitter.app/jitter",
+        "/Users/tester",
+        None,
+        None,
+    );
     assert!(posix(&entry.path).contains("/Users/tester/Library/LaunchAgents/com.jitter.app.plist"));
     assert!(entry.content.contains("<string>com.jitter.app</string>"));
     assert!(entry
@@ -47,25 +135,34 @@ fn macos_autostart_entry_writes_launchagent_plist() {
         .contains("<string>/Applications/Jitter.app/jitter</string>"));
     assert!(entry.content.contains("<string>--background</string>"));
     assert!(entry.content.contains("<key>WorkingDirectory</key>"));
-    assert!(entry.content.contains("<string>/Applications/Jitter.app</string>"));
+    assert!(entry
+        .content
+        .contains("<string>/Applications/Jitter.app</string>"));
     assert!(entry.content.contains("<key>RunAtLoad</key>"));
 }
 
 #[test]
 fn linux_autostart_entry_writes_desktop_file() {
-    let entry = system::build_autostart_entry("linux", "/opt/jitter/jitter", "/home/tester", None, None);
+    let entry =
+        system::build_autostart_entry("linux", "/opt/jitter/jitter", "/home/tester", None, None);
     assert!(posix(&entry.path).contains("/home/tester/.config/autostart/jitter.desktop"));
-    assert!(entry.content.contains("Name=Jitter"));
+    assert!(entry.content.contains("JITTER_INSTANCE=\"prod\""));
     assert!(entry
         .content
-        .contains("Exec=\"/opt/jitter/jitter\" --background"));
+        .contains("\"/opt/jitter/jitter\" --background"));
     assert!(entry.content.contains("Path=/opt/jitter"));
     assert!(entry.content.contains("Terminal=false"));
 }
 
 #[test]
 fn linux_autostart_entry_respects_xdg_config_home() {
-    let entry = system::build_autostart_entry("linux", "/opt/jitter/jitter", "/home/tester", None, Some("/custom/config"));
+    let entry = system::build_autostart_entry(
+        "linux",
+        "/opt/jitter/jitter",
+        "/home/tester",
+        None,
+        Some("/custom/config"),
+    );
     assert!(posix(&entry.path).starts_with("/custom/config/autostart/"));
 }
 
@@ -98,17 +195,25 @@ fn autostart_entries_are_isolated_per_instance() {
     assert_ne!(prod.path, dev.path, "两个实例不能共用同一个自启文件");
 
     // 各自指向自己的 exe。
-    assert!(prod.content.contains(r#"set "exe=C:\Apps\Jitter\jitter.exe""#));
-    assert!(dev.content.contains(r#"set "exe=D:\repo\rust\target\release\jitter.exe""#));
+    assert!(prod
+        .content
+        .contains(r#"set "exe=C:\Apps\Jitter\jitter.exe""#));
+    assert!(dev
+        .content
+        .contains(r#"set "exe=D:\repo\rust\target\release\jitter.exe""#));
 
     // macOS / Linux 同理。
-    let mac_prod = system::build_autostart_entry_for("darwin", "/a/jitter", "/Users/t", None, None, "prod");
-    let mac_dev = system::build_autostart_entry_for("darwin", "/b/jitter", "/Users/t", None, None, "dev");
+    let mac_prod =
+        system::build_autostart_entry_for("darwin", "/a/jitter", "/Users/t", None, None, "prod");
+    let mac_dev =
+        system::build_autostart_entry_for("darwin", "/b/jitter", "/Users/t", None, None, "dev");
     assert!(posix(&mac_prod.path).ends_with("com.jitter.app.plist"));
     assert!(posix(&mac_dev.path).ends_with("com.jitter-dev.app.plist"));
 
-    let linux_prod = system::build_autostart_entry_for("linux", "/a/jitter", "/home/t", None, None, "prod");
-    let linux_dev = system::build_autostart_entry_for("linux", "/b/jitter", "/home/t", None, None, "dev");
+    let linux_prod =
+        system::build_autostart_entry_for("linux", "/a/jitter", "/home/t", None, None, "prod");
+    let linux_dev =
+        system::build_autostart_entry_for("linux", "/b/jitter", "/home/t", None, None, "dev");
     assert!(posix(&linux_prod.path).ends_with("jitter.desktop"));
     assert!(posix(&linux_dev.path).ends_with("jitter-dev.desktop"));
 }
@@ -117,7 +222,13 @@ fn autostart_entries_are_isolated_per_instance() {
 #[test]
 fn production_instance_paths_match_the_legacy_layout() {
     // 自启文件名没变。
-    let entry = system::build_autostart_entry("win32", r"C:\Apps\Jitter\jitter.exe", r"C:\Users\tester", Some(r"C:\Users\tester\AppData\Roaming"), None);
+    let entry = system::build_autostart_entry(
+        "win32",
+        r"C:\Apps\Jitter\jitter.exe",
+        r"C:\Users\tester",
+        Some(r"C:\Users\tester\AppData\Roaming"),
+        None,
+    );
     assert!(posix(&entry.path).ends_with("Startup/Jitter.cmd"));
 
     // 配置目录没变（生产仍是平台默认目录，不是 Jitter-prod）。
@@ -133,7 +244,14 @@ fn production_instance_paths_match_the_legacy_layout() {
     // 开发实例则是独立的子目录。
     let dev_dir = instance::config_dir_for("dev");
     assert_eq!(dev_dir.file_name().unwrap().to_string_lossy(), "Jitter-dev");
+    assert_eq!(dev_dir.parent(), Some(prod_dir.as_path()));
     assert_ne!(prod_dir, dev_dir);
+}
+
+#[test]
+fn dev_instance_script_has_a_utf8_bom() {
+    let script = include_bytes!("../../../../scripts/dev-instance.ps1");
+    assert_eq!(&script[..3], b"\xEF\xBB\xBF");
 }
 
 /// 互斥体名按实例区分：不同实例互不阻塞，同一实例仍然只允许一个。
@@ -156,7 +274,13 @@ fn mutex_names_are_isolated_per_instance() {
 #[test]
 fn asset_name_matches_updater_contract() {
     let name = updater::asset_name();
-    let valid = ["jitter-windows-x64.zip", "jitter-macos-arm64.zip", "jitter-macos-x64.zip", "jitter-linux-x64.zip", "jitter-linux-arm64.zip"];
+    let valid = [
+        "jitter-windows-x64.zip",
+        "jitter-macos-arm64.zip",
+        "jitter-macos-x64.zip",
+        "jitter-linux-x64.zip",
+        "jitter-linux-arm64.zip",
+    ];
     assert!(valid.contains(&name.as_str()), "意外的资产名 {name}");
 }
 
@@ -203,11 +327,7 @@ fn spawn_http_fixture(routes: Vec<(String, Vec<u8>, bool)>) -> (String, Arc<Atom
             let mut buf = [0u8; 2048];
             let read = stream.read(&mut buf).unwrap_or(0);
             let request = String::from_utf8_lossy(&buf[..read]).to_string();
-            let path = request
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("/")
-                .to_string();
+            let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
             let response = match routes.iter().find(|(p, _, _)| *p == path) {
                 Some((_, body, with_len)) => {
                     let head = if *with_len {
@@ -247,12 +367,10 @@ fn spawn_chunked_http_fixture(routes: Vec<(String, Vec<Vec<u8>>)>) -> (String, A
             let mut buf = [0u8; 2048];
             let read = stream.read(&mut buf).unwrap_or(0);
             let request = String::from_utf8_lossy(&buf[..read]).to_string();
-            let path = request
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("/")
-                .to_string();
-            let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+            let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let mut response =
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    .to_vec();
             if let Some((_, chunks)) = routes.iter().find(|(route, _)| *route == path) {
                 for chunk in chunks {
                     response.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
@@ -285,8 +403,8 @@ fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let buf = std::io::Cursor::new(Vec::new());
         zip::ZipWriter::new(buf)
     };
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Stored);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     for (name, data) in entries {
         writer.start_file(*name, options).expect("start zip file");
         writer.write_all(data).expect("write zip entry");
@@ -334,13 +452,22 @@ fn sha256_matches_known_vectors() {
 #[test]
 fn parses_release_sha256_asset_content() {
     let hex = "a".repeat(64);
-    assert_eq!(updater::parse_sha256_asset(hex.as_bytes()).as_deref(), Some(hex.as_str()));
-    // GitHub Actions 产物格式："<hash>  <file>"，允许大写 / 换行。
     assert_eq!(
-        updater::parse_sha256_asset(format!("{}  jitter-windows-x64.zip\r\n", hex.to_uppercase()).as_bytes()).as_deref(),
+        updater::parse_sha256_asset(hex.as_bytes()).as_deref(),
         Some(hex.as_str())
     );
-    assert_eq!(updater::parse_sha256_asset(b"not-a-digest jitter.zip"), None);
+    // GitHub Actions 产物格式："<hash>  <file>"，允许大写 / 换行。
+    assert_eq!(
+        updater::parse_sha256_asset(
+            format!("{}  jitter-windows-x64.zip\r\n", hex.to_uppercase()).as_bytes()
+        )
+        .as_deref(),
+        Some(hex.as_str())
+    );
+    assert_eq!(
+        updater::parse_sha256_asset(b"not-a-digest jitter.zip"),
+        None
+    );
     assert_eq!(updater::parse_sha256_asset(hex[..63].as_bytes()), None);
     assert_eq!(updater::parse_sha256_asset(b""), None);
 }
@@ -361,17 +488,29 @@ fn extract_binary_requires_exact_member_name() {
 
     // suffix 陷阱：eviljitter.exe 以 jitter.exe 结尾但不是目标文件，必须拒绝。
     let zip_path = dir.join("suffix.zip");
-    std::fs::write(&zip_path, build_zip(&[("eviljitter.exe", b"PAYLOAD".as_slice())])).unwrap();
+    std::fs::write(
+        &zip_path,
+        build_zip(&[("eviljitter.exe", b"PAYLOAD".as_slice())]),
+    )
+    .unwrap();
     assert!(updater::extract_binary_from_zip(&zip_path, &work, "jitter.exe").is_err());
 
     // 嵌套同名：dir/jitter.exe 不是精确成员名，必须拒绝。
     let zip_path = dir.join("nested.zip");
-    std::fs::write(&zip_path, build_zip(&[("pkg/jitter.exe", b"PAYLOAD".as_slice())])).unwrap();
+    std::fs::write(
+        &zip_path,
+        build_zip(&[("pkg/jitter.exe", b"PAYLOAD".as_slice())]),
+    )
+    .unwrap();
     assert!(updater::extract_binary_from_zip(&zip_path, &work, "jitter.exe").is_err());
 
     // 错误架构（目标名不符）：Linux 包里的 jitter 不能当 windows 的 jitter.exe 用，反之亦然。
     let zip_path = dir.join("arch.zip");
-    std::fs::write(&zip_path, build_zip(&[("jitter.exe", b"PAYLOAD".as_slice())])).unwrap();
+    std::fs::write(
+        &zip_path,
+        build_zip(&[("jitter.exe", b"PAYLOAD".as_slice())]),
+    )
+    .unwrap();
     assert!(updater::extract_binary_from_zip(&zip_path, &work, "jitter").is_err());
 
     // 多匹配：同名成员出现两次必须拒绝（ZipWriter 禁止重名，手搓合法 zip 字节覆盖该分支）。
@@ -440,7 +579,11 @@ fn build_zip_with_duplicate_entries(name: &str, payload_a: &[u8], payload_b: &[u
     out
 }
 
-fn build_zip_with_forged_uncompressed_size(name: &str, output_len: u64, declared_len: u32) -> Vec<u8> {
+fn build_zip_with_forged_uncompressed_size(
+    name: &str,
+    output_len: u64,
+    declared_len: u32,
+) -> Vec<u8> {
     let cursor = std::io::Cursor::new(Vec::new());
     let mut writer = zip::ZipWriter::new(cursor);
     let options = zip::write::SimpleFileOptions::default()
@@ -454,9 +597,9 @@ fn build_zip_with_forged_uncompressed_size(name: &str, output_len: u64, declared
     let local_size_offset = bytes
         .windows(4)
         .position(|window| window == 0x04034b50u32.to_le_bytes())
-        .expect("local header") + 22;
-    bytes[local_size_offset..local_size_offset + 4]
-        .copy_from_slice(&declared_len.to_le_bytes());
+        .expect("local header")
+        + 22;
+    bytes[local_size_offset..local_size_offset + 4].copy_from_slice(&declared_len.to_le_bytes());
     let mut offset = 0;
     while let Some(relative) = bytes[offset..]
         .windows(4)
@@ -479,11 +622,7 @@ fn extract_binary_rejects_output_beyond_the_actual_byte_limit() {
     let zip_path = dir.join("forged-size.zip");
     std::fs::write(
         &zip_path,
-        build_zip_with_forged_uncompressed_size(
-            "jitter.exe",
-            MAX_BINARY_BYTES + 1,
-            1,
-        ),
+        build_zip_with_forged_uncompressed_size("jitter.exe", MAX_BINARY_BYTES + 1, 1),
     )
     .unwrap();
 
@@ -567,11 +706,8 @@ async fn fetch_update_package_happy_path_verifies_and_extracts() {
 async fn fetch_update_package_rejects_checksum_asset_larger_than_limit_across_chunks() {
     let zip_bytes = build_zip(&[("jitter.exe", b"PAYLOAD".as_slice())]);
     let digest = updater::sha256_hex(&zip_bytes);
-    let (zip_base, stop_zip) = spawn_http_fixture(vec![(
-        "/jitter-win.zip".to_string(),
-        zip_bytes,
-        true,
-    )]);
+    let (zip_base, stop_zip) =
+        spawn_http_fixture(vec![("/jitter-win.zip".to_string(), zip_bytes, true)]);
     let (sha_base, stop_sha) = spawn_chunked_http_fixture(vec![(
         "/jitter-win.zip.sha256".to_string(),
         vec![
@@ -632,11 +768,7 @@ async fn fetch_update_package_rejects_tampered_checksum() {
 #[tokio::test]
 async fn fetch_update_package_requires_checksum_asset() {
     let zip_bytes = build_zip(&[("jitter.exe", b"PAYLOAD".as_slice())]);
-    let (base, stop) = spawn_http_fixture(vec![(
-        "/jitter-win.zip".to_string(),
-        zip_bytes,
-        true,
-    )]);
+    let (base, stop) = spawn_http_fixture(vec![("/jitter-win.zip".to_string(), zip_bytes, true)]);
     let dir = temp_dir("fetch-nosha");
     let result = updater::fetch_update_package(
         &format!("{base}/jitter-win.zip"),

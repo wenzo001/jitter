@@ -6,12 +6,17 @@
 //! 恢复安全约束（本模块的责任边界）：
 //! - 换入前必须完整校验备份文件（可打开、quick_check 通过、关键表/列齐备、
 //!   user_version 不高于当前支持版本）；校验失败绝不触碰现场库。
-//! - 替换走「staging 复制 → 现场安全副本 → 原子 rename」；rename 失败自动回滚。
-//! - 换入成功后保留文件级安全副本（`<db>.restore-safe[-wal|-shm]`），供调用方
-//!   在「重新初始化失败」时执行 [`rollback_swap`]；确认成功用 [`finalize_swap`]。
+//! - 替换走「staging 复制 → 按操作唯一命名的恢复证据 → 原子 rename」；
+//!   rename 失败自动回滚。存在未处置证据时拒绝新恢复并保留现场。
+//! - 换入成功后保留证据目录（`<db>.restore-evidence/<op-id>/`），供调用方
+//!   在「重新初始化失败」时执行 [`rollback_swap`]（复制还原、重试幂等）；
+//!   确认成功用 [`finalize_swap`]。旧版 `<db>.restore-safe*` 残留同样被消化。
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags};
@@ -60,14 +65,19 @@ fn name_is_valid(name: &str) -> bool {
         Some(first) if first.is_ascii_alphanumeric() => {}
         _ => return false,
     }
-    let rest_ok = chars.clone().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-');
+    let rest_ok = chars
+        .clone()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-');
     let tail_ok = name.ends_with(".db") && name.len() > ".db".len();
     // 双保险之一：名字里不允许出现 ".."（防路径穿越）。
     rest_ok && tail_ok && !name.contains("..") && !name.contains('/') && !name.contains('\\')
 }
 
 fn backup_dir_for(db_path: &Path) -> PathBuf {
-    db_path.parent().unwrap_or_else(|| Path::new(".")).join("backups")
+    db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("backups")
 }
 
 pub fn get_backup_dir(db_path: &Path) -> PathBuf {
@@ -83,7 +93,11 @@ fn timestamp(now_ms: i64) -> String {
 
 /// 新备份的文件名；冲突时加数字后缀（`VACUUM INTO` 拒绝覆盖已有文件）。
 pub fn backup_file_name(now_ms: i64, attempt: u32) -> String {
-    let suffix = if attempt == 0 { String::new() } else { format!("-{attempt}") };
+    let suffix = if attempt == 0 {
+        String::new()
+    } else {
+        format!("-{attempt}")
+    };
     format!("jitter-{}{suffix}.db", timestamp(now_ms))
 }
 
@@ -110,8 +124,31 @@ fn mtime_ms(metadata: &fs::Metadata) -> f64 {
         .unwrap_or(0.0)
 }
 
+static BACKUP_CREATE_LOCK: Mutex<()> = Mutex::new(());
+
 /// 做一份完整快照（活库上安全，正确合并 WAL）。
 pub fn create_backup(db_path: &Path, now_ms: i64) -> Result<BackupEntry, BackupError> {
+    create_backup_impl(db_path, now_ms, |_| {})
+}
+
+#[doc(hidden)]
+pub fn create_backup_with_reservation_gate(
+    db_path: &Path,
+    now_ms: i64,
+    after_reservation: impl FnOnce(&Path),
+) -> Result<BackupEntry, BackupError> {
+    create_backup_impl(db_path, now_ms, after_reservation)
+}
+
+fn create_backup_impl(
+    db_path: &Path,
+    now_ms: i64,
+    after_reservation: impl FnOnce(&Path),
+) -> Result<BackupEntry, BackupError> {
+    // 选名与 VACUUM INTO 之间必须互斥，且数据库连接不能被其他备份操作插入。
+    let _create_guard = BACKUP_CREATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = backup_dir_for(db_path);
     fs::create_dir_all(&dir)?;
     // 快照时强制把 WAL 合并进主文件，确保 VACUUM INTO 拿到的是最新状态。
@@ -129,6 +166,7 @@ pub fn create_backup(db_path: &Path, now_ms: i64) -> Result<BackupEntry, BackupE
         }
     }
     let target = target.ok_or_else(|| fail("备份文件名冲突，无法创建备份"))?;
+    after_reservation(&target);
 
     db::with_connection(|conn| {
         let escaped = target.to_string_lossy().replace('\'', "''");
@@ -136,13 +174,19 @@ pub fn create_backup(db_path: &Path, now_ms: i64) -> Result<BackupEntry, BackupE
         Ok(())
     })
     .map_err(|error: db::DbError| {
-        let _ = fs::remove_file(&target);
+        // SQLite 的既有目标错误不是本次创建的半成品，不能删掉别人的文件。
+        if !error.0.contains("output file already exists") {
+            let _ = fs::remove_file(&target);
+        }
         BackupError(error.0)
     })?;
 
     let metadata = fs::metadata(&target)?;
     Ok(BackupEntry {
-        name: target.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default(),
+        name: target
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default(),
         size: metadata.len(),
         modified_at: mtime_ms(&metadata),
     })
@@ -172,7 +216,11 @@ pub fn list_backups(db_path: &Path) -> Vec<BackupEntry> {
             modified_at: mtime_ms(&metadata),
         });
     }
-    result.sort_by(|a, b| b.modified_at.partial_cmp(&a.modified_at).unwrap_or(std::cmp::Ordering::Equal));
+    result.sort_by(|a, b| {
+        b.modified_at
+            .partial_cmp(&a.modified_at)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     result
 }
 
@@ -219,7 +267,10 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
 /// 关键表/列与当前 schema 兼容、user_version 不高于 supported_schema_version。
 ///
 /// 只做校验，绝不写文件（含创建 WAL/SHM）。
-pub fn validate_database_file(path: &Path, supported_schema_version: i64) -> Result<(), BackupError> {
+pub fn validate_database_file(
+    path: &Path,
+    supported_schema_version: i64,
+) -> Result<(), BackupError> {
     if !path.exists() {
         return Err(fail(&format!("文件不存在: {}", path.display())));
     }
@@ -271,10 +322,36 @@ pub fn validate_database_file(path: &Path, supported_schema_version: i64) -> Res
     Ok(())
 }
 
+static BACKUP_UPLOAD_LOCK: Mutex<()> = Mutex::new(());
+static BACKUP_UPLOAD_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+
+fn create_upload_staging(dir: &Path) -> Result<(PathBuf, fs::File), BackupError> {
+    loop {
+        let sequence = BACKUP_UPLOAD_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let staging = dir.join(format!(
+            ".jitter-upload-{}-{sequence}.tmp",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+        {
+            Ok(file) => return Ok((staging, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 /// 把上传的字节保存为一份备份（文件名固定加 uploaded- 前缀）。
 ///
 /// 只认 SQLite magic 是不够的：先落到临时文件做完整校验，通过后才启用。
-pub fn save_uploaded_backup(db_path: &Path, name: &str, bytes: &[u8]) -> Result<BackupEntry, BackupError> {
+pub fn save_uploaded_backup(
+    db_path: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<BackupEntry, BackupError> {
     if !name_is_valid(name) {
         return Err(fail(&format!("备份文件名不合法: {name}")));
     }
@@ -288,20 +365,40 @@ pub fn save_uploaded_backup(db_path: &Path, name: &str, bytes: &[u8]) -> Result<
     }
     let dir = backup_dir_for(db_path);
     fs::create_dir_all(&dir)?;
+
+    // 串行化发布决策，避免同名请求在检查目标后互相覆盖。
+    let _upload_guard = BACKUP_UPLOAD_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let target = dir.join(&safe_name);
     if target.exists() {
         return Err(fail(&format!("同名备份已存在: {safe_name}")));
     }
-    let staging = dir.join(format!(".{safe_name}.uploading"));
-    fs::write(&staging, bytes)?;
+
+    let (staging, mut file) = create_upload_staging(&dir)?;
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(&staging);
+        return Err(error.into());
+    }
+    drop(file);
     if let Err(error) = validate_database_file(&staging, DEFAULT_SUPPORTED_SCHEMA_VERSION) {
         let _ = fs::remove_file(&staging);
         return Err(error);
     }
-    if let Err(error) = fs::rename(&staging, &target) {
+
+    // hard_link 在同一目录内原子创建目标，且目标已存在时必定失败；
+    // 不同于 rename，Windows 上不会覆盖并发发布或既有备份。
+    if let Err(error) = fs::hard_link(&staging, &target) {
         let _ = fs::remove_file(&staging);
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(fail(&format!("同名备份已存在: {safe_name}")));
+        }
         return Err(error.into());
     }
+    // 只清理本次 create_new 成功获得的 staging；发布失败时也绝不碰目标。
+    let _ = fs::remove_file(&staging);
+
     let metadata = fs::metadata(&target)?;
     Ok(BackupEntry {
         name: safe_name,
@@ -327,7 +424,11 @@ pub fn validate_restore_backup(db_path: &Path, name: &str) -> Result<PathBuf, Ba
 
 /// 校验备份（存在 + 内容合法），再为当前库另存安全备份。
 /// 校验失败时不会创建任何新文件、不会触碰现场库。
-pub fn prepare_restore(db_path: &Path, name: &str, now_ms: i64) -> Result<RestorePlan, BackupError> {
+pub fn prepare_restore(
+    db_path: &Path,
+    name: &str,
+    now_ms: i64,
+) -> Result<RestorePlan, BackupError> {
     let backup_path = validate_restore_backup(db_path, name)?;
     let safety = create_backup(db_path, now_ms)?;
     Ok(RestorePlan {
@@ -346,15 +447,141 @@ fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(format!("{}{suffix}", db_path.to_string_lossy()))
 }
 
+/// 旧版本使用固定名的安全副本（`<db>.restore-safe[-wal|-shm]`）。
+/// 新实现不再创建它们，但 rollback/finalize 仍需能消化升级前遗留的现场。
+const LEGACY_SAFE_SUFFIXES: [&str; 3] = [".restore-safe", ".restore-safe-wal", ".restore-safe-shm"];
+
+/// 恢复证据根目录：`<db>.restore-evidence/`，每个恢复操作一个唯一子目录。
+fn evidence_root(db_path: &Path) -> PathBuf {
+    sidecar_path(db_path, ".restore-evidence")
+}
+
+static RESTORE_OP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn next_op_id() -> String {
+    let sequence = RESTORE_OP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{}-{}", std::process::id(), nanos, sequence)
+}
+
+fn list_op_dirs(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// 是否存在「未完成恢复」的证据（新式操作目录或旧式固定名副本）。
+/// 存在即说明上一次恢复的 rollback/finalize 没有走完，必须保留现场。
+fn unresolved_evidence(db_path: &Path) -> Option<PathBuf> {
+    if let Some(dir) = list_op_dirs(&evidence_root(db_path)).into_iter().next() {
+        return Some(dir);
+    }
+    LEGACY_SAFE_SUFFIXES
+        .iter()
+        .map(|suffix| sidecar_path(db_path, suffix))
+        .find(|path| path.exists())
+}
+
+fn sync_file(path: &Path) {
+    if let Ok(file) = fs::File::open(path) {
+        let _ = file.sync_all();
+    }
+}
+
+fn copy_evidence(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    if !src.exists() {
+        return Ok(());
+    }
+    fs::copy(src, dst)?;
+    sync_file(dst);
+    Ok(())
+}
+
+/// 证据完整性标记（meta）最后原子写入：有 meta 即证据完整落盘。
+fn write_stage_meta(dir: &Path, had_live: bool) -> Result<(), BackupError> {
+    let tmp = dir.join("meta.tmp");
+    let body = format!("had_live={}\nstage=staged\n", if had_live { 1 } else { 0 });
+    fs::write(&tmp, body)?;
+    sync_file(&tmp);
+    fs::rename(&tmp, dir.join("meta"))?;
+    Ok(())
+}
+
+fn read_stage_meta(dir: &Path) -> Option<bool> {
+    let text = fs::read_to_string(dir.join("meta")).ok()?;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("had_live=") {
+            return Some(value.trim() == "1");
+        }
+    }
+    None
+}
+
+/// 把一个证据集（main/wal/shm）**复制**回现场；绝不消耗证据。
+/// 返回按边车命名的错误列表，供调用方决定是否消化证据。
+/// 重试语义：每步都以证据为权威，重跑同一证据集是幂等的，
+/// 不会删除上一次已成功复制回来的 live sidecar（先删后复制同源数据）。
+fn restore_from_evidence_set(
+    db_path: &Path,
+    main_ev: &Path,
+    wal_ev: &Path,
+    shm_ev: &Path,
+    had_live: bool,
+) -> Vec<String> {
+    let live_wal = sidecar_path(db_path, "-wal");
+    let live_shm = sidecar_path(db_path, "-shm");
+    let mut errors = Vec::new();
+    for (live, ev) in [(live_wal.as_path(), wal_ev), (live_shm.as_path(), shm_ev)] {
+        if let Err(error) = fs::remove_file(live) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                errors.push(format!("清理 {} 失败: {error}", live.display()));
+                continue;
+            }
+        }
+        if ev.exists() {
+            if let Err(error) = fs::copy(ev, live) {
+                errors.push(format!("恢复 {} 失败: {error}", live.display()));
+            }
+        }
+    }
+    if had_live {
+        if main_ev.exists() {
+            if let Err(error) = fs::copy(main_ev, db_path) {
+                errors.push(format!("恢复现场数据库失败: {error}"));
+            }
+        } else {
+            errors.push(format!("缺少主库安全证据: {}", main_ev.display()));
+        }
+    } else if let Err(error) = fs::remove_file(db_path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            errors.push(format!("清理新数据库失败: {error}"));
+        }
+    }
+    errors
+}
+
 /// 用备份文件替换主库文件（调用前必须已经关闭数据库连接）。
 ///
 /// 流程（全程可回滚，坏备份绝不触碰现场）：
 /// 1. 完整校验备份；失败立即返回，现场不动。
-/// 2. 备份 → staging 副本，再校验 staging（防拷贝损坏）。
-/// 3. 现场 db 及 WAL/SHM 复制到安全副本 `<db>.restore-safe[-wal|-shm]`。
-///    只有在安全副本就位之后才删除陈旧 WAL/SHM —— 绝不「先删边车再覆盖」。
-/// 4. staging 原子 rename 到主库位置；失败则把安全副本还原回去。
-/// 5. 成功后保留安全副本，由调用方在「重新初始化」成功后
+/// 2. 若存在未处置的恢复证据（上次 swap 后未 rollback/finalize，或旧版
+///    固定名 `.restore-safe*` 残留），拒绝新恢复并保留现场：绝不删除旧证据。
+/// 3. 备份 → 按操作唯一命名的 staging 副本，再校验 staging（防拷贝损坏）。
+/// 4. 现场 db 及 WAL/SHM **复制**到本次操作的证据目录
+///    `<db>.restore-evidence/<op-id>/{db,wal,shm}`，meta 最后原子落盘。
+/// 5. staging 原子 rename 到主库位置；失败则用证据复制回现场，
+///    完全成功后才消化本次证据。
+/// 6. 成功后保留证据目录，由调用方在「重新初始化」成功后
 ///    [`finalize_swap`] 清理、失败时 [`rollback_swap`] 还原。
 pub fn swap_database(db_path: &Path, backup_path: &Path) -> Result<(), BackupError> {
     swap_database_with_version(db_path, backup_path, DEFAULT_SUPPORTED_SCHEMA_VERSION)
@@ -366,7 +593,13 @@ pub fn swap_database_with_version(
     backup_path: &Path,
     supported_schema_version: i64,
 ) -> Result<(), BackupError> {
-    swap_database_impl(db_path, backup_path, supported_schema_version, &default_replace)
+    swap_database_impl(
+        db_path,
+        backup_path,
+        supported_schema_version,
+        &default_replace,
+        &|| {},
+    )
 }
 
 /// 同 [`swap_database_with_version`]，但注入替换实现（测试回滚路径用）。
@@ -376,7 +609,29 @@ pub fn swap_database_with_replace(
     supported_schema_version: i64,
     replace: &(dyn Fn(&Path, &Path) -> Result<(), std::io::Error> + Sync),
 ) -> Result<(), BackupError> {
-    swap_database_impl(db_path, backup_path, supported_schema_version, replace)
+    swap_database_impl(
+        db_path,
+        backup_path,
+        supported_schema_version,
+        replace,
+        &|| {},
+    )
+}
+
+#[doc(hidden)]
+pub fn swap_database_with_hooks_for_test(
+    db_path: &Path,
+    backup_path: &Path,
+    before_commit: &dyn Fn(),
+    replace: &(dyn Fn(&Path, &Path) -> Result<(), std::io::Error> + Sync),
+) -> Result<(), BackupError> {
+    swap_database_impl(
+        db_path,
+        backup_path,
+        DEFAULT_SUPPORTED_SCHEMA_VERSION,
+        replace,
+        before_commit,
+    )
 }
 
 fn swap_database_impl(
@@ -384,6 +639,7 @@ fn swap_database_impl(
     backup_path: &Path,
     supported_schema_version: i64,
     replace: &(dyn Fn(&Path, &Path) -> Result<(), std::io::Error> + Sync),
+    before_commit: &dyn Fn(),
 ) -> Result<(), BackupError> {
     if !backup_path.exists() {
         return Err(fail(&format!("备份不存在: {}", backup_path.display())));
@@ -391,77 +647,85 @@ fn swap_database_impl(
     // 第一步：完整验证。验证失败绝不改动现场。
     validate_database_file(backup_path, supported_schema_version)?;
 
-    let staging = sidecar_path(db_path, ".restore-staging");
-    let safety = sidecar_path(db_path, ".restore-safe");
-    let live_wal = sidecar_path(db_path, "-wal");
-    let live_shm = sidecar_path(db_path, "-shm");
-    let sidecars: [(&Path, PathBuf); 2] = [
-        (live_wal.as_path(), sidecar_path(db_path, ".restore-safe-wal")),
-        (live_shm.as_path(), sidecar_path(db_path, ".restore-safe-shm")),
-    ];
-    // 清理上一次异常退出留下的中间文件（名字确定，不会误删用户数据）。
-    let _ = fs::remove_file(&staging);
-    let _ = fs::remove_file(&safety);
-    for (_, safe) in sidecars.iter() {
-        let _ = fs::remove_file(safe);
+    // 存在未处置的恢复证据 = 上一次恢复尚未 rollback/finalize。
+    // 此时旧证据可能是唯一旧库副本，必须拒绝新恢复并原样保留现场。
+    if let Some(leftover) = unresolved_evidence(db_path) {
+        return Err(fail(&format!(
+            "存在未完成恢复的证据（{}），拒绝新的恢复以保留现场；\
+             请先 rollback_swap 回滚或 finalize_swap 确认后再试",
+            leftover.display()
+        )));
     }
 
-    // 第二步：备份 → staging，并验证拷贝完整性。
-    fs::copy(backup_path, &staging)?;
-    if let Err(error) = validate_database_file(&staging, supported_schema_version) {
+    let op = next_op_id();
+    let root = evidence_root(db_path);
+    let ev_dir = root.join(&op);
+    let staging = sidecar_path(db_path, &format!(".restore-staging-{op}"));
+    let live_wal = sidecar_path(db_path, "-wal");
+    let live_shm = sidecar_path(db_path, "-shm");
+    let ev_main = ev_dir.join("db");
+    let ev_wal = ev_dir.join("wal");
+    let ev_shm = ev_dir.join("shm");
+    // 只清理本次操作自己的中间产物；绝不碰任何既有证据。
+    let cleanup_own = |ev_dir: &Path, root: &Path| {
         let _ = fs::remove_file(&staging);
+        let _ = fs::remove_dir_all(ev_dir);
+        let _ = fs::remove_dir(root);
+    };
+
+    fs::create_dir_all(&root)?;
+    fs::create_dir(&ev_dir).map_err(|error| fail(&format!("创建恢复证据目录失败: {error}")))?;
+
+    // 第二步：备份 → staging，并验证拷贝完整性。
+    if let Err(error) = fs::copy(backup_path, &staging) {
+        cleanup_own(&ev_dir, &root);
+        return Err(error.into());
+    }
+    if let Err(error) = validate_database_file(&staging, supported_schema_version) {
+        cleanup_own(&ev_dir, &root);
         return Err(error);
     }
 
-    // 第三步：现场安全副本（含 WAL/SHM），先复制、后删除。
+    // 第三步：现场安全证据（含 WAL/SHM），复制而非移动，meta 标记完整落盘。
     let had_live = db_path.exists();
-    if had_live {
-        fs::copy(db_path, &safety)?;
-    }
-    for (live, safe) in sidecars.iter() {
-        if live.exists() {
-            fs::copy(live, safe)?;
+    let stage_result = (|| -> Result<(), BackupError> {
+        if had_live {
+            fs::copy(db_path, &ev_main)?;
+            sync_file(&ev_main);
         }
+        copy_evidence(&live_wal, &ev_wal)?;
+        copy_evidence(&live_shm, &ev_shm)?;
+        write_stage_meta(&ev_dir, had_live)
+    })();
+    if let Err(error) = stage_result {
+        cleanup_own(&ev_dir, &root);
+        return Err(error);
     }
 
-    // 第四步：删除陈旧边车 + 原子替换；任何一步失败都回滚。
+    // 第四步：删除陈旧边车 + 原子替换；任何一步失败都用证据回滚。
+    before_commit();
     let commit_result = (|| -> Result<(), BackupError> {
-        for (live, _) in sidecars.iter() {
-            let _ = fs::remove_file(live);
+        for live in [live_wal.as_path(), live_shm.as_path()] {
+            if let Err(error) = fs::remove_file(live) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(fail(&format!("清理 {} 失败: {error}", live.display())));
+                }
+            }
         }
-        replace(&staging, db_path).map_err(|error| {
-            fail(&format!("替换数据库文件失败: {error}"))
-        })?;
+        replace(&staging, db_path)
+            .map_err(|error| fail(&format!("替换数据库文件失败: {error}")))?;
         Ok(())
     })();
 
     if let Err(error) = commit_result {
-        // 回滚：把安全副本还原回现场（用真实 rename，不用注入实现）。
+        // 回滚：把证据复制回现场（用真实 rename 之外的幂等复制，不消耗证据）。
         let _ = fs::remove_file(&staging);
-        let mut rollback_errors = Vec::new();
-        if had_live {
-            for (live, safe) in sidecars.iter() {
-                if let Err(rollback_error) = fs::remove_file(live) {
-                    if rollback_error.kind() != std::io::ErrorKind::NotFound {
-                        rollback_errors.push(format!("清理 {} 失败: {rollback_error}", live.display()));
-                        continue;
-                    }
-                }
-                if safe.exists() {
-                    if let Err(rollback_error) = fs::rename(safe, live) {
-                        rollback_errors.push(format!("恢复 {} 失败: {rollback_error}", live.display()));
-                    }
-                }
-            }
-            if let Err(rollback_error) = fs::rename(&safety, db_path) {
-                rollback_errors.push(format!("恢复现场数据库失败: {rollback_error}"));
-            }
-        } else if let Err(rollback_error) = fs::remove_file(db_path) {
-            if rollback_error.kind() != std::io::ErrorKind::NotFound {
-                rollback_errors.push(format!("清理新数据库失败: {rollback_error}"));
-            }
-        }
+        let rollback_errors =
+            restore_from_evidence_set(db_path, &ev_main, &ev_wal, &ev_shm, had_live);
         if rollback_errors.is_empty() {
+            // 现场已完全还原，本次证据才有资格被消化。
+            let _ = fs::remove_dir_all(&ev_dir);
+            let _ = fs::remove_dir(&root);
             return Err(error);
         }
         return Err(fail(&format!(
@@ -472,34 +736,114 @@ fn swap_database_impl(
     Ok(())
 }
 
-/// 换入后「重新初始化失败」的回滚：把 swap 时保留的安全副本还原回现场。
-/// 返回 true 表示确实存在安全副本并已还原。
+/// 换入后「重新初始化失败」的回滚：把 swap 时保留的安全证据**复制**回现场。
+///
+/// 证据只有在全部还原成功后才被删除；任何一步失败都原样保留证据，
+/// 因此重试不会丢失 WAL/SHM，也不会覆盖不了已还原的 live sidecar。
+/// 返回 true 表示确实存在安全证据并已还原。
 pub fn rollback_swap(db_path: &Path) -> Result<bool, BackupError> {
-    let safety = sidecar_path(db_path, ".restore-safe");
-    if !safety.exists() {
+    let root = evidence_root(db_path);
+    let ops = list_op_dirs(&root);
+    let legacy_paths: Vec<PathBuf> = LEGACY_SAFE_SUFFIXES
+        .iter()
+        .map(|suffix| sidecar_path(db_path, suffix))
+        .collect();
+    let legacy_main = &legacy_paths[0];
+    let legacy_present = legacy_paths.iter().any(|path| path.exists());
+    if ops.is_empty() && !legacy_present {
         return Ok(false);
     }
-    let live_wal = sidecar_path(db_path, "-wal");
-    let live_shm = sidecar_path(db_path, "-shm");
-    let sidecars: [(&Path, PathBuf); 2] = [
-        (live_wal.as_path(), sidecar_path(db_path, ".restore-safe-wal")),
-        (live_shm.as_path(), sidecar_path(db_path, ".restore-safe-shm")),
-    ];
-    for (live, safe) in sidecars.iter() {
-        let _ = fs::remove_file(live);
-        if safe.exists() {
-            fs::rename(safe, live)?;
+
+    let mut restored = false;
+    let mut errors: Vec<String> = Vec::new();
+
+    for dir in &ops {
+        let Some(had_live) = read_stage_meta(dir) else {
+            errors.push(format!(
+                "恢复证据 {} 的 meta 缺失或损坏，已保留现场",
+                dir.display()
+            ));
+            continue;
+        };
+        if !had_live {
+            // 换入前本无现场库：没有需要还原的旧数据，直接消化证据。
+            let _ = fs::remove_dir_all(dir);
+            continue;
+        }
+        let set_errors = restore_from_evidence_set(
+            db_path,
+            &dir.join("db"),
+            &dir.join("wal"),
+            &dir.join("shm"),
+            true,
+        );
+        if set_errors.is_empty() {
+            if let Err(error) = fs::remove_dir_all(dir) {
+                errors.push(format!("清理恢复证据 {} 失败: {error}", dir.display()));
+            }
+            restored = true;
+        } else {
+            errors.extend(set_errors);
         }
     }
-    fs::rename(&safety, db_path)?;
-    Ok(true)
+
+    // 旧版固定名证据（升级前遗留现场）：同样只复制、成功后才删除。
+    if legacy_main.exists() {
+        let set_errors = restore_from_evidence_set(
+            db_path,
+            legacy_main.as_path(),
+            legacy_paths[1].as_path(),
+            legacy_paths[2].as_path(),
+            true,
+        );
+        if set_errors.is_empty() {
+            for path in &legacy_paths {
+                if let Err(error) = fs::remove_file(path) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        errors.push(format!("清理旧证据 {} 失败: {error}", path.display()));
+                    }
+                }
+            }
+            restored = true;
+        } else {
+            errors.extend(set_errors);
+        }
+    } else if legacy_present {
+        errors.push("存在缺少主库安全副本的旧证据，已保留现场，请先人工确认".to_string());
+    }
+
+    if !errors.is_empty() {
+        return Err(fail(&format!(
+            "回滚未完成，恢复证据已保留: {}",
+            errors.join("；")
+        )));
+    }
+    let _ = fs::remove_dir(&root);
+    Ok(restored)
 }
 
-/// 恢复后的库确认初始化成功后，清理换入时保留的安全副本。
+/// 恢复后的库确认初始化成功后，清理换入时保留的恢复证据
+/// （含新式操作目录与旧版固定名副本）。
 pub fn finalize_swap(db_path: &Path) -> Result<(), BackupError> {
-    let _ = fs::remove_file(sidecar_path(db_path, ".restore-safe"));
-    let _ = fs::remove_file(sidecar_path(db_path, ".restore-safe-wal"));
-    let _ = fs::remove_file(sidecar_path(db_path, ".restore-safe-shm"));
+    let root = evidence_root(db_path);
+    for dir in list_op_dirs(&root) {
+        if let Err(error) = fs::remove_dir_all(&dir) {
+            return Err(fail(&format!("清理 {} 失败: {error}", dir.display())));
+        }
+    }
+    if let Err(error) = fs::remove_dir(&root) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(fail(&format!("清理 {} 失败: {error}", root.display())));
+        }
+    }
+    for suffix in LEGACY_SAFE_SUFFIXES {
+        let path = sidecar_path(db_path, suffix);
+        if let Err(error) = fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(fail(&format!("清理 {} 失败: {error}", path.display())));
+            }
+        }
+    }
     Ok(())
 }
 

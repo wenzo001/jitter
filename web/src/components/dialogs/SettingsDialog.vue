@@ -1,3 +1,30 @@
+<script lang="ts">
+/**
+ * 防休眠状态读数（阶段 7）：后端 /api/settings 的 preventSleepStatus。
+ * desired（期望开关）与 active（真实生效）严格区分：UI 永远不把期望当生效。
+ * 设置 GET 失败 / 字段缺失时返回空文案，不伪装任何状态。
+ */
+export type PreventSleepState = 'desired' | 'active' | 'degraded' | 'unsupported'
+
+export interface PreventSleepStatus {
+  desired: boolean
+  active: boolean
+  state: PreventSleepState
+  onAcPower: boolean | null
+  reason: string | null
+}
+
+export function preventSleepStatusKey(status?: PreventSleepStatus | null): string {
+  if (!status || !status.desired) return ''
+  if (status.state === 'degraded') return 'settings.sleepStateDegraded'
+  if (status.state === 'unsupported') return 'settings.sleepStateUnsupported'
+  if (status.state === 'active' || (status.active && status.state === 'desired')) {
+    return 'settings.sleepStateActive'
+  }
+  return 'settings.sleepStatePending'
+}
+</script>
+
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -38,6 +65,13 @@ const tab = ref('general')
 const settings = ref<Settings | null>(null)
 const retention = ref(30)
 const settingsBusy = ref(false)
+// 防休眠状态读数与 desired 开关分离：settings 为 null（GET 失败）或后端缺字段时不伪装任何状态。
+const sleepStatus = computed<PreventSleepStatus | null>(
+  () =>
+    (settings.value as (Settings & { preventSleepStatus?: PreventSleepStatus | null }) | null)
+      ?.preventSleepStatus ?? null,
+)
+const sleepStatusKey = computed(() => preventSleepStatusKey(sleepStatus.value))
 const autostartBusy = ref(false)
 
 const backups = ref<BackupEntry[]>([])
@@ -566,7 +600,8 @@ function openCleanup() {
               <div class="muted" style="font-size: 12px">{{ $t('settings.skipTlsHint') }}</div>
             </div>
             <a-switch
-              :checked="settings?.skipTlsVerify !== false"
+              :checked="settings !== null && settings.skipTlsVerify !== false"
+              :disabled="settings === null"
               :loading="settingsBusy"
               @change="toggleSetting('skipTlsVerify', $event as boolean)"
             />
@@ -575,6 +610,12 @@ function openCleanup() {
             <div>
               <div class="settings-title" style="margin: 0">{{ $t('settings.preventSleep') }}</div>
               <div class="muted" style="font-size: 12px">{{ $t('settings.preventSleepHint') }}</div>
+              <div v-if="sleepStatusKey" class="muted" style="font-size: 12px; margin-top: 2px">
+                {{ $t(sleepStatusKey)
+                }}<span v-if="sleepStatus?.state === 'degraded' && sleepStatus?.reason">
+                  （{{ sleepStatus.reason }}）</span
+                >
+              </div>
             </div>
             <a-switch
               :checked="settings?.preventSleepOnAc === true"

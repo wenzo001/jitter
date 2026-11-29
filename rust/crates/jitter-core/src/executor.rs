@@ -1,12 +1,14 @@
 //! 执行引擎：前置判断 → 主请求 → 判定 → 通知，以及全部传输层健壮性。
 //!
 //! 传输层的行为约定：
-//! - 连接被重置才重试（最多 2 次，带抖动退避，重试时带 `Connection: close`）
-//! - 环境代理探测超时自动回退直连（用户显式 `-x` 的代理绝不改写）
+//! - 仅幂等请求在连接被重置时重试（最多 2 次，带抖动退避，重试时带 `Connection: close`）
+//! - 环境代理探测失败可回退直连；非幂等请求仅在连接尚未建立时回退
 //! - 响应体按上限截断（默认 100 KiB），截断的响应不参与正文条件判定
 //! - 超时覆盖 ETIMEDOUT 等 socket 错误
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -17,14 +19,15 @@ use tokio_util::sync::CancellationToken;
 use crate::condition::evaluate_condition;
 use crate::config::get_active_config;
 use crate::db::TaskRow;
-use crate::db::{insert_log, NewLogInput};
+use crate::db::{insert_log_with_content, LogContent, NewLogInput};
 use crate::guard::{
-    evaluate_host_guard, evaluate_local_guard, has_host_conditions, local_guard_of, HostGuardConfig,
+    evaluate_host_guard, evaluate_local_guard_async, has_host_conditions, local_guard_of,
+    HostGuardConfig,
 };
 use crate::host;
 use crate::types::RequestOptions;
 
-/// 传输层重试：只对「连接被重置」类错误，且只发生在响应头到达之前。
+/// 传输层重试：仅对幂等请求的「连接被重置」类错误。
 const FETCH_RESET_RETRIES: usize = 2;
 const FETCH_RETRY_BASE_DELAY_MS: u64 = 150;
 
@@ -251,7 +254,9 @@ pub fn request_spec(
     crate::types::RequestSpec {
         url: url.to_string(),
         method: method.to_string(),
-        headers: parse_stored_headers(headers).unwrap_or(None).unwrap_or_default(),
+        headers: parse_stored_headers(headers)
+            .unwrap_or(None)
+            .unwrap_or_default(),
         body: body.map(str::to_string),
         options: Some(parse_request_options(options)),
     }
@@ -281,9 +286,8 @@ pub fn classify_notify(
     error: Option<&str>,
     aborted: bool,
 ) -> (bool, Option<String>) {
-    let sent = matches!(status, Some(code) if (200..300).contains(&code))
-        && error.is_none()
-        && !aborted;
+    let sent =
+        matches!(status, Some(code) if (200..300).contains(&code)) && error.is_none() && !aborted;
     if sent {
         return (true, None);
     }
@@ -320,33 +324,130 @@ fn env_proxy_snapshot() -> BTreeMap<String, String> {
         "http_proxy",
         "ALL_PROXY",
         "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
     ] {
         if let Ok(value) = std::env::var(key) {
-            if !value.trim().is_empty() {
-                snapshot.insert(key.to_string(), value);
-            }
+            snapshot.insert(key.to_string(), value);
         }
+    }
+    if std::env::var_os("REQUEST_METHOD").is_some() {
+        snapshot.insert(
+            "REQUEST_METHOD".to_string(),
+            std::env::var("REQUEST_METHOD").unwrap_or_default(),
+        );
     }
     snapshot
 }
 
-fn clear_env_proxy() {
-    for key in [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-    ] {
-        std::env::remove_var(key);
+const CLIENT_CACHE_CAPACITY: usize = 32;
+const CLIENT_POOL_MAX_IDLE_PER_HOST: usize = 8;
+const CLIENT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProxyConfig {
+    Environment(BTreeMap<String, String>),
+    Direct,
+    Explicit {
+        url: String,
+        authorization: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClientKey {
+    manual_redirect: bool,
+    insecure: bool,
+    proxy: ProxyConfig,
+}
+
+struct CachedClient {
+    key: ClientKey,
+    client: reqwest::Client,
+}
+
+static HTTP_CLIENT_CACHE: OnceLock<RwLock<Vec<CachedClient>>> = OnceLock::new();
+
+// reqwest 在 send 内部跟随重定向；task-local 避免缓存 client 并发串记中间响应。
+tokio::task_local! {
+    static REDIRECT_RESPONSE_SEEN: Arc<AtomicBool>;
+}
+
+fn redirect_policy(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
+    let _ = REDIRECT_RESPONSE_SEEN.try_with(|seen| seen.store(true, Ordering::SeqCst));
+    reqwest::redirect::Policy::limited(10).redirect(attempt)
+}
+
+fn proxy_config(options: &RequestOptions, env_proxy: BTreeMap<String, String>) -> ProxyConfig {
+    match &options.proxy {
+        Some(url) => ProxyConfig::Explicit {
+            url: url.clone(),
+            authorization: options.proxy_authorization.clone(),
+        },
+        None => ProxyConfig::Environment(env_proxy),
     }
 }
 
-fn restore_env_proxy(snapshot: &BTreeMap<String, String>) {
-    for (key, value) in snapshot {
-        std::env::set_var(key, value);
+fn first_env_value<'a>(
+    snapshot: &'a BTreeMap<String, String>,
+    uppercase: &str,
+    lowercase: &str,
+) -> Option<&'a str> {
+    snapshot
+        .get(uppercase)
+        .or_else(|| snapshot.get(lowercase))
+        .map(String::as_str)
+}
+
+fn environment_proxy(
+    snapshot: &BTreeMap<String, String>,
+    uppercase: &str,
+    lowercase: &str,
+    https: bool,
+    no_proxy: Option<reqwest::NoProxy>,
+) -> Option<reqwest::Proxy> {
+    let specific = first_env_value(snapshot, uppercase, lowercase).and_then(|value| {
+        if https {
+            reqwest::Proxy::https(value).ok()
+        } else {
+            reqwest::Proxy::http(value).ok()
+        }
+    });
+    let fallback = first_env_value(snapshot, "ALL_PROXY", "all_proxy")
+        .and_then(|value| reqwest::Proxy::all(value).ok());
+    specific.or(fallback).map(|proxy| proxy.no_proxy(no_proxy))
+}
+
+fn environment_matcher(
+    snapshot: &BTreeMap<String, String>,
+) -> hyper_util::client::proxy::matcher::Matcher {
+    let mut builder = hyper_util::client::proxy::matcher::Matcher::builder();
+    for (uppercase, lowercase) in [
+        ("ALL_PROXY", "all_proxy"),
+        ("HTTP_PROXY", "http_proxy"),
+        ("HTTPS_PROXY", "https_proxy"),
+        ("NO_PROXY", "no_proxy"),
+    ] {
+        if let Some(value) = first_env_value(snapshot, uppercase, lowercase) {
+            builder = match uppercase {
+                "ALL_PROXY" => builder.all(value),
+                "HTTP_PROXY" => builder.http(value),
+                "HTTPS_PROXY" => builder.https(value),
+                "NO_PROXY" => builder.no(value),
+                _ => unreachable!(),
+            };
+        }
     }
+    builder.build()
+}
+
+fn environment_has_proxy(snapshot: &BTreeMap<String, String>, url: &str) -> bool {
+    if snapshot.contains_key("REQUEST_METHOD") {
+        return false;
+    }
+    url.parse::<http::Uri>()
+        .ok()
+        .is_some_and(|uri| environment_matcher(snapshot).intercept(&uri).is_some())
 }
 
 /// 展开错误链：reqwest 的顶层信息只有「error sending request」，
@@ -365,30 +466,105 @@ fn error_text(error: &dyn std::error::Error) -> String {
     message
 }
 
-fn build_client(
-    options: &RequestOptions,
-    default_insecure: bool,
-) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder();
-    if matches!(options.redirect, Some(crate::types::RedirectMode::Manual)) {
+fn build_client(key: &ClientKey) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .pool_max_idle_per_host(CLIENT_POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(CLIENT_POOL_IDLE_TIMEOUT);
+    if key.manual_redirect {
         builder = builder.redirect(reqwest::redirect::Policy::none());
     } else {
-        builder = builder.redirect(reqwest::redirect::Policy::limited(10));
+        builder = builder.redirect(reqwest::redirect::Policy::custom(redirect_policy));
     }
     // 任务级 -k 优先；未指定时跟随全局「默认跳过 TLS 校验」设置（默认开）。
-    if options.insecure.unwrap_or(default_insecure) {
+    if key.insecure {
         builder = builder.danger_accept_invalid_certs(true);
     }
-    if let Some(proxy) = &options.proxy {
-        let mut proxy = reqwest::Proxy::all(proxy).map_err(|error| error.to_string())?;
-        if let Some(authorization) = &options.proxy_authorization {
-            if let Ok(value) = reqwest::header::HeaderValue::from_str(authorization) {
-                proxy = proxy.custom_http_auth(value);
+    match &key.proxy {
+        ProxyConfig::Environment(snapshot) => {
+            builder = builder.no_proxy();
+            if !snapshot.contains_key("REQUEST_METHOD") {
+                let no_proxy = first_env_value(snapshot, "NO_PROXY", "no_proxy")
+                    .and_then(reqwest::NoProxy::from_string);
+                if let Some(proxy) = environment_proxy(
+                    snapshot,
+                    "HTTP_PROXY",
+                    "http_proxy",
+                    false,
+                    no_proxy.clone(),
+                ) {
+                    builder = builder.proxy(proxy);
+                }
+                if let Some(proxy) =
+                    environment_proxy(snapshot, "HTTPS_PROXY", "https_proxy", true, no_proxy)
+                {
+                    builder = builder.proxy(proxy);
+                }
             }
         }
-        builder = builder.proxy(proxy);
+        ProxyConfig::Direct => {
+            builder = builder.no_proxy();
+        }
+        ProxyConfig::Explicit { url, authorization } => {
+            let proxy_url =
+                reqwest::Url::parse(url).map_err(|error| format!("代理地址无效：{error}"))?;
+            if !matches!(proxy_url.scheme(), "http" | "https") {
+                return Err(format!(
+                    "不支持的代理协议：{}（仅支持 http / https）",
+                    proxy_url.scheme()
+                ));
+            }
+            let mut proxy = reqwest::Proxy::all(proxy_url).map_err(|error| error.to_string())?;
+            if let Some(authorization) = authorization {
+                if let Ok(value) = reqwest::header::HeaderValue::from_str(authorization) {
+                    proxy = proxy.custom_http_auth(value);
+                }
+            }
+            builder = builder.proxy(proxy);
+        }
     }
     builder.build().map_err(|error| error.to_string())
+}
+
+fn client_for(
+    options: &RequestOptions,
+    default_insecure: bool,
+    proxy: ProxyConfig,
+) -> Result<reqwest::Client, String> {
+    let key = ClientKey {
+        manual_redirect: matches!(options.redirect, Some(crate::types::RedirectMode::Manual)),
+        insecure: options.insecure.unwrap_or(default_insecure),
+        proxy,
+    };
+    let cache = HTTP_CLIENT_CACHE.get_or_init(|| RwLock::new(Vec::new()));
+    if let Some(client) = cache
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|entry| entry.key == key)
+        .map(|entry| entry.client.clone())
+    {
+        return Ok(client);
+    }
+
+    let client = build_client(&key)?;
+    let mut cache = cache
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(client) = cache
+        .iter()
+        .find(|entry| entry.key == key)
+        .map(|entry| entry.client.clone())
+    {
+        return Ok(client);
+    }
+    if cache.len() >= CLIENT_CACHE_CAPACITY {
+        cache.remove(0);
+    }
+    cache.push(CachedClient {
+        key,
+        client: client.clone(),
+    });
+    Ok(client)
 }
 
 fn describe_error(error: &str, aborted: bool) -> String {
@@ -455,7 +631,18 @@ async fn perform_request(
     } else {
         BTreeMap::new()
     };
-    let has_env_proxy = !env_proxy.is_empty();
+    let has_env_proxy = environment_has_proxy(&env_proxy, url);
+    let proxy = proxy_config(options, env_proxy);
+    let request_method =
+        reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
+    let repeatable = matches!(
+        request_method,
+        reqwest::Method::GET
+            | reqwest::Method::HEAD
+            | reqwest::Method::OPTIONS
+            | reqwest::Method::PUT
+            | reqwest::Method::DELETE
+    );
     let first_timeout_ms =
         if has_env_proxy && (timeout_ms <= 0 || timeout_ms > PROXY_PROBE_TIMEOUT_MS as i64) {
             PROXY_PROBE_TIMEOUT_MS as i64
@@ -469,6 +656,8 @@ async fn perform_request(
 
     'rounds: for round in 0..2usize {
         if cancel.is_cancelled() {
+            aborted = true;
+            caught = Some("请求已中断".to_string());
             break;
         }
         let active_timeout_ms = if round == 0 {
@@ -483,20 +672,23 @@ async fn perform_request(
         truncated = false;
         aborted = false;
 
-        let client = match build_client(options, default_insecure) {
+        let active_proxy = if did_proxy_fallback {
+            ProxyConfig::Direct
+        } else {
+            proxy.clone()
+        };
+        let client = match client_for(options, default_insecure, active_proxy) {
             Ok(client) => client,
             Err(message) => {
                 caught = Some(message);
                 break;
             }
         };
+        let mut request_not_sent = false;
         // 每次重试都要重建请求（RequestBuilder 不能克隆），
         // 所以把「组装请求」做成一个闭包，重试时带上 Connection: close。
         let build_request = |close: bool| {
-            let mut request = client.request(
-                reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET),
-                url,
-            );
+            let mut request = client.request(request_method.clone(), url);
             if let Some(map) = &headers {
                 for (name, value) in map {
                     if let (Ok(name), Ok(value)) = (
@@ -523,25 +715,35 @@ async fn perform_request(
             None
         };
 
+        let redirect_response_seen = Arc::new(AtomicBool::new(false));
         let attempt = async {
-            // 传输层重试：只对「连接被重置」这一类错误，
-            // 且只发生在响应头到达之前（读正文失败不重试）。
+            // 传输层重试：只对幂等请求的「连接被重置」这一类错误。
+            // 响应头未到达不能证明请求未送达，POST/PATCH 重发可能重复执行。
             let mut send_attempt = 0usize;
             let response = loop {
                 let builder = build_request(round > 0 || send_attempt > 0);
-                match builder.send().await {
-                    Ok(response) => break response,
+                request_not_sent = false;
+                match REDIRECT_RESPONSE_SEEN
+                    .scope(redirect_response_seen.clone(), builder.send())
+                    .await
+                {
+                    Ok(response) => {
+                        break response;
+                    }
                     Err(error) => {
+                        request_not_sent = error.is_connect();
                         let message = error_text(&error);
-                        if send_attempt >= FETCH_RESET_RETRIES
+                        if !repeatable
+                            || send_attempt >= FETCH_RESET_RETRIES
+                            || redirect_response_seen.load(Ordering::SeqCst)
                             || !is_connection_reset_error(&message)
                         {
                             return Err(message);
                         }
                         send_attempt += 1;
                         // 小幅抖动退避；等待可被中断，停止/超时仍然灵敏。
-                        let delay = FETCH_RETRY_BASE_DELAY_MS * send_attempt as u64
-                            + retry_jitter_ms();
+                        let delay =
+                            FETCH_RETRY_BASE_DELAY_MS * send_attempt as u64 + retry_jitter_ms();
                         tracing::warn!(
                             "[jitter] 连接被重置，{delay} ms 后重试（第 {send_attempt} 次）"
                         );
@@ -560,6 +762,8 @@ async fn perform_request(
                 }
             }
             let headers_json_value = Json::Object(header_map).to_string();
+            status = Some(status_value);
+            headers_json = Some(headers_json_value.clone());
 
             // 按上限读正文，超出即截断并断开。
             let mut buffer: Vec<u8> = Vec::new();
@@ -598,6 +802,7 @@ async fn perform_request(
             } => result,
         };
 
+        let redirect_response_seen = redirect_response_seen.load(Ordering::SeqCst);
         match outcome {
             Ok((status_value, headers_value, text, is_truncated)) => {
                 status = Some(status_value);
@@ -615,25 +820,22 @@ async fn perform_request(
                 }
                 caught = Some(message.clone());
                 let caller_aborted = cancel.is_cancelled();
-                // 环境代理是 best-effort：只要第一轮没拿到响应就回退直连——
-                // 代理被关掉时是「连接被拒」而不是超时，同样必须回退
-                //（与 TS 版 withProxyFallback 对齐；用户显式 -x 的代理不走这里）。
-                let can_fallback =
-                    round == 0 && has_env_proxy && !caller_aborted && status.is_none();
+                // 环境代理是 best-effort：未拿到响应时可回退直连。
+                // 非幂等请求仅在能证明连接尚未建立时回退；超时或复位都可能已送达。
+                let can_fallback = round == 0
+                    && has_env_proxy
+                    && !caller_aborted
+                    && status.is_none()
+                    && !redirect_response_seen
+                    && (repeatable || request_not_sent);
                 if can_fallback {
-                    clear_env_proxy();
                     did_proxy_fallback = true;
-                    tracing::warn!("[jitter] 环境代理探测超时，已清除失效代理并改用直连重试");
+                    tracing::warn!("[jitter] 环境代理探测失败，已改用直连重试");
                     continue 'rounds;
                 }
                 break 'rounds;
             }
         }
-    }
-
-    // 直连重试也失败说明环境代理还是需要的：放回去。
-    if did_proxy_fallback && status.is_none() && caught.is_some() {
-        restore_env_proxy(&env_proxy);
     }
 
     if let Some(message) = &caught {
@@ -672,6 +874,9 @@ pub async fn execute_request(
         }
     }
     let headers_text = Json::Object(request.headers.clone()).to_string();
+    let default_insecure = crate::db::blocking(|| Ok(crate::db::get_skip_tls_verify()))
+        .await
+        .unwrap_or(false);
     perform_request(
         &request.url,
         &request.method,
@@ -681,7 +886,7 @@ pub async fn execute_request(
         &options,
         config.request_timeout_ms,
         config.log_body_limit_bytes,
-        crate::db::get_skip_tls_verify(),
+        default_insecure,
     )
     .await
 }
@@ -700,8 +905,12 @@ pub struct TestRequestOutcome {
 }
 
 pub async fn execute_test_request(request: &crate::types::RequestSpec) -> TestRequestOutcome {
-    let result =
-        execute_request(request, &CancellationToken::new(), Some(TEST_REQUEST_TIMEOUT_MS)).await;
+    let result = execute_request(
+        request,
+        &CancellationToken::new(),
+        Some(TEST_REQUEST_TIMEOUT_MS),
+    )
+    .await;
     let headers = result
         .headers_json
         .and_then(|text| serde_json::from_str::<JsonMap<String, Json>>(&text).ok());
@@ -729,9 +938,21 @@ struct SkipExchange {
     duration_ms: i64,
 }
 
+fn log_content(input: &NewLogInput) -> LogContent {
+    LogContent {
+        request_url: input.request_url.clone(),
+        request_method: input.request_method.clone(),
+        request_headers: input.request_headers.clone(),
+        request_body: input.request_body.clone(),
+        response_headers: input.response_headers.clone(),
+        response_body: input.response_body.clone(),
+        ..Default::default()
+    }
+}
+
 /// 一条解释「为什么跳过」的日志。写库失败不再 panic：返回 Err 由调用方
 /// 把原因并进 outcome.error（此时 main_log_id 记 0）。
-fn record_skip(
+async fn record_skip(
     task: &TaskRow,
     reason: &str,
     exchange: Option<&SkipExchange>,
@@ -746,7 +967,7 @@ fn record_skip(
             }
         })
     });
-    insert_log(&NewLogInput {
+    let input = NewLogInput {
         task_id: task.id.clone(),
         executed_at: now_ms(),
         request_url: exchange
@@ -779,8 +1000,11 @@ fn record_skip(
         parent_log_id: None,
         matched: Some(0),
         run_source: Some(source.as_str().to_string()),
-    })
-    .map_err(|error| format!("写入跳过日志失败：{error}"))
+    };
+    let content = log_content(&input);
+    crate::db::blocking(move || insert_log_with_content(&input, &content))
+        .await
+        .map_err(|error| format!("写入跳过日志失败：{error}"))
 }
 
 pub fn now_ms() -> i64 {
@@ -853,7 +1077,7 @@ pub async fn execute_task_run(
             task.precheck_time_end.as_deref(),
             task.precheck_day_type.as_deref(),
         );
-        let verdict = evaluate_local_guard(&guard_config, now_ms());
+        let verdict = evaluate_local_guard_async(&guard_config, now_ms()).await;
         if !verdict.passed {
             tracing::warn!(
                 "[jitter] 任务「{}」跳过本次执行：{}",
@@ -861,7 +1085,7 @@ pub async fn execute_task_run(
                 verdict.reason
             );
             return skipped_outcome(
-                record_skip(task, &verdict.reason, None, source),
+                record_skip(task, &verdict.reason, None, source).await,
                 &verdict.reason,
                 None,
                 false,
@@ -889,7 +1113,7 @@ pub async fn execute_task_run(
                     verdict.reason
                 );
                 return skipped_outcome(
-                    record_skip(task, &verdict.reason, None, source),
+                    record_skip(task, &verdict.reason, None, source).await,
                     &verdict.reason,
                     None,
                     false,
@@ -924,7 +1148,8 @@ pub async fn execute_task_run(
                             duration_ms: precheck.duration_ms,
                         }),
                         source,
-                    ),
+                    )
+                    .await,
                     &reason,
                     precheck.status,
                     precheck.aborted,
@@ -962,7 +1187,7 @@ pub async fn execute_task_run(
         Some(_) => Some(main.body.clone()),
     };
 
-    let main_log_id = match insert_log(&NewLogInput {
+    let main_log_input = NewLogInput {
         task_id: task.id.clone(),
         executed_at: main_executed_at,
         request_url: Some(task.request_url.clone()),
@@ -979,7 +1204,13 @@ pub async fn execute_task_run(
         parent_log_id: None,
         matched: Some(if matched { 1 } else { 0 }),
         run_source: Some(source.as_str().to_string()),
-    }) {
+    };
+    let main_log_content = log_content(&main_log_input);
+    let main_log_id = match crate::db::blocking(move || {
+        insert_log_with_content(&main_log_input, &main_log_content)
+    })
+    .await
+    {
         Ok(id) => id,
         Err(db_error) => {
             // 主日志写不进去就不发通知（通知日志失去 parent），把两个错误并起来返回。
@@ -1029,7 +1260,7 @@ pub async fn execute_task_run(
             Some(_) if notify.truncated => Some(format!("{}\n[truncated]", notify.body)),
             Some(_) => Some(notify.body.clone()),
         };
-        match insert_log(&NewLogInput {
+        let notify_log_input = NewLogInput {
             task_id: task.id.clone(),
             executed_at: notify_executed_at,
             request_url: task.notify_url.clone(),
@@ -1050,7 +1281,13 @@ pub async fn execute_task_run(
             parent_log_id: Some(main_log_id),
             matched: None,
             run_source: Some(source.as_str().to_string()),
-        }) {
+        };
+        let notify_log_content = log_content(&notify_log_input);
+        match crate::db::blocking(move || {
+            insert_log_with_content(&notify_log_input, &notify_log_content)
+        })
+        .await
+        {
             Ok(id) => notify_log_id = Some(id),
             Err(db_error) => {
                 let db_error = format!("写入通知日志失败：{db_error}");
@@ -1121,6 +1358,155 @@ async fn run_precheck(task: &TaskRow, cancel: &CancellationToken) -> PrecheckRun
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static PROXY_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ProxyEnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl Drop for ProxyEnvRestore {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn proxy_snapshot_preserves_empty_values_and_request_method() {
+        let _lock = PROXY_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let keys = ["HTTP_PROXY", "http_proxy", "REQUEST_METHOD"];
+        let restore = ProxyEnvRestore(
+            keys.iter()
+                .map(|key| (*key, std::env::var_os(key)))
+                .collect(),
+        );
+        for key in keys {
+            std::env::remove_var(key);
+        }
+        std::env::set_var("http_proxy", "http://127.0.0.1:9");
+        std::env::set_var("HTTP_PROXY", "");
+        std::env::set_var("REQUEST_METHOD", "GET");
+
+        let snapshot = env_proxy_snapshot();
+
+        assert_eq!(snapshot.get("HTTP_PROXY").map(String::as_str), Some(""));
+        assert_eq!(
+            snapshot.get("REQUEST_METHOD").map(String::as_str),
+            Some("GET")
+        );
+        drop(restore);
+    }
+
+    #[test]
+    fn uppercase_proxy_values_override_lowercase_values_in_the_matcher() {
+        let mut snapshot = BTreeMap::new();
+        snapshot.insert(
+            "HTTP_PROXY".to_string(),
+            "http://upper.example:8080".to_string(),
+        );
+        snapshot.insert(
+            "http_proxy".to_string(),
+            "http://lower.example:8080".to_string(),
+        );
+        snapshot.insert("HTTPS_PROXY".to_string(), String::new());
+        snapshot.insert(
+            "https_proxy".to_string(),
+            "http://lower.example:8443".to_string(),
+        );
+
+        let http_proxy = environment_matcher(&snapshot)
+            .intercept(&http::Uri::from_static("http://target.example/task"))
+            .unwrap();
+        assert_eq!(
+            http_proxy.uri().authority().unwrap().as_str(),
+            "upper.example:8080"
+        );
+        assert!(!environment_has_proxy(
+            &snapshot,
+            "https://target.example/task"
+        ));
+    }
+
+    #[test]
+    fn uppercase_no_proxy_value_controls_bypass_matching() {
+        let mut snapshot = BTreeMap::new();
+        snapshot.insert(
+            "HTTP_PROXY".to_string(),
+            "http://proxy.example:8080".to_string(),
+        );
+        snapshot.insert("NO_PROXY".to_string(), "upper.example".to_string());
+        snapshot.insert("no_proxy".to_string(), "lower.example".to_string());
+
+        assert!(!environment_has_proxy(
+            &snapshot,
+            "http://upper.example/task"
+        ));
+        assert!(!environment_has_proxy(
+            &snapshot,
+            "http://sub.upper.example/task"
+        ));
+        assert!(environment_has_proxy(
+            &snapshot,
+            "http://lower.example/task"
+        ));
+    }
+
+    #[test]
+    fn no_proxy_matches_ip_networks_and_wildcards() {
+        let mut snapshot = BTreeMap::new();
+        snapshot.insert(
+            "HTTP_PROXY".to_string(),
+            "http://proxy.example:8080".to_string(),
+        );
+        snapshot.insert("NO_PROXY".to_string(), "127.0.0.0/8".to_string());
+        assert!(!environment_has_proxy(&snapshot, "http://127.0.0.2/task"));
+        assert!(environment_has_proxy(&snapshot, "http://128.0.0.1/task"));
+        assert!(environment_has_proxy(&snapshot, "http://any.example/task"));
+
+        snapshot.insert("NO_PROXY".to_string(), "*".to_string());
+        assert!(!environment_has_proxy(&snapshot, "http://any.example/task"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_snapshot_records_non_utf8_request_method_presence() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let _lock = PROXY_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let restore = ProxyEnvRestore(vec![("REQUEST_METHOD", std::env::var_os("REQUEST_METHOD"))]);
+        std::env::set_var("REQUEST_METHOD", std::ffi::OsString::from_vec(vec![0xff]));
+
+        let snapshot = env_proxy_snapshot();
+
+        assert!(snapshot.contains_key("REQUEST_METHOD"));
+        assert!(!environment_has_proxy(&snapshot, "http://127.0.0.1/task"));
+        drop(restore);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn proxy_snapshot_records_non_utf8_request_method_presence() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let _lock = PROXY_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let restore = ProxyEnvRestore(vec![("REQUEST_METHOD", std::env::var_os("REQUEST_METHOD"))]);
+        std::env::set_var("REQUEST_METHOD", std::ffi::OsString::from_wide(&[0xd800]));
+
+        let snapshot = env_proxy_snapshot();
+
+        assert!(snapshot.contains_key("REQUEST_METHOD"));
+        assert!(!environment_has_proxy(&snapshot, "http://127.0.0.1/task"));
+        drop(restore);
+    }
 
     #[test]
     fn recognizes_connection_reset_failures() {

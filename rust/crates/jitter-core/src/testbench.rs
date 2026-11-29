@@ -14,8 +14,8 @@ use crate::executor::{
     self, evaluate_precheck, evaluate_success, execute_test_request, TestRequestOutcome,
 };
 use crate::guard::{
-    self, evaluate_host_guard, evaluate_local_guard, has_host_conditions, has_local_conditions,
-    HostGuardConfig, LocalGuardConfig,
+    self, evaluate_host_guard, evaluate_local_guard_async, has_host_conditions,
+    has_local_conditions, HostGuardConfig, LocalGuardConfig,
 };
 use crate::host;
 use crate::types::{JsonMap, RequestSpec};
@@ -423,9 +423,8 @@ pub async fn run_test_bench(input: &Json) -> TestBenchResult {
         && !has_host_conditions(&host_config)
         && !has_guard_curl
     {
-        let message =
-            "已启用执行前判断，但没有配置本地条件、电源 / 网络 / 本机 IP 条件或前置 curl"
-                .to_string();
+        let message = "已启用执行前判断，但没有配置本地条件、电源 / 网络 / 本机 IP 条件或前置 curl"
+            .to_string();
         steps.push(failure_step(
             "precheck",
             "执行前判断",
@@ -439,7 +438,7 @@ pub async fn run_test_bench(input: &Json) -> TestBenchResult {
 
     if guard_on && has_local_conditions(&local_config) {
         let local_started = executor::now_ms();
-        let verdict = evaluate_local_guard(&local_config, executor::now_ms());
+        let verdict = evaluate_local_guard_async(&local_config, executor::now_ms()).await;
         steps.push(TestStep {
             key: "local".to_string(),
             title: "本地条件".to_string(),

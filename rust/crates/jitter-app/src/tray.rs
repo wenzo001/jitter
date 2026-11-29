@@ -1,16 +1,52 @@
 //! Windows 托盘：程序生成的 RGBA 占位图标 + 菜单。
 //!
-//! 菜单：打开界面 / 重启 / 开机自启（勾选）/ 退出；左键点托盘直接打开界面。
+//! 菜单（右键）：打开界面 / 重启 / 开机自启（勾选）/ 退出。
+//! 左键行为：**只有双击**触发「激活已有界面」——先广播 runtime 激活事件让
+//! 页面自己 focus，约 800ms 内没有任何页面 ack 才回退 OS opener；
+//! 单击不做任何事（`with_menu_on_left_click(false)` 也防止左键弹菜单）。
 //! muda 的菜单项是 Rc（不可跨线程），因此菜单事件与 Win32 消息统一在
 //! 托盘线程的一个循环里处理，不做跨线程转发。
+
+/// 托盘鼠标的语义动作（纯映射，跨平台可单测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayButton {
+    Left,
+    Right,
+    Middle,
+    Unknown,
+}
+
+/// 托盘点击语义（只保留有动作意义的两种抬起事件）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayClick {
+    Up,
+    DoubleClickUp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    /// 激活已有界面（SSE → 页面选举 → focus；无 ack 才 opener）。
+    Activate,
+    Ignore,
+}
+
+/// 托盘动作映射：左键双击才激活；单击 / 右键一律忽略（右键交给系统菜单）。
+pub fn tray_action_for(button: TrayButton, click: TrayClick) -> TrayAction {
+    match (button, click) {
+        (TrayButton::Left, TrayClick::DoubleClickUp) => TrayAction::Activate,
+        _ => TrayAction::Ignore,
+    }
+}
 
 #[cfg(windows)]
 mod imp {
     use std::process::Command;
 
-    use muda::{IsMenuItem, Menu, MenuEvent, MenuItem, CheckMenuItem};
+    use muda::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem};
     use tokio_util::sync::CancellationToken;
-    use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent, MouseButton, MouseButtonState};
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    use super::{tray_action_for, TrayAction, TrayButton, TrayClick};
 
     /// 启动托盘线程。失败只打日志：托盘是增强件，不阻塞主服务。
     pub fn spawn(port: u16, quit: CancellationToken) {
@@ -27,22 +63,29 @@ mod imp {
 
         let open = MenuItem::new("打开界面", true, None);
         let restart = MenuItem::new("重启", true, None);
-        let autostart = CheckMenuItem::new("开机自启", true, jitter_core::system::is_autostart_enabled(), None);
+        let autostart = CheckMenuItem::new(
+            "开机自启",
+            true,
+            jitter_core::system::is_autostart_enabled(),
+            None,
+        );
         let exit = MenuItem::new("退出", true, None);
         let items: [&dyn IsMenuItem; 4] = [&open, &restart, &autostart, &exit];
         menu.append_items(&items)?;
         // 必须持有：TrayIcon 掉了托盘就消失。
+        // 左键显式不弹菜单：单击/双击只走激活语义。
         let _tray = TrayIconBuilder::new()
             .with_icon(icon)
             .with_tooltip("Jitter")
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .build()?;
 
         event_loop(port, &quit, &open, &restart, &autostart, &exit);
         Ok(())
     }
 
-    /// 统一事件循环：菜单事件（全局频道）+ 左键点托盘 + Win32 消息。
+    /// 统一事件循环：菜单事件（全局频道）+ 托盘鼠标 + Win32 消息。
     /// 全部在托盘线程上处理，菜单项（Rc）不需要跨线程。
     fn event_loop(
         port: u16,
@@ -60,7 +103,7 @@ mod imp {
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 let id = event.id.0.clone();
                 if id == open_id {
-                    open_browser(port);
+                    reveal_ui(port);
                 } else if id == restart_id {
                     restart_app(quit);
                 } else if id == autostart_id {
@@ -74,8 +117,21 @@ mod imp {
                 }
             }
             while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-                if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                    open_browser(port);
+                let action = match &event {
+                    // 原生双击事件（Windows 上托盘双击就是它），不做手动计时。
+                    TrayIconEvent::DoubleClick { button, .. } => {
+                        tray_action_for(tray_button(*button), TrayClick::DoubleClickUp)
+                    }
+                    TrayIconEvent::Click {
+                        button,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } => tray_action_for(tray_button(*button), TrayClick::Up),
+                    // 单击 / 按下 / 右键 / 拖动：一律不动作（右键由系统菜单处理）。
+                    _ => TrayAction::Ignore,
+                };
+                if action == TrayAction::Activate {
+                    reveal_ui(port);
                 }
             }
             unsafe { pump_messages_nonblocking() };
@@ -83,8 +139,29 @@ mod imp {
         }
     }
 
-    /// 重启：直接拉起新实例（带启动延迟等本进程释放端口与单实例锁），
-    /// 不走 cmd 辅助脚本（避免弹控制台窗口）。
+    // 通配分支在当前 tray-icon 版本不可达，但保留 Unknown 映射可
+    // 前向兼容新增鼠标按键，并供纯逻辑测试覆盖。
+    #[allow(unreachable_patterns)]
+    fn tray_button(button: MouseButton) -> TrayButton {
+        match button {
+            MouseButton::Left => TrayButton::Left,
+            MouseButton::Right => TrayButton::Right,
+            MouseButton::Middle => TrayButton::Middle,
+            _ => TrayButton::Unknown,
+        }
+    }
+
+    /// 激活已有界面：先让页面自己 focus（SSE + 单标签选举 + ack），
+    /// 没有任何页面接住时才回退 OS opener。放后台线程做，不阻塞消息泵。
+    fn reveal_ui(port: u16) {
+        std::thread::spawn(move || {
+            if !crate::runtime::reveal_primary_window(crate::runtime::ACK_BUDGET_MS) {
+                open_browser(port);
+            }
+        });
+    }
+
+    /// 重启：子进程等待单实例锁交接，不走 cmd 辅助脚本。
     fn restart_app(quit: &CancellationToken) {
         let Some(current) = jitter_core::system::get_binary_path() else {
             quit.cancel();
@@ -92,7 +169,10 @@ mod imp {
         };
         let mut command = Command::new(&current);
         command
-            .env("JITTER_STARTUP_DELAY_MS", "1500")
+            .env(
+                jitter_core::updater::STARTUP_HANDOFF_ENV,
+                jitter_core::updater::startup_handoff_ms().to_string(),
+            )
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -224,3 +304,36 @@ pub use imp::spawn;
 /// 非 Windows：没有原生事件循环可用，托盘暂缺，程序以纯服务形态运行。
 #[cfg(not(windows))]
 pub fn spawn(_port: u16, _quit: tokio_util::sync::CancellationToken) {}
+
+#[cfg(test)]
+mod tests {
+    use super::{tray_action_for, TrayAction, TrayButton, TrayClick};
+
+    #[test]
+    fn left_double_click_activates() {
+        assert_eq!(
+            tray_action_for(TrayButton::Left, TrayClick::DoubleClickUp),
+            TrayAction::Activate
+        );
+    }
+
+    #[test]
+    fn single_click_opens_nothing() {
+        assert_eq!(
+            tray_action_for(TrayButton::Left, TrayClick::Up),
+            TrayAction::Ignore,
+            "左键单击不得开页"
+        );
+    }
+
+    #[test]
+    fn right_and_other_buttons_never_activate() {
+        for button in [TrayButton::Right, TrayButton::Middle, TrayButton::Unknown] {
+            assert_eq!(
+                tray_action_for(button, TrayClick::DoubleClickUp),
+                TrayAction::Ignore
+            );
+            assert_eq!(tray_action_for(button, TrayClick::Up), TrayAction::Ignore);
+        }
+    }
+}

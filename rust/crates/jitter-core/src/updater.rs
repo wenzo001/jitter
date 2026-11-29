@@ -11,10 +11,11 @@
 //!   不做 suffix 匹配；嵌套同名、多匹配一律拒绝。
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -24,6 +25,12 @@ use crate::system;
 
 /// 更新包（zip）允许的最大字节数。可被注入更小值用于测试。
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+pub const STARTUP_HANDOFF_ENV: &str = "JITTER_STARTUP_HANDOFF_MS";
+const STARTUP_HANDOFF_MS: u64 = 15_000;
+
+pub fn startup_handoff_ms() -> u64 {
+    STARTUP_HANDOFF_MS
+}
 
 pub fn update_repo() -> String {
     std::env::var("JITTER_UPDATE_REPO")
@@ -163,7 +170,11 @@ fn windows_system_proxy() -> Option<String> {
 
 /// 环境代理失败时依次回退：Windows 系统代理 → 直连（对齐 TS 版 withProxyFallback）。
 /// 升级检查与节假日数据拉取共用这条链路。
-pub async fn get_with_proxy_fallback(url: &str, timeout: Duration, accept: &str) -> Result<reqwest::Response, String> {
+pub async fn get_with_proxy_fallback(
+    url: &str,
+    timeout: Duration,
+    accept: &str,
+) -> Result<reqwest::Response, String> {
     let send = |client: Result<reqwest::Client, String>| async move {
         let client = client?;
         let mut request = client.get(url).header("User-Agent", "Jitter");
@@ -181,13 +192,15 @@ pub async fn get_with_proxy_fallback(url: &str, timeout: Duration, accept: &str)
 
     #[cfg(windows)]
     if let Some(proxy_url) = windows_system_proxy() {
-        let registry_client = reqwest::Proxy::all(&proxy_url).map_err(|error| error.to_string()).and_then(|proxy| {
-            reqwest::Client::builder()
-                .timeout(timeout)
-                .proxy(proxy)
-                .build()
-                .map_err(|error| error.to_string())
-        });
+        let registry_client = reqwest::Proxy::all(&proxy_url)
+            .map_err(|error| error.to_string())
+            .and_then(|proxy| {
+                reqwest::Client::builder()
+                    .timeout(timeout)
+                    .proxy(proxy)
+                    .build()
+                    .map_err(|error| error.to_string())
+            });
         match send(registry_client).await {
             Ok(response) => return Ok(response),
             Err(error) => errors.push(format!("系统代理 {proxy_url}: {error}")),
@@ -225,7 +238,12 @@ pub async fn check_for_update() -> UpdateInfo {
     .await
     {
         Ok(response) => response,
-        Err(error) => return UpdateInfo { error: Some(error), ..base },
+        Err(error) => {
+            return UpdateInfo {
+                error: Some(error),
+                ..base
+            }
+        }
     };
     if response.status().as_u16() == 404 {
         // 仓库还没有任何 Release —— 这不是错误。
@@ -238,10 +256,17 @@ pub async fn check_for_update() -> UpdateInfo {
         };
     }
     let Ok(release) = response.json::<serde_json::Value>().await else {
-        return UpdateInfo { error: Some("GitHub 返回的不是合法 JSON".into()), ..base };
+        return UpdateInfo {
+            error: Some("GitHub 返回的不是合法 JSON".into()),
+            ..base
+        };
     };
 
-    let tag = release.get("tag_name").and_then(|value| value.as_str()).unwrap_or_default().to_string();
+    let tag = release
+        .get("tag_name")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .to_string();
     if tag.is_empty() {
         return base;
     }
@@ -251,7 +276,10 @@ pub async fn check_for_update() -> UpdateInfo {
     let mut sha256_url: Option<String> = None;
     if let Some(assets) = release.get("assets").and_then(|value| value.as_array()) {
         for entry in assets {
-            let entry_name = entry.get("name").and_then(|value| value.as_str()).unwrap_or_default();
+            let entry_name = entry
+                .get("name")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
             let download_url = entry
                 .get("browser_download_url")
                 .and_then(|value| value.as_str())
@@ -261,7 +289,10 @@ pub async fn check_for_update() -> UpdateInfo {
                 asset = Some(UpdateAsset {
                     name: wanted.clone(),
                     url: download_url,
-                    size: entry.get("size").and_then(|value| value.as_u64()).unwrap_or(0),
+                    size: entry
+                        .get("size")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
                     sha256_url: None,
                 });
             } else if entry_name == sha_wanted && !download_url.is_empty() {
@@ -275,16 +306,29 @@ pub async fn check_for_update() -> UpdateInfo {
     let available = compare_versions(&tag, &current) > 0 && asset.is_some();
     UpdateInfo {
         error: if asset.is_none() {
-            Some(format!("该版本没有提供 {wanted}（当前平台 {}/{})", system::platform(), system::arch()))
+            Some(format!(
+                "该版本没有提供 {wanted}（当前平台 {}/{})",
+                system::platform(),
+                system::arch()
+            ))
         } else {
             None
         },
         current,
         latest: Some(tag),
         available,
-        notes: release.get("body").and_then(|value| value.as_str()).map(str::to_string),
-        url: release.get("html_url").and_then(|value| value.as_str()).map(str::to_string),
-        published_at: release.get("published_at").and_then(|value| value.as_str()).map(str::to_string),
+        notes: release
+            .get("body")
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
+        url: release
+            .get("html_url")
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
+        published_at: release
+            .get("published_at")
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
         asset,
     }
 }
@@ -303,7 +347,12 @@ pub struct UpdateProgress {
 
 impl Default for UpdateProgress {
     fn default() -> Self {
-        UpdateProgress { phase: "idle".into(), percent: 0, message: String::new(), error: None }
+        UpdateProgress {
+            phase: "idle".into(),
+            percent: 0,
+            message: String::new(),
+            error: None,
+        }
     }
 }
 
@@ -313,7 +362,10 @@ fn progress_slot() -> &'static Mutex<UpdateProgress> {
 }
 
 pub fn get_update_progress() -> UpdateProgress {
-    progress_slot().lock().map(|guard| guard.clone()).unwrap_or_default()
+    progress_slot()
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
 }
 
 fn set_progress(phase: &str, percent: u32, message: &str) {
@@ -541,7 +593,9 @@ pub async fn stream_response_to_file(
     let total = response.content_length();
     if let Some(total) = total {
         if total > max_bytes {
-            return Err(format!("更新包过大：{total} 字节，超过上限 {max_bytes} 字节"));
+            return Err(format!(
+                "更新包过大：{total} 字节，超过上限 {max_bytes} 字节"
+            ));
         }
     }
     if let Some(parent) = dest.parent() {
@@ -585,7 +639,11 @@ pub async fn stream_response_to_file(
                 let percent = ((written as f64 / total as f64) * 100.0).floor().min(99.0) as u32;
                 if percent != last_percent {
                     last_percent = percent;
-                    set_progress("downloading", percent, &format!("正在下载新版本… {percent}%"));
+                    set_progress(
+                        "downloading",
+                        percent,
+                        &format!("正在下载新版本… {percent}%"),
+                    );
                 }
             }
         }
@@ -610,7 +668,11 @@ pub fn wanted_binary_name() -> &'static str {
 /// 从 zip 中解压目标二进制。成员名必须**精确等于** `wanted`：
 /// - suffix 匹配（`eviljitter.exe`）、嵌套同名（`pkg/jitter.exe`）、
 ///   错误架构文件名、多个同名成员，一律拒绝。
-pub fn extract_binary_from_zip(zip_path: &Path, work_dir: &Path, wanted: &str) -> Result<PathBuf, String> {
+pub fn extract_binary_from_zip(
+    zip_path: &Path,
+    work_dir: &Path,
+    wanted: &str,
+) -> Result<PathBuf, String> {
     // 解压出的可执行文件尺寸 sanity 上限。
     const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
     if wanted.is_empty() || wanted.contains('/') || wanted.contains('\\') || wanted.contains("..") {
@@ -624,18 +686,31 @@ pub fn extract_binary_from_zip(zip_path: &Path, work_dir: &Path, wanted: &str) -
         let entry = archive.by_index(index).map_err(|error| error.to_string())?;
         if entry.is_file() && entry.name() == wanted {
             if entry.size() > MAX_BINARY_BYTES {
-                return Err(format!("压缩包里的 {wanted} 尺寸异常: {} 字节", entry.size()));
+                return Err(format!(
+                    "压缩包里的 {wanted} 尺寸异常: {} 字节",
+                    entry.size()
+                ));
             }
             found.push(index);
         }
     }
     match found.len() {
-        0 => return Err(format!("压缩包里没有找到 {wanted}（当前平台所需的精确文件名）")),
+        0 => {
+            return Err(format!(
+                "压缩包里没有找到 {wanted}（当前平台所需的精确文件名）"
+            ))
+        }
         1 => {}
-        count => return Err(format!("压缩包里存在 {count} 个 {wanted}，无法确定目标，拒绝解压")),
+        count => {
+            return Err(format!(
+                "压缩包里存在 {count} 个 {wanted}，无法确定目标，拒绝解压"
+            ))
+        }
     }
 
-    let entry = archive.by_index(found[0]).map_err(|error| error.to_string())?;
+    let entry = archive
+        .by_index(found[0])
+        .map_err(|error| error.to_string())?;
     let target = work_dir.join(wanted);
     let mut out = match fs::File::create(&target) {
         Ok(out) => out,
@@ -659,7 +734,11 @@ pub fn extract_binary_from_zip(zip_path: &Path, work_dir: &Path, wanted: &str) -
     Ok(target)
 }
 
-async fn fetch_response(url: &str, timeout: Duration, proxy_fallback: bool) -> Result<reqwest::Response, String> {
+async fn fetch_response(
+    url: &str,
+    timeout: Duration,
+    proxy_fallback: bool,
+) -> Result<reqwest::Response, String> {
     if proxy_fallback {
         return get_with_proxy_fallback(url, timeout, "").await;
     }
@@ -698,7 +777,10 @@ pub async fn fetch_update_package(
     set_progress("downloading", 0, "正在下载校验文件…");
     let mut sha_response = fetch_response(sha_url, Duration::from_secs(30), proxy_fallback).await?;
     if !sha_response.status().is_success() {
-        return Err(format!("下载校验文件失败：HTTP {}", sha_response.status().as_u16()));
+        return Err(format!(
+            "下载校验文件失败：HTTP {}",
+            sha_response.status().as_u16()
+        ));
     }
     // 校验文件本身也限长，防被塞垃圾。
     const MAX_SHA256_ASSET_BYTES: usize = 256;
@@ -756,96 +838,665 @@ async fn download_and_extract(asset: &UpdateAsset) -> Result<PathBuf, String> {
 }
 
 /// 替换正在运行的二进制并启动新版本。
-fn install(new_binary: &std::path::Path) -> Result<(), String> {
-    let current = system::get_binary_path().ok_or_else(|| "当前不是安装版本，无法自动升级".to_string())?;
-
+fn install(new_binary: &Path) -> InstallOutcome {
+    let current = match system::get_binary_path() {
+        Some(path) => path,
+        None => return InstallOutcome::Failed("当前不是安装版本，无法自动升级".to_string()),
+    };
     set_progress("installing", 100, "正在替换程序文件…");
 
-    // Windows 允许给运行中的 exe 改名（但不允许覆盖/删除）：
-    // 先把新文件完整拷到同目录的 .new，再用两次 rename 完成交换。
-    // 不能「先改名旧文件再拷贝新文件」——中途崩溃/断电会留下
-    // 程序文件缺失，下次开机自启就会弹「Windows 找不到文件」。
-    let staged = PathBuf::from(format!("{}.new", current.to_string_lossy()));
-    if let Err(error) = fs::copy(new_binary, &staged) {
-        let _ = fs::remove_file(&staged);
-        return Err(format!("准备新程序文件失败：{error}"));
-    }
-    let backup = PathBuf::from(format!("{}.old", current.to_string_lossy()));
-    let _ = fs::remove_file(&backup); // 上次升级的残留；被锁住就忽略
-    fs::rename(&current, &backup).map_err(|error| format!("无法重命名当前程序（可能被占用）：{error}"))?;
-    if let Err(error) = fs::rename(&staged, &current) {
-        // 回滚：把旧程序改回去，让当前进程继续可用。
-        let _ = fs::rename(&backup, &current);
-        let _ = fs::remove_file(&staged);
-        return Err(format!("替换程序文件失败：{error}"));
-    }
+    install_using(
+        new_binary,
+        &current,
+        next_install_operation(),
+        &next_install_nonce(),
+        |from, to| fs::rename(from, to),
+        |path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+            }
+            if std::env::consts::OS == "macos" {
+                // 下载来的二进制带隔离属性且签名失效，清掉两者否则 macOS 拒绝运行。
+                let _ = Command::new("xattr")
+                    .args(["-d", "com.apple.quarantine"])
+                    .arg(path)
+                    .status();
+                let _ = Command::new("xattr").args(["-c"]).arg(path).status();
+                let _ = Command::new("codesign")
+                    .args(["--force", "--sign", "-"])
+                    .arg(path)
+                    .status();
+            }
+            spawn_successor(path)
+        },
+    )
+}
 
+static NEXT_INSTALL_OPERATION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstallPaths {
+    current: PathBuf,
+    staged: PathBuf,
+    backup: PathBuf,
+}
+
+fn next_install_operation() -> u64 {
+    let operation = NEXT_INSTALL_OPERATION.fetch_add(1, Ordering::Relaxed);
+    assert_ne!(operation, u64::MAX, "安装操作标识已耗尽");
+    operation
+}
+
+fn next_install_nonce() -> String {
+    let operation = NEXT_INSTALL_OPERATION.fetch_add(1, Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or_default();
+    format!("{nanos:x}-{operation:x}")
+}
+
+fn install_paths(current: &Path, operation: u64, nonce: &str) -> InstallPaths {
+    let mut staged_name = current.as_os_str().to_os_string();
+    staged_name.push(format!(".{}.{operation}.{nonce}.new", std::process::id()));
+    let mut backup_name = current.as_os_str().to_os_string();
+    backup_name.push(format!(".{}.{operation}.{nonce}.old", std::process::id()));
+    InstallPaths {
+        current: current.to_path_buf(),
+        staged: PathBuf::from(staged_name),
+        backup: PathBuf::from(backup_name),
+    }
+}
+
+fn stage_new_binary(new_binary: &Path, staged: &Path) -> std::io::Result<()> {
+    let mut input = fs::File::open(new_binary)?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(staged)?;
+    io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&current, fs::Permissions::from_mode(0o755));
+        let mode = fs::metadata(new_binary)?.permissions().mode();
+        fs::set_permissions(staged, fs::Permissions::from_mode(mode))?;
     }
-
-    if std::env::consts::OS == "macos" {
-        // 下载来的二进制带隔离属性且签名失效，清掉两者否则 macOS 拒绝运行。
-        let _ = Command::new("xattr").args(["-d", "com.apple.quarantine"]).arg(&current).status();
-        let _ = Command::new("xattr").args(["-c"]).arg(&current).status();
-        let _ = Command::new("codesign").args(["--force", "--sign", "-"]).arg(&current).status();
-    }
-
-    spawn_successor(&current)
+    Ok(())
 }
 
-/// 拉起新版本：带 1.5 秒启动延迟，等旧进程退出、释放端口和单实例锁。
+fn install_using<R, S>(
+    new_binary: &Path,
+    current: &Path,
+    operation: u64,
+    nonce: &str,
+    mut rename: R,
+    spawn: S,
+) -> InstallOutcome
+where
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+    S: FnOnce(&Path) -> Result<(), String>,
+{
+    let paths = install_paths(current, operation, nonce);
+    let cleanup = || fs::remove_file(&paths.staged);
+    let cleanup_suffix = |result: std::io::Result<()>| match result {
+        Ok(()) => String::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => format!("；清理本次暂存文件失败：{error}"),
+    };
+
+    // 先完整拷贝到同目录的专属 .new，再交换；绝不删除其他操作留下的文件。
+    // Windows 允许给运行中的 exe 改名，因此第一次 rename 不会丢失旧程序。
+    if let Err(error) = stage_new_binary(new_binary, &paths.staged) {
+        let mut message = format!("准备新程序文件失败：{error}");
+        message.push_str(&cleanup_suffix(cleanup()));
+        return InstallOutcome::Failed(message);
+    }
+    if let Err(error) = rename(&paths.current, &paths.backup) {
+        let mut message = format!("无法重命名当前程序（可能被占用）：{error}");
+        message.push_str(&cleanup_suffix(cleanup()));
+        return InstallOutcome::Failed(message);
+    }
+    if let Err(error) = rename(&paths.staged, &paths.current) {
+        let mut message = match rename(&paths.backup, &paths.current) {
+            Ok(()) => format!("替换程序文件失败：{error}；回滚成功，已恢复原程序"),
+            Err(rollback_error) => format!(
+                "替换程序文件失败：{error}；回滚失败：{rollback_error}；原程序保留在 {}",
+                paths.backup.display()
+            ),
+        };
+        message.push_str(&cleanup_suffix(cleanup()));
+        return InstallOutcome::Failed(message);
+    }
+
+    match spawn(&paths.current) {
+        Ok(()) => InstallOutcome::Installed,
+        Err(error) => InstallOutcome::InstalledRestartFailed(error),
+    }
+}
+
+/// 拉起新版本。spawn 成功即表示系统已创建子进程；子进程会自行有界等待旧进程
+/// 释放单实例锁，父进程不能再等一个依赖抢锁才能产生的 ready 信号。
 fn spawn_successor(exe: &std::path::Path) -> Result<(), String> {
+    spawn_successor_using(exe, |command| spawn_detached(command).map(|_| ()))
+}
+
+fn spawn_successor_using(
+    exe: &std::path::Path,
+    spawn: impl FnOnce(Command) -> Result<(), String>,
+) -> Result<(), String> {
     let mut command = Command::new(exe);
     command
-        .env("JITTER_STARTUP_DELAY_MS", "1500")
+        .env(STARTUP_HANDOFF_ENV, STARTUP_HANDOFF_MS.to_string())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    spawn_detached(command)
+    spawn(command)
 }
 
 /// 启动一个比本进程活得久的进程。
-fn spawn_detached(mut command: Command) -> Result<(), String> {
+fn spawn_detached(mut command: Command) -> Result<std::process::Child, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         // DETACHED_PROCESS：脱离控制台。
         command.creation_flags(0x0000_0008);
     }
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    command.spawn().map_err(|error| error.to_string())
+}
+
+static APPLY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static UPDATE_APPLIED: AtomicBool = AtomicBool::new(false);
+
+/// 文件替换与自动重启是两个独立阶段；替换成功后，重启失败不代表未安装。
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallOutcome {
+    Installed,
+    InstalledRestartFailed(String),
+    Failed(String),
+}
+
+impl From<Result<(), String>> for InstallOutcome {
+    fn from(result: Result<(), String>) -> Self {
+        match result {
+            Ok(()) => Self::Installed,
+            Err(message) => Self::Failed(message),
+        }
+    }
 }
 
 /// 下载并安装最新 Release；调用方在返回成功后让本进程退出。
 pub async fn apply_update(info: &UpdateInfo) -> (bool, String) {
+    apply_update_using(
+        info,
+        || download_and_extract(info.asset.as_ref().unwrap()),
+        install,
+    )
+    .await
+}
+
+async fn apply_update_using<F, Fut, I, R>(
+    info: &UpdateInfo,
+    prepare: F,
+    install_new: I,
+) -> (bool, String)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<PathBuf, String>>,
+    I: FnOnce(&Path) -> R + Send + 'static,
+    R: Into<InstallOutcome> + Send + 'static,
+{
+    let _apply_guard = APPLY_LOCK.lock().await;
+    if UPDATE_APPLIED.load(Ordering::SeqCst) {
+        return (
+            false,
+            "升级已经安装，请确认程序已重启（自动重启失败时请手动重启）".to_string(),
+        );
+    }
     if info.asset.is_none() {
-        return (false, info.error.clone().unwrap_or_else(|| "没有可用的更新包".to_string()));
+        return (
+            false,
+            info.error
+                .clone()
+                .unwrap_or_else(|| "没有可用的更新包".to_string()),
+        );
     }
     if !info.available {
         return (false, "当前已经是最新版本".to_string());
     }
-    let result = match download_and_extract(info.asset.as_ref().unwrap()).await {
-        Ok(new_binary) => install(&new_binary),
-        Err(message) => Err(message),
+    let result: InstallOutcome = match prepare().await {
+        Ok(new_binary) => match tokio::task::spawn_blocking(move || install_new(&new_binary)).await
+        {
+            Ok(outcome) => outcome.into(),
+            Err(error) => InstallOutcome::Failed(format!("升级安装任务异常退出：{error}")),
+        },
+        Err(message) => InstallOutcome::Failed(message),
     };
-    match result {
-        Ok(()) => {
-            set_progress("done", 100, "升级完成，正在重启…");
-            (true, "升级完成，正在重启…".to_string())
+    let message = match result {
+        InstallOutcome::Installed => "升级完成，正在重启…".to_string(),
+        InstallOutcome::InstalledRestartFailed(error) => {
+            format!("升级已安装，但自动重启失败，请手动重启：{error}")
         }
-        Err(message) => {
+        InstallOutcome::Failed(message) => {
             set_progress_error(&message);
-            (false, message)
+            return (false, message);
         }
-    }
+    };
+    UPDATE_APPLIED.store(true, Ordering::SeqCst);
+    set_progress("done", 100, &message);
+    (true, message)
+}
+
+#[doc(hidden)]
+pub async fn apply_update_with_for_test<F, Fut, I, R>(
+    info: &UpdateInfo,
+    prepare: F,
+    install_new: I,
+) -> (bool, String)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<PathBuf, String>>,
+    I: FnOnce(&Path) -> R + Send + 'static,
+    R: Into<InstallOutcome> + Send + 'static,
+{
+    apply_update_using(info, prepare, install_new).await
 }
 
 /// 测试辅助：下载的更新会落在的目录。
 pub fn get_update_work_dir() -> PathBuf {
     std::env::temp_dir().join("jitter-update")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    static TEST_STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let serial = NEXT_TEST_DIR.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir().join(format!(
+                "jitter-updater-{label}-{}-{}-{serial}",
+                std::process::id(),
+                crate::executor::now_ms()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_fixture(path: &Path, contents: &str) {
+        fs::write(path, contents).unwrap();
+    }
+
+    fn read_fixture(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    fn real_rename(from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    fn available_update() -> UpdateInfo {
+        UpdateInfo {
+            current: "1.0.0".into(),
+            latest: Some("1.1.0".into()),
+            available: true,
+            notes: None,
+            url: None,
+            published_at: None,
+            asset: Some(UpdateAsset {
+                name: asset_name(),
+                url: "https://example.com/update.zip".into(),
+                size: 1,
+                sha256_url: Some("https://example.com/update.zip.sha256".into()),
+            }),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn install_paths_are_unique_per_operation_and_stay_beside_executable() {
+        let dir = TestDir::new("paths");
+        let current = dir.path().join("jitter.exe");
+        let first = install_paths(&current, 41, "nonce-a");
+        let second = install_paths(&current, 42, "nonce-b");
+
+        assert_ne!(first.staged, second.staged);
+        assert_ne!(first.backup, second.backup);
+        for (paths, operation) in [(&first, "41"), (&second, "42")] {
+            assert_eq!(paths.current, current);
+            assert_eq!(paths.staged.parent(), Some(dir.path()));
+            assert_eq!(paths.backup.parent(), Some(dir.path()));
+            for path in [&paths.staged, &paths.backup] {
+                let name = path.file_name().unwrap().to_string_lossy();
+                assert!(
+                    name.contains(&std::process::id().to_string()),
+                    "缺少进程标识：{name}"
+                );
+                assert!(name.contains(operation), "缺少单调操作标识：{name}");
+            }
+        }
+        assert!(first
+            .staged
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".new"));
+        assert!(first
+            .backup
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".old"));
+    }
+
+    #[test]
+    fn install_operation_ids_are_monotonic() {
+        let first = next_install_operation();
+        let second = next_install_operation();
+        assert!(second > first, "操作标识必须单调递增：{first}, {second}");
+    }
+
+    #[test]
+    fn install_using_exchanges_real_files_without_touching_stale_residues() {
+        let dir = TestDir::new("exchange");
+        let current = dir.path().join("jitter.exe");
+        let new_binary = dir.path().join("downloaded.exe");
+        write_fixture(&current, "old executable");
+        write_fixture(&new_binary, "new executable");
+
+        let fixed_staged = dir.path().join("jitter.exe.new");
+        let fixed_backup = dir.path().join("jitter.exe.old");
+        write_fixture(&fixed_staged, "unrelated fixed new");
+        write_fixture(&fixed_backup, "unrelated fixed old");
+        let stale = install_paths(&current, 40, "stale-nonce");
+        write_fixture(&stale.staged, "unrelated unique new");
+        write_fixture(&stale.backup, "unrelated unique old");
+
+        let paths = install_paths(&current, 41, "nonce-a");
+        let spawned_contents = Cell::new(None);
+        let outcome = install_using(&new_binary, &current, 41, "nonce-a", real_rename, |path| {
+            spawned_contents.set(Some(read_fixture(path)));
+            Ok(())
+        });
+
+        assert_eq!(outcome, InstallOutcome::Installed);
+        assert_eq!(
+            spawned_contents.into_inner().as_deref(),
+            Some("new executable")
+        );
+        assert_eq!(read_fixture(&current), "new executable");
+        assert_eq!(read_fixture(&paths.backup), "old executable");
+        assert!(!paths.staged.exists(), "本次暂存文件应已交换到目标位置");
+        assert_eq!(read_fixture(&fixed_staged), "unrelated fixed new");
+        assert_eq!(read_fixture(&fixed_backup), "unrelated fixed old");
+        assert_eq!(read_fixture(&stale.staged), "unrelated unique new");
+        assert_eq!(read_fixture(&stale.backup), "unrelated unique old");
+    }
+
+    #[test]
+    fn install_using_rolls_back_when_second_rename_fails() {
+        let dir = TestDir::new("rollback-success");
+        let current = dir.path().join("jitter.exe");
+        let new_binary = dir.path().join("downloaded.exe");
+        write_fixture(&current, "old executable");
+        write_fixture(&new_binary, "new executable");
+        let paths = install_paths(&current, 51, "rollback-a");
+        let attempts = Cell::new(0);
+        let rename = |from: &Path, to: &Path| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 2 {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "second rename denied",
+                ))
+            } else {
+                real_rename(from, to)
+            }
+        };
+
+        let outcome = install_using(
+            &new_binary,
+            &current,
+            51,
+            "rollback-a",
+            rename,
+            |_| -> Result<(), String> { panic!("替换失败时不得启动新程序") },
+        );
+
+        let InstallOutcome::Failed(message) = outcome else {
+            panic!("第二次 rename 失败必须返回安装失败：{outcome:?}");
+        };
+        assert!(
+            message.contains("替换程序文件失败"),
+            "应保留替换错误：{message}"
+        );
+        assert!(
+            message.contains("回滚成功"),
+            "应明确说明回滚成功：{message}"
+        );
+        assert!(!message.contains("回滚失败"), "不得混淆回滚结果：{message}");
+        assert_eq!(read_fixture(&current), "old executable");
+        assert!(!paths.backup.exists(), "回滚成功后本次备份应已还原");
+        assert!(!paths.staged.exists(), "失败后应清理本次暂存文件");
+    }
+
+    #[test]
+    fn install_using_reports_rollback_failure_and_preserves_backup() {
+        let dir = TestDir::new("rollback-failure");
+        let current = dir.path().join("jitter.exe");
+        let new_binary = dir.path().join("downloaded.exe");
+        write_fixture(&current, "old executable");
+        write_fixture(&new_binary, "new executable");
+        let paths = install_paths(&current, 61, "rollback-b");
+        let attempts = Cell::new(0);
+        let rename = |from: &Path, to: &Path| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 2 {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "second rename denied",
+                ))
+            } else if attempts.get() == 3 {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "rollback denied",
+                ))
+            } else {
+                real_rename(from, to)
+            }
+        };
+
+        let outcome = install_using(
+            &new_binary,
+            &current,
+            61,
+            "rollback-b",
+            rename,
+            |_| -> Result<(), String> { panic!("替换失败时不得启动新程序") },
+        );
+
+        let InstallOutcome::Failed(message) = outcome else {
+            panic!("回滚失败必须返回安装失败：{outcome:?}");
+        };
+        assert!(
+            message.contains("替换程序文件失败"),
+            "应保留替换错误：{message}"
+        );
+        assert!(
+            message.contains("回滚失败"),
+            "应明确说明回滚失败：{message}"
+        );
+        assert!(
+            message.contains("rollback denied"),
+            "应保留回滚错误：{message}"
+        );
+        assert!(!message.contains("回滚成功"), "不得混淆回滚结果：{message}");
+        assert!(!current.exists(), "回滚失败时不得假装目标程序已恢复");
+        assert_eq!(read_fixture(&paths.backup), "old executable");
+        assert!(!paths.staged.exists(), "失败后应清理本次暂存文件");
+    }
+
+    #[test]
+    fn install_using_distinguishes_restart_failure_after_successful_exchange() {
+        let dir = TestDir::new("restart-failure");
+        let current = dir.path().join("jitter.exe");
+        let new_binary = dir.path().join("downloaded.exe");
+        write_fixture(&current, "old executable");
+        write_fixture(&new_binary, "new executable");
+
+        let outcome = install_using(
+            &new_binary,
+            &current,
+            71,
+            "restart-failure",
+            real_rename,
+            |path| {
+                assert_eq!(read_fixture(path), "new executable");
+                Err("自动重启失败：拒绝访问".to_string())
+            },
+        );
+
+        assert_eq!(
+            outcome,
+            InstallOutcome::InstalledRestartFailed("自动重启失败：拒绝访问".to_string())
+        );
+        assert_eq!(read_fixture(&current), "new executable");
+    }
+
+    #[test]
+    fn successor_launch_does_not_wait_for_old_process_release() {
+        let mut called = false;
+        spawn_successor_using(Path::new("unused-successor"), |command| {
+            called = true;
+            let expected: std::ffi::OsString = STARTUP_HANDOFF_MS.to_string().into();
+            assert_eq!(
+                command
+                    .get_envs()
+                    .find(|(key, _)| *key == STARTUP_HANDOFF_ENV),
+                Some((STARTUP_HANDOFF_ENV.as_ref(), Some(expected.as_os_str())))
+            );
+            assert_eq!(
+                command.get_envs().count(),
+                1,
+                "只配置旧进程释放锁后的交接等待，不等待依赖启动的 ready 文件"
+            );
+            Ok(())
+        })
+        .expect("spawn success is sufficient");
+        assert!(called);
+    }
+
+    #[test]
+    fn staging_never_truncates_an_existing_operation_file() {
+        let dir = TestDir::new("stage-collision");
+        let source = dir.path().join("download");
+        let staged = dir.path().join("existing.new");
+        write_fixture(&source, "new binary");
+        write_fixture(&staged, "unrelated residue");
+        let error = stage_new_binary(&source, &staged).expect_err("collision");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(read_fixture(&staged), "unrelated residue");
+    }
+
+    #[tokio::test]
+    async fn installed_update_with_failed_restart_is_success_and_idempotent() {
+        let _state_guard = TEST_STATE_LOCK.lock().await;
+        UPDATE_APPLIED.store(false, Ordering::SeqCst);
+        let info = available_update();
+
+        let (ok, message) = apply_update_with_for_test(
+            &info,
+            || async { Ok(PathBuf::from("unused-update-binary")) },
+            |_| InstallOutcome::InstalledRestartFailed("自动重启失败：拒绝访问".to_string()),
+        )
+        .await;
+
+        assert!(ok, "文件已替换，重启失败不应被当成未安装：{message}");
+        assert!(
+            message.contains("手动重启"),
+            "应明确要求手动重启：{message}"
+        );
+        assert!(
+            UPDATE_APPLIED.load(Ordering::SeqCst),
+            "已安装状态必须阻止重复安装"
+        );
+
+        let (second_ok, second_message) = apply_update_with_for_test(
+            &info,
+            || async { panic!("第二次 apply 不得再次下载") },
+            |_| -> InstallOutcome { panic!("第二次 apply 不得再次替换文件") },
+        )
+        .await;
+        assert!(!second_ok, "已安装的更新必须被幂等拒绝：{second_message}");
+        assert!(
+            second_message.contains("已经安装"),
+            "应说明拒绝原因：{second_message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_apply_is_serialized_before_file_installation() {
+        let _state_guard = TEST_STATE_LOCK.lock().await;
+        UPDATE_APPLIED.store(false, Ordering::SeqCst);
+        let info = available_update();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let installed = Arc::new(AtomicUsize::new(0));
+        let run = || async {
+            let active = active.clone();
+            let max_active = max_active.clone();
+            let installed = installed.clone();
+            apply_update_with_for_test(
+                &info,
+                move || {
+                    let active = active.clone();
+                    let max_active = max_active.clone();
+                    async move {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active.fetch_max(now, Ordering::SeqCst);
+                        tokio::task::yield_now().await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Ok(PathBuf::from("unused-update-binary"))
+                    }
+                },
+                move |_| {
+                    installed.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+        };
+        let (first, second) = tokio::join!(run(), run());
+        assert!(first.0, "{first:?}");
+        assert!(!second.0, "同一进程只能安装一次升级");
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "下载与安装不得并发进行"
+        );
+        assert_eq!(installed.load(Ordering::SeqCst), 1);
+    }
 }

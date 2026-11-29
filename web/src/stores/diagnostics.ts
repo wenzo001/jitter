@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
-import { useIntervalFn, type UseIntervalFnReturn } from '@vueuse/core'
+import { computed, onScopeDispose, ref, watch } from 'vue'
+import { useDocumentVisibility, useIntervalFn, type UseIntervalFnReturn } from '@vueuse/core'
 import { getHealth } from '@/api/system'
 import { describeError } from '@/api/client'
 import { translate } from '@/locales/current'
@@ -35,8 +35,18 @@ export const useDiagnosticsStore = defineStore('diagnostics', () => {
   const lastCheckedAt = ref(0)
 
   let failures = 0
+  /**
+   * 健康检查轮次：每次 checkHealth 都会推进。请求可能重叠返回（轮询 +
+   * 可见性补查），只有最新一轮的结果允许写 checking/serviceState/health，
+   * 迟到的旧失败不得覆盖新成功、也不计入连续失败。
+   */
+  let healthGeneration = 0
   let healthTimer: UseIntervalFnReturn | undefined
+  let visibilityStopWatcher: (() => void) | null = null
   let nextId = 1
+
+  // 页面不可见时不该继续轮询（省电、省请求），回到前台补一轮即可。
+  const visibility = useDocumentVisibility()
 
   const hasError = computed(() => entries.value.length > 0)
 
@@ -92,9 +102,12 @@ export const useDiagnosticsStore = defineStore('diagnostics', () => {
 
   /** 主动检测后台状态。 */
   async function checkHealth(): Promise<ServiceState> {
+    const gen = (healthGeneration += 1)
     checking.value = true
     try {
       const data = await getHealth()
+      // 迟到响应：更新的一轮已经发起，本轮结果整体作废。
+      if (gen !== healthGeneration) return serviceState.value
       health.value = data
       failures = 0
       lastCheckedAt.value = Date.now()
@@ -106,6 +119,7 @@ export const useDiagnosticsStore = defineStore('diagnostics', () => {
         serviceState.value = 'ok'
       }
     } catch (error) {
+      if (gen !== healthGeneration) return serviceState.value
       failures += 1
       lastCheckedAt.value = Date.now()
       if (failures >= DOWN_THRESHOLD) {
@@ -114,27 +128,47 @@ export const useDiagnosticsStore = defineStore('diagnostics', () => {
       }
       reportError(translate('diagnostics.sourceHealthCheckFailed'), error)
     } finally {
-      checking.value = false
+      if (gen === healthGeneration) checking.value = false
     }
     return serviceState.value
   }
 
   function startHealthPolling(intervalMs = HEALTH_INTERVAL_MS): void {
     stopHealthPolling()
-    void checkHealth()
-    // vueuse 的定时器：组件卸载时自动清理。
-    // 注意 useIntervalFn 的 immediate 默认为 true，定时器会立刻开始跑；
-    // 写成 false 的话定时器根本不会启动，「后台没响应」就永远检测不出来。
+    if (visibility.value !== 'hidden') void checkHealth()
+    // 首查由上面显式发起；隐藏页面启动时不能借 immediate 触发一次。
     healthTimer = useIntervalFn(
       () => void checkHealth(),
       Math.max(3_000, intervalMs),
+      { immediate: false },
     )
+    if (visibility.value === 'hidden') healthTimer.pause()
+    else healthTimer.resume()
+    // 隐藏 → 暂停；可见 → 恢复并立刻补一轮（只补一轮：resume 不会触发回调，
+    // 定时本身从恢复时刻重新计时）。
+    const stop = watch(visibility, (state) => {
+      if (state === 'hidden') {
+        healthTimer?.pause()
+        return
+      }
+      healthTimer?.resume()
+      void checkHealth()
+    })
+    visibilityStopWatcher = () => {
+      stop()
+      visibilityStopWatcher = null
+    }
   }
 
   function stopHealthPolling(): void {
     healthTimer?.pause()
     healthTimer = undefined
+    visibilityStopWatcher?.()
+    visibilityStopWatcher = null
   }
+
+  // store 作用域销毁（如测试重置 / 应用卸载）时确保定时器与监听器不泄漏。
+  onScopeDispose(() => stopHealthPolling())
 
   /** 导出诊断信息：用户可以直接复制发给维护者。 */
   function buildReport(): string {

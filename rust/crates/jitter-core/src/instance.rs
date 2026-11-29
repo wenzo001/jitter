@@ -17,7 +17,7 @@
 //!
 //! 用环境变量 `JITTER_INSTANCE` 声明实例名（默认 `prod`）：
 //!
-//! - 配置目录：`%APPDATA%\Jitter`（生产）/ `%APPDATA%\Jitter-dev`（开发）
+//! - 配置目录：`%APPDATA%\Jitter`（生产）/ `%APPDATA%\Jitter\Jitter-dev`（开发）
 //! - 运行时文件：配置目录下的 `jitter.runtime.json`
 //! - 自启注册：文件名带实例后缀（`Jitter.cmd` / `Jitter-dev.cmd`）
 //! - 互斥体名：`Local\JitterSingleInstance-prod` / `-dev`
@@ -127,13 +127,18 @@ pub fn mutex_name_for(name: &str) -> String {
 }
 
 #[cfg(not(windows))]
-pub fn acquire_file_lock(db_path: &PathBuf, instance: &str) -> std::io::Result<Option<std::fs::File>> {
+pub fn acquire_file_lock(
+    db_path: &PathBuf,
+    instance: &str,
+) -> std::io::Result<Option<std::fs::File>> {
     use std::io::ErrorKind;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
 
     let absolute = std::path::absolute(db_path).unwrap_or_else(|_| db_path.clone());
-    let parent = absolute.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let parent = absolute
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
     std::fs::create_dir_all(parent)?;
     let mut hash = 0xcbf29ce484222325u64;
     for byte in absolute.to_string_lossy().bytes() {
@@ -183,8 +188,7 @@ pub fn config_dir_for(name: &str) -> PathBuf {
 /// 平台默认的配置目录（不含实例后缀）。
 fn base_config_dir() -> PathBuf {
     match std::env::consts::OS {
-        "windows" => env_or("APPDATA", home_dir().join("AppData").join("Roaming"))
-            .join("Jitter"),
+        "windows" => env_or("APPDATA", home_dir().join("AppData").join("Roaming")).join("Jitter"),
         "macos" => home_dir()
             .join("Library")
             .join("Application Support")
@@ -303,12 +307,22 @@ mod tests {
         let db = dir.join("app.db");
         let other_db = dir.join("other.db");
 
-        let first = acquire_file_lock(&db, "dev").expect("first lock").expect("uncontended");
-        assert!(acquire_file_lock(&db, "dev").expect("second lock").is_none());
-        let _other_instance = acquire_file_lock(&db, "prod").expect("instance lock").expect("different instance");
-        let _other_database = acquire_file_lock(&other_db, "dev").expect("database lock").expect("different database");
+        let first = acquire_file_lock(&db, "dev")
+            .expect("first lock")
+            .expect("uncontended");
+        assert!(acquire_file_lock(&db, "dev")
+            .expect("second lock")
+            .is_none());
+        let _other_instance = acquire_file_lock(&db, "prod")
+            .expect("instance lock")
+            .expect("different instance");
+        let _other_database = acquire_file_lock(&other_db, "dev")
+            .expect("database lock")
+            .expect("different database");
         drop(first);
-        assert!(acquire_file_lock(&db, "dev").expect("released lock").is_some());
+        assert!(acquire_file_lock(&db, "dev")
+            .expect("released lock")
+            .is_some());
 
         std::fs::remove_dir_all(dir).expect("remove lock test dir");
     }
