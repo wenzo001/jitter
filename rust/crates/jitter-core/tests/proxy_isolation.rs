@@ -100,6 +100,8 @@ async fn spawn_keepalive_server(body: &'static str, accepts: Arc<AtomicUsize>) -
 async fn spawn_idle_pool_probe(
     connections: usize,
     accepts: Arc<AtomicUsize>,
+    requests: Arc<AtomicUsize>,
+    responded: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
 ) -> TestServer {
     let listener = TcpListener::bind("127.0.0.2:0").await.unwrap();
@@ -115,9 +117,11 @@ async fn spawn_idle_pool_probe(
 
         let mut handlers = JoinSet::new();
         for socket in sockets {
+            let requests = requests.clone();
+            let responded = responded.clone();
             let closed = closed.clone();
             handlers.spawn(async move {
-                let _ = serve_idle_pool_probe(socket, closed).await;
+                let _ = serve_idle_pool_probe(socket, requests, responded, closed).await;
             });
         }
         while handlers.join_next().await.is_some() {}
@@ -164,12 +168,16 @@ async fn spawn_concurrent_barrier_server(
 
 async fn serve_idle_pool_probe(
     mut socket: TcpStream,
+    requests: Arc<AtomicUsize>,
+    responded: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
 ) -> std::io::Result<()> {
     if read_headers(&mut socket).await.is_none() {
         return Ok(());
     }
+    requests.fetch_add(1, Ordering::SeqCst);
     write_response(&mut socket, "200 OK", "", "direct", true).await?;
+    responded.fetch_add(1, Ordering::SeqCst);
     let mut buffer = [0_u8; 1];
     loop {
         match socket.read(&mut buffer).await {
@@ -814,24 +822,49 @@ async fn cached_client_bounds_idle_connections_per_host() {
     const MAX_IDLE_PER_HOST: usize = 8;
     const CONNECTIONS: usize = MAX_IDLE_PER_HOST + 1;
     let accepts = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let responded = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(AtomicUsize::new(0));
-    let target = spawn_idle_pool_probe(CONNECTIONS, accepts.clone(), closed.clone()).await;
-    let request = get_request(&target.url, options());
-    let mut requests = JoinSet::new();
+    let target = spawn_idle_pool_probe(
+        CONNECTIONS,
+        accepts.clone(),
+        requests.clone(),
+        responded.clone(),
+        closed.clone(),
+    )
+    .await;
+    // Each test owns a runtime; use a unique client key instead of another test's cached pool.
+    let request = get_request(
+        &target.url,
+        RequestOptions {
+            redirect: Some(RedirectMode::Manual),
+            ..options()
+        },
+    );
+    let mut requests_to_send = JoinSet::new();
 
     for _ in 0..CONNECTIONS {
         let request = request.clone();
-        requests.spawn(async move { run(&request).await });
+        requests_to_send.spawn(async move { run(&request).await });
     }
-    while let Some(result) = requests.join_next().await {
-        let result = result.unwrap();
-        assert!(
-            result.error.is_none(),
-            "{result:?}; accepted {}/{CONNECTIONS}",
-            accepts.load(Ordering::SeqCst)
-        );
+    let mut results = Vec::with_capacity(CONNECTIONS);
+    while let Some(result) = requests_to_send.join_next().await {
+        results.push(result.unwrap());
     }
+    let failures = results
+        .iter()
+        .filter(|result| result.error.is_some())
+        .collect::<Vec<_>>();
+    assert!(
+        failures.is_empty(),
+        "{failures:?}; accepted {}/{CONNECTIONS}, requests {}/{CONNECTIONS}, responded {}/{CONNECTIONS}",
+        accepts.load(Ordering::SeqCst),
+        requests.load(Ordering::SeqCst),
+        responded.load(Ordering::SeqCst),
+    );
     assert_eq!(accepts.load(Ordering::SeqCst), CONNECTIONS);
+    assert_eq!(requests.load(Ordering::SeqCst), CONNECTIONS);
+    assert_eq!(responded.load(Ordering::SeqCst), CONNECTIONS);
 
     let required_closures = CONNECTIONS - MAX_IDLE_PER_HOST;
     let observed = tokio::time::timeout(Duration::from_secs(2), async {
