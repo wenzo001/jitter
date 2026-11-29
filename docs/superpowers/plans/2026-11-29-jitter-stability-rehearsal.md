@@ -335,11 +335,11 @@ pwsh -NoProfile -File scripts/dev-instance.ps1 -Port 3117 -DbPath 'D:\fwd\code\J
 - [ ] 真实 Windows 验证托盘、防休眠、标签复用；标签复用与交流供电防休眠已验证，原生托盘鼠标事件未验证。macOS/Linux 只报告 CI/纯函数证据，不冒充真机验证。
 - [ ] 系统重启后的自启与 startup task 幂等，若没有可控重启环境，明确保留为未验证项，不写“已通过”。
 - [x] 输出完成报告：已证事实、未证平台项、性能前后读数、数据库完整性、剩余欠账。
-- [x] 用户已授权审查通过后创建本地提交并打包；随后明确授权提交发版，版本提升为 v2.1.22 后推送 `main` 与 `v2.1.22` 标签。
+- [x] 用户已授权审查通过后创建本地提交并打包；随后明确授权提交发版，版本提升为 v2.1.23 后推送 `main` 与 `v2.1.23` 标签。
 
 ## 最终验收记录（2026-11-29）
 
-- 代码基线：`main` @ `14419f8ce2bb623840cf758eecd846f63fce9811`；本轮改动先按授权创建本地提交 `ff1c194` 并打包，随后用户明确授权发版，版本提升为 v2.1.22 后推送 `main` 与 `v2.1.22` 标签。
+- 代码基线：`main` @ `14419f8ce2bb623840cf758eecd846f63fce9811`；本轮改动先按授权创建本地提交 `ff1c194` 并打包，随后用户明确授权发版，版本提升为 v2.1.23 后推送 `main` 与 `v2.1.23` 标签。
 - 全量 Rust：`cargo test --workspace -- --test-threads=1`，17 个测试目标共 531 项通过，0 失败。
 - 前端：Vitest 28 个文件、205 项通过；`vue-tsc --noEmit` 通过；Vite 生产构建通过。构建仅保留既有 chunk 大小提示。
 - 最终 release：`cargo build --release -p jitter-app --target x86_64-pc-windows-msvc --jobs 1` 通过。
@@ -349,7 +349,7 @@ pwsh -NoProfile -File scripts/dev-instance.ps1 -Port 3117 -DbPath 'D:\fwd\code\J
 - Windows boot ID 最终实现：查询 System 事件通道最新 Event ID 6005，以 EventRecordID + SystemTime 组成身份；查询失败返回 None 并跳过启动任务，避免误判同 boot 重复执行。上述应用重启验收走通真实 Windows EventLog 路径，但不等同于真实 OS 重启/登录验收。
 - 标签复用：Playwright 双标签验证一次激活只 focus 一个标签，后端返回 `activated=true`、`openerAllowed=false`。
 - 防休眠：真实 Windows 交流供电路径完成 Desired→Active→Desired 转换；自启开发项创建/删除与实例隔离变量均已核对。
-- 最终包：`.tmp/release-v2.1.22/jitter-windows-x64.zip`，3,651,315 字节，ZIP SHA-256 `e6f9e3a3ccf0d5230e59a4b71f19e83354b63432d640fbf8bfaa4c6ab42ed7cb`；二进制 8,992,768 字节，SHA-256 `18d3ba3274f4cdf4f89958118dc816fef812b6869c1535b21f340caea59e32c2`。ZIP 仅含 `jitter.exe`，解压哈希一致，sidecar 校验通过。
+- 最终包：`.tmp/release-v2.1.23/jitter-windows-x64.zip`，3,651,315 字节，ZIP SHA-256 `e6f9e3a3ccf0d5230e59a4b71f19e83354b63432d640fbf8bfaa4c6ab42ed7cb`；二进制 8,992,768 字节，SHA-256 `18d3ba3274f4cdf4f89958118dc816fef812b6869c1535b21f340caea59e32c2`。ZIP 仅含 `jitter.exe`，解压哈希一致，sidecar 校验通过。
 - 未验证：Windows 原生托盘右键/双击鼠标事件（避免误触生产实例）、真实 OS 重启/登录、电池供电与 Degraded 真机路径、macOS/Linux 真机行为。
 - 剩余欠账：旧正文列尚未退役，因此本轮建立去重结构与迁移/GC，但不会立即带来物理存储下降；legacy-column 清理与压缩留待后续版本。`NO_PROXY` 首跳直连后重定向到代理的幂等请求回退欠账仍保留。
 

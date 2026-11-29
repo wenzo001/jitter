@@ -14,7 +14,6 @@ pub fn app_version() -> &'static str {
     crate::VERSION
 }
 
-#[cfg(windows)]
 fn windows_boot_event_id(xml: &str) -> Option<String> {
     let element = |name: &str| {
         let start = xml.find(&format!("<{name}>"))? + name.len() + 2;
