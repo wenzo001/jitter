@@ -818,7 +818,8 @@ async fn cached_client_bounds_idle_connections_per_host() {
         requests.spawn(async move { run(&request).await });
     }
     while let Some(result) = requests.join_next().await {
-        assert!(result.unwrap().error.is_none());
+        let result = result.unwrap();
+        assert!(result.error.is_none(), "{result:?}");
     }
 
     let required_closures = CONNECTIONS - MAX_IDLE_PER_HOST;
