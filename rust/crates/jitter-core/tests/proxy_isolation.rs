@@ -99,7 +99,8 @@ async fn spawn_keepalive_server(body: &'static str, accepts: Arc<AtomicUsize>) -
 
 async fn spawn_idle_pool_probe(connections: usize, closed: Arc<AtomicUsize>) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    // Keep this fixture on a separate pool host so cached keep-alives cannot cross tests.
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let barrier = Arc::new(Barrier::new(connections + 1));
     let task = tokio::spawn(async move {
         let mut handlers = Vec::new();
