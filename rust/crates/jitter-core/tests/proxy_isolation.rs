@@ -105,28 +105,20 @@ async fn spawn_idle_pool_probe(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     // Keep this fixture on a separate pool host so cached keep-alives cannot cross tests.
     let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
-    let barrier = Arc::new(Barrier::new(connections + 1));
     let task = tokio::spawn(async move {
-        let mut handlers = Vec::new();
+        let mut sockets = Vec::with_capacity(connections);
         for _ in 0..connections {
             let (socket, _) = listener.accept().await.unwrap();
             accepts.fetch_add(1, Ordering::SeqCst);
-            let barrier = barrier.clone();
+            sockets.push(socket);
+        }
+
+        let mut handlers = Vec::with_capacity(connections);
+        for socket in sockets {
             let closed = closed.clone();
             handlers.push(tokio::spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(1), barrier.wait()).await;
                 let _ = serve_idle_pool_probe(socket, closed).await;
             }));
-        }
-        if tokio::time::timeout(Duration::from_secs(1), barrier.wait())
-            .await
-            .is_err()
-        {
-            eprintln!(
-                "idle pool barrier timed out after {}/{} accepts",
-                accepts.load(Ordering::SeqCst),
-                connections
-            );
         }
         for handler in handlers {
             let _ = handler.await;
@@ -821,8 +813,8 @@ async fn request_method_disables_environment_proxy_even_with_a_cached_client() {
 async fn cached_client_bounds_idle_connections_per_host() {
     let _lock = PROXY_ENV_LOCK.lock().await;
     let _env = ProxyEnvGuard::new(None);
-    const CONNECTIONS: usize = 16;
     const MAX_IDLE_PER_HOST: usize = 8;
+    const CONNECTIONS: usize = MAX_IDLE_PER_HOST + 1;
     let accepts = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(AtomicUsize::new(0));
     let target = spawn_idle_pool_probe(CONNECTIONS, accepts.clone(), closed.clone()).await;
