@@ -43,6 +43,22 @@ describe('api/client', () => {
     expect(isApiError(error)).toBe(true)
   })
 
+  it('4xx 报错时保留稳定错误码与表单字段名', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        jsonResponse(
+          { error: '通知 curl 格式错误', code: 'TASK_CURL_INVALID', field: 'notifyCurl' },
+          400,
+        ),
+      ),
+    )
+
+    const error = await request<ApiError>('/api/x').catch((e) => e as ApiError)
+    expect(error.code).toBe('TASK_CURL_INVALID')
+    expect(error.field).toBe('notifyCurl')
+  })
+
   it('5xx 归类为服务端错误', async () => {
     vi.stubGlobal(
       'fetch',

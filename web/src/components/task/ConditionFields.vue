@@ -138,10 +138,12 @@ function timeValue(value: unknown): string {
       <label class="field-label">{{ $t('condition.curlLabel') }}</label>
       <a-textarea
         :value="modelValue.curl"
+        :status="error('curl') ? 'error' : undefined"
         :auto-size="{ minRows: 2, maxRows: 5 }"
         placeholder="curl -X GET 'https://example.com/status' -H 'Authorization: Bearer …'"
         @update:value="patch('curl', $event)"
       />
+      <div v-if="error('curl')" class="field-error">{{ error('curl') }}</div>
       <p class="field-hint">{{ $t('condition.curlHint') }}</p>
     </div>
 
@@ -166,7 +168,6 @@ function timeValue(value: unknown): string {
       </div>
     </div>
 
-    <div v-if="error('curl')" class="field-error">{{ error('curl') }}</div>
     <div v-if="error('any')" class="field-error" data-error-key="condAny">{{ error('any') }}</div>
     <p class="field-hint" style="margin-top: 6px">
       {{ $t('condition.atLeastOne') }}

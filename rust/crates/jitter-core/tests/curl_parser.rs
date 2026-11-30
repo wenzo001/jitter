@@ -172,6 +172,21 @@ fn keeps_colons_inside_header_values() {
 }
 
 #[test]
+fn multiple_url_error_explains_unquoted_spaces_and_duplicate_commands() {
+    let message = error_of("curl -X GET https://example.com/?group= lhcz");
+    assert!(message.contains("只支持一个目标 URL"), "{message}");
+    assert!(message.contains("单引号"), "{message}");
+    assert!(message.contains("%20"), "{message}");
+    assert!(message.contains("重复粘贴"), "{message}");
+}
+
+#[test]
+fn quoted_or_encoded_spaces_keep_the_url_as_one_target() {
+    parse_curl_command("curl -X GET 'https://example.com/?group= lhcz'").expect("quoted URL");
+    parse_curl_command("curl -X GET https://example.com/?group=%20lhcz").expect("encoded URL");
+}
+
+#[test]
 fn rejects_unsupported_flags_with_the_flag_name() {
     assert!(error_of("curl -F 'a=b' https://example.com").contains("-F"));
     assert!(error_of("curl --resolve example.com:443:127.0.0.1 https://example.com").contains("--resolve"));

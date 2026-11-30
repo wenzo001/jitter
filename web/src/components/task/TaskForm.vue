@@ -4,7 +4,7 @@ import type { TaskFormModel, FormErrors } from '@/types/form'
 import type { TaskPayload, SchedulePreviewResponse } from '@/types/task'
 import { emptyFormModel, formModelFromTask, copiedTaskName } from '@/types/form'
 import { createTask, updateTask, previewSchedule } from '@/api/tasks'
-import { localizeBackendMessage } from '@/api/client'
+import { isApiError, localizeBackendMessage } from '@/api/client'
 import { useAppStore } from '@/stores/app'
 import { useTasksStore } from '@/stores/tasks'
 import { formatShortTime, formatClockSecond, hhmm } from '@/utils/format'
@@ -583,9 +583,27 @@ async function submit() {
     saved = data.task
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
+    const field = isApiError(error) ? error.field : undefined
+    const fieldVisible = field ? document.querySelector(`[data-error-key="${field}"]`) !== null : false
+    if (
+      isApiError(error) &&
+      error.code === 'TASK_CURL_INVALID' &&
+      field &&
+      fieldVisible &&
+      ['curl', 'notifyCurl', 'condCurl'].includes(field)
+    ) {
+      errors.value = { ...errors.value, [field]: localizeBackendMessage(message) }
+      submitError.value = ''
+      app.setStatus(message, true)
+      await nextTick()
+      focusFirstError(field)
+      return
+    }
     // 错误必须留在对话框里：弹窗开着的时候全局状态行既看不见也来不及读。
     submitError.value = localizeBackendMessage(message)
     app.setStatus(message, true)
+    await nextTick()
+    focusSubmitError()
     return
   } finally {
     submitting.value = false
@@ -619,9 +637,20 @@ function focusFirstError(key: string) {
     const node = document.querySelector(`[data-error-key="${key}"]`)
     if (node instanceof HTMLElement) {
       node.scrollIntoView({ behavior: 'smooth', block: 'center' })
-      const input = node.querySelector('input, textarea, button') as HTMLElement | null
-      input?.focus()
+      const input = node.querySelector<HTMLElement>(
+        'input:not([aria-hidden="true"]), textarea:not([aria-hidden="true"])',
+      )
+      const target = input ?? node.querySelector<HTMLElement>('button')
+      target?.focus()
     }
+  })
+}
+
+function focusSubmitError() {
+  window.requestAnimationFrame(() => {
+    const alert = document.querySelector<HTMLElement>('.form-submit-alert')
+    alert?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    alert?.focus({ preventScroll: true })
   })
 }
 
@@ -696,6 +725,7 @@ defineExpose({
         show-icon
         closable
         role="alert"
+        tabindex="-1"
         style="margin-bottom: 12px"
         :message="submitError"
         @close="submitError = ''"

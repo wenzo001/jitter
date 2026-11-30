@@ -34,11 +34,13 @@ export class ApiError extends Error {
   hint: string
   /** 后端返回的稳定错误码（跨语言标识，旧后端可能没有）。 */
   code?: string
+  /** 表单字段名；用于把后端校验错误就地标红。 */
+  field?: string
 
   constructor(
     message: string,
     status = 0,
-    options: { kind?: ApiErrorKind; hint?: string; code?: string } = {},
+    options: { kind?: ApiErrorKind; hint?: string; code?: string; field?: string } = {},
   ) {
     super(message)
     this.name = 'ApiError'
@@ -46,6 +48,7 @@ export class ApiError extends Error {
     this.kind = options.kind ?? (status >= 500 ? 'server' : status > 0 ? 'http' : 'unknown')
     this.hint = options.hint ?? ''
     this.code = options.code
+    this.field = options.field
   }
 }
 
@@ -119,6 +122,14 @@ function readCode(payload: unknown): string | undefined {
   return undefined
 }
 
+function readField(payload: unknown): string | undefined {
+  if (payload && typeof payload === 'object' && 'field' in payload) {
+    const field = (payload as { field: unknown }).field
+    return typeof field === 'string' ? field : undefined
+  }
+  return undefined
+}
+
 /**
  * 后端写死的中文错误 → 界面语言文案的最小映射。
  *
@@ -172,6 +183,7 @@ async function requestOnce<T>(path: string, options: RequestOptions): Promise<T>
         kind: response.status >= 500 ? 'server' : 'http',
         hint: readHint(payload),
         code: readCode(payload),
+        field: readField(payload),
       })
     }
     if (text && payload === null) {

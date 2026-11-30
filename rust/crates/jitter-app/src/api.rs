@@ -123,6 +123,20 @@ fn bad_request(message: impl Into<String>) -> Response {
     error_response(StatusCode::BAD_REQUEST, message)
 }
 
+fn bad_request_with_field(message: impl Into<String>, field: &'static str) -> Response {
+    let message = message.into();
+    record_by_status(StatusCode::BAD_REQUEST, &message);
+    (
+        StatusCode::BAD_REQUEST,
+        AxumJson(json!({
+            "error": message,
+            "code": "TASK_CURL_INVALID",
+            "field": field
+        })),
+    )
+        .into_response()
+}
+
 fn not_found() -> Response {
     error_response(StatusCode::NOT_FOUND, "任务不存在")
 }
@@ -214,9 +228,42 @@ fn request_parts(spec: &jitter_core::types::RequestSpec) -> RequestParts {
     }
 }
 
+#[derive(Debug)]
+struct TaskInputError {
+    message: String,
+    field: Option<&'static str>,
+}
+
+impl TaskInputError {
+    fn field(field: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            field: Some(field),
+        }
+    }
+}
+
+impl From<String> for TaskInputError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            field: None,
+        }
+    }
+}
+
+impl From<&str> for TaskInputError {
+    fn from(message: &str) -> Self {
+        Self {
+            message: message.to_string(),
+            field: None,
+        }
+    }
+}
+
 /// 把 API 载荷解析成 NewTaskInput（与 TS 版 parseTaskInput 逐步对齐：
 /// 扁平的 notify_*/precheck_* 字段、文本或对象型 headers、全部校验规则）。
-fn parse_task_input(body: &Json) -> Result<NewTaskInput, String> {
+fn parse_task_input(body: &Json) -> Result<NewTaskInput, TaskInputError> {
     let object = body
         .as_object()
         .ok_or_else(|| "请求体必须是 JSON 对象".to_string())?;
@@ -229,7 +276,7 @@ fn parse_task_input(body: &Json) -> Result<NewTaskInput, String> {
         .ok_or_else(|| "请填写任务名称".to_string())?
         .to_string();
     if name.chars().count() > 200 {
-        return Err("任务名称不能超过 200 个字符".to_string());
+        return Err("任务名称不能超过 200 个字符".into());
     }
 
     // 调度：一套载荷覆盖三种模式（build_schedule 负责全部校验）。
@@ -339,7 +386,8 @@ fn parse_task_input(body: &Json) -> Result<NewTaskInput, String> {
             .filter(|text| !text.is_empty())
             .ok_or_else(|| "请粘贴 curl 命令".to_string())?;
         (
-            parse_curl_command(curl).map_err(|error| error.0)?,
+            parse_curl_command(curl)
+                .map_err(|error| TaskInputError::field("curl", error.0))?,
             Some(curl.to_string()),
         )
     } else {
@@ -352,7 +400,7 @@ fn parse_task_input(body: &Json) -> Result<NewTaskInput, String> {
             .to_string();
         if let Some(body_value) = object.get("body") {
             if !body_value.is_null() && body_value.as_str().is_none() {
-                return Err("Body 必须是字符串".to_string());
+                return Err("Body 必须是字符串".into());
             }
         }
         let headers = headers_input(object.get("headers"))?;
@@ -393,7 +441,8 @@ fn parse_task_input(body: &Json) -> Result<NewTaskInput, String> {
             .ok_or_else(|| "启用通知时必须填写通知 curl".to_string())?;
         notify_curl = Some(curl.to_string());
         notify_request = Some(request_parts(
-            &parse_curl_command(curl).map_err(|error| error.0)?,
+            &parse_curl_command(curl)
+                .map_err(|error| TaskInputError::field("notifyCurl", error.0))?,
         ));
     }
 
@@ -442,7 +491,8 @@ fn parse_task_input(body: &Json) -> Result<NewTaskInput, String> {
         {
             precheck_curl = Some(curl.to_string());
             precheck_request = Some(request_parts(
-                &parse_curl_command(curl).map_err(|error| error.0)?,
+                &parse_curl_command(curl)
+                    .map_err(|error| TaskInputError::field("condCurl", error.0))?,
             ));
         } else if let Some(url) = object
             .get("precheck_url")
@@ -508,10 +558,10 @@ fn parse_task_input(body: &Json) -> Result<NewTaskInput, String> {
         None | Some(Json::Null) => None,
         Some(value) => {
             let Some(days) = value.as_i64() else {
-                return Err("日志保留天数必须是数字（null 表示跟随全局设置）".to_string());
+                return Err("日志保留天数必须是数字（null 表示跟随全局设置）".into());
             };
             if !(0..=3650).contains(&days) {
-                return Err("日志保留天数必须在 0（永久）到 3650 天之间".to_string());
+                return Err("日志保留天数必须在 0（永久）到 3650 天之间".into());
             }
             Some(days)
         }
@@ -525,20 +575,20 @@ fn parse_task_input(body: &Json) -> Result<NewTaskInput, String> {
         if !has_local && !has_host && precheck_request.is_none() {
             return Err(
                 "启用执行条件时，至少配置本地条件（星期 / 时段 / 工作日 / 电源 / 网络 / 本机 IP）或条件检查 curl 之一"
-                    .to_string(),
+                    .into(),
             );
         }
         if precheck_request.is_none()
             && (precheck_expect_status.is_some() || precheck_expr.is_some())
         {
-            return Err("配置了条件状态码或表达式时，必须填写条件检查 curl".to_string());
+            return Err("配置了条件状态码或表达式时，必须填写条件检查 curl".into());
         }
     }
 
     let status = match object.get("status").and_then(|value| value.as_str()) {
         None | Some("active") => None,
         Some("stopped") => Some("stopped".to_string()),
-        Some(_) => return Err("任务状态只能是 active 或 stopped".to_string()),
+        Some(_) => return Err("任务状态只能是 active 或 stopped".into()),
     };
 
     Ok(NewTaskInput {
@@ -678,7 +728,12 @@ async fn list_tasks() -> Response {
 async fn create_task(AxumJson(body): AxumJson<Json>) -> Response {
     let input = match parse_task_input(&body) {
         Ok(input) => input,
-        Err(message) => return bad_request(message),
+        Err(error) => {
+            return match error.field {
+                Some(field) => bad_request_with_field(error.message, field),
+                None => bad_request(error.message),
+            }
+        }
     };
     let id = uuid();
     // 插入与排期收尾放进独立转换任务：请求被取消，已落库的任务仍会被排期，
@@ -783,7 +838,12 @@ where
 async fn update_task(Path(id): Path<String>, AxumJson(body): AxumJson<Json>) -> Response {
     let input = match parse_task_input(&body) {
         Ok(input) => input,
-        Err(message) => return bad_request(message),
+        Err(error) => {
+            return match error.field {
+                Some(field) => bad_request_with_field(error.message, field),
+                None => bad_request(error.message),
+            }
+        }
     };
     task_transition(id.clone(), move || async move {
         let transition_id = id.clone();
@@ -4359,6 +4419,56 @@ pub(crate) mod tests {
         assert_eq!(body["notifySent"], false);
         assert_eq!(body["notifyStatus"], 500);
         assert_eq!(body["notifyError"], "通知返回 HTTP 500");
+    }
+
+    #[tokio::test]
+    async fn curl_parse_errors_identify_the_form_field() {
+        let invalid_curl = "curl -X GET https://example.com/?group= lhcz";
+        let cases = [
+            (
+                "curl",
+                json!({
+                    "name": "request error",
+                    "curl": invalid_curl,
+                    "schedule_kind": "interval",
+                    "interval_seconds": 60
+                }),
+            ),
+            (
+                "notifyCurl",
+                json!({
+                    "name": "notify error",
+                    "curl": "curl 'https://example.com/api'",
+                    "schedule_kind": "interval",
+                    "interval_seconds": 60,
+                    "notify_enabled": true,
+                    "notify_curl": invalid_curl
+                }),
+            ),
+            (
+                "condCurl",
+                json!({
+                    "name": "precheck error",
+                    "curl": "curl 'https://example.com/api'",
+                    "schedule_kind": "interval",
+                    "interval_seconds": 60,
+                    "precheck_enabled": true,
+                    "precheck_curl": invalid_curl
+                }),
+            ),
+        ];
+
+        for (field, body) in cases {
+            let response = create_task(AxumJson(body)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("response body");
+            let payload: Json = serde_json::from_slice(&bytes).expect("json response");
+            assert_eq!(payload["field"], field, "{payload}");
+            assert_eq!(payload["code"], "TASK_CURL_INVALID", "{payload}");
+            assert!(payload["error"].as_str().unwrap_or_default().contains("单引号"));
+        }
     }
 
     #[test]

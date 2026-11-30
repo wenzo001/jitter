@@ -4,7 +4,7 @@
  * - 复制任务提交 payload 默认 status='stopped'，并在对话框内提示「复制后默认停用」；
  * - 条件校验错误必须有可聚焦锚点（data-error-key）。
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
@@ -12,6 +12,7 @@ import type { Task } from '@/types/task'
 import { i18n } from '@/i18n'
 import { useTasksStore } from '@/stores/tasks'
 import TaskForm from '@/components/task/TaskForm.vue'
+import { ApiError } from '@/api/client'
 
 const createTask = vi.fn()
 const updateTask = vi.fn()
@@ -93,11 +94,22 @@ function taskFixture(overrides: Partial<Task> = {}): Task {
   } as Task
 }
 
+beforeAll(() => {
+  HTMLElement.prototype.scrollIntoView = vi.fn()
+})
+
 function mountForm() {
   const pinia = createPinia()
   setActivePinia(pinia)
-  return mount(TaskForm, { global: { plugins: [i18n, pinia] } })
+  return mount(TaskForm, {
+    attachTo: document.body,
+    global: { plugins: [i18n, pinia] },
+  })
 }
+
+afterEach(() => {
+  document.body.replaceChildren()
+})
 
 describe('TaskForm 保存失败反馈', () => {
   beforeEach(() => {
@@ -118,6 +130,79 @@ describe('TaskForm 保存失败反馈', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('任务名称重复')
+    wrapper.unmount()
+  })
+
+  it.each([
+    {
+      field: 'curl',
+      setup: (vm: any) => {
+        vm.model.curl = 'curl -X GET https://example.com/?group= lhcz'
+      },
+    },
+    {
+      field: 'notifyCurl',
+      setup: (vm: any) => {
+        vm.model.notifyEnabled = true
+        vm.model.notifyCurl = 'curl -X GET https://example.com/?group= lhcz'
+      },
+    },
+    {
+      field: 'condCurl',
+      setup: (vm: any) => {
+        vm.precheckOn = true
+        vm.model.conditions.curl = 'curl -X GET https://example.com/?group= lhcz'
+      },
+    },
+  ])('后端指出 $field 错误时，字段标红、就地显示原因并聚焦输入框', async ({ field, setup }) => {
+    const wrapper = mountForm()
+    const vm = wrapper.vm as any
+    vm.model.name = '任务A'
+    vm.model.curl = "curl 'https://example.com/x'"
+    setup(vm)
+    await flushPromises()
+    const message = '只支持一个目标 URL；请把完整 URL 加单引号或把空格编码为 %20'
+    createTask.mockRejectedValue(new ApiError(message, 400, { code: 'TASK_CURL_INVALID', field }))
+
+    await vm.submit()
+    await flushPromises()
+
+    const fieldNode = wrapper.find(`[data-error-key="${field}"]`)
+    expect(fieldNode.find('.field-error').text()).toContain('单引号')
+    expect(fieldNode.html()).toContain('ant-input-status-error')
+    expect(wrapper.find('.form-submit-alert').exists()).toBe(false)
+    await vi.waitFor(() => {
+      expect(document.activeElement).toBe(fieldNode.find('textarea').element)
+    })
+    wrapper.unmount()
+  })
+
+  it('保存请求期间字段被隐藏时，错误回退到对话框顶部并滚动聚焦', async () => {
+    const wrapper = mountForm()
+    const vm = wrapper.vm as any
+    const scrollIntoView = HTMLElement.prototype.scrollIntoView
+    vi.mocked(scrollIntoView).mockClear()
+    vm.model.name = '任务A'
+    vm.model.curl = "curl 'https://example.com/x'"
+    vm.model.notifyEnabled = true
+    vm.model.notifyCurl = 'curl -X GET https://example.com/?group= lhcz'
+    let reject!: (error: unknown) => void
+    createTask.mockReturnValue(new Promise((_, rejectPromise) => (reject = rejectPromise)))
+
+    const submitting = vm.submit()
+    await flushPromises()
+    vm.model.notifyEnabled = false
+    await flushPromises()
+    reject(new ApiError('通知 curl 有错', 400, { code: 'TASK_CURL_INVALID', field: 'notifyCurl' }))
+    await submitting
+    await flushPromises()
+
+    const alert = wrapper.find('.form-submit-alert')
+    expect(alert.text()).toContain('通知 curl 有错')
+    await vi.waitFor(() => {
+      expect(document.activeElement).toBe(alert.element)
+    })
+    expect(scrollIntoView).toHaveBeenCalled()
     wrapper.unmount()
   })
 

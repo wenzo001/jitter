@@ -30,6 +30,8 @@ fn err<T>(message: impl Into<String>) -> Result<T, CurlParseError> {
     Err(CurlParseError(message.into()))
 }
 
+const MULTIPLE_URL_ERROR: &str = "只支持一个目标 URL；发现额外参数。若它属于 URL，请把完整 URL 加单引号或把空格编码为 %20；也可能是重复粘贴了 curl。";
+
 const SHORT_FLAGS: [&str; 4] = ["I", "G", "k", "L"];
 const SHORT_MAPPED: [&str; 11] = ["X", "H", "d", "b", "A", "e", "u", "U", "x", "r", "m"];
 const SHORT_NOOP: [&str; 23] = [
@@ -986,7 +988,7 @@ pub fn parse_curl_command(input: &str) -> Result<RequestSpec, CurlParseError> {
 
         if end_of_options {
             if url.is_some() {
-                return err("只支持一个 URL");
+                return err(MULTIPLE_URL_ERROR);
             }
             url = Some(token);
             i += 1;
@@ -1137,7 +1139,7 @@ pub fn parse_curl_command(input: &str) -> Result<RequestSpec, CurlParseError> {
         }
 
         if url.is_some() {
-            return err("只支持一个 URL");
+            return err(MULTIPLE_URL_ERROR);
         }
         url = Some(token);
         i += 1;
@@ -1336,7 +1338,7 @@ fn apply_value(
         "--proto" | "--proto-redir" | "--proto-default" => validate_protocol_list(flag, value),
         "--url" => {
             if url.is_some() {
-                return err("只支持一个 URL");
+                return err(MULTIPLE_URL_ERROR);
             }
             *url = Some(value.to_string());
             Ok(())
