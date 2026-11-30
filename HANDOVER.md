@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-11-30 · v2.1.24 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-11-30 · v2.1.25 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -14,7 +14,7 @@ Jitter 是一个常驻本机的定时 HTTP 请求工具：粘 curl → 定时间
 早期那条 Bun/TypeScript 后端（根目录 `src/`、`bun.lock`、`tsconfig.json`、`ecosystem.config.cjs`）已**彻底删除**，
 Dockerfile / CI / 发布流水线都走 Rust 主线。不要把它捡回来。
 
-**当前版本号：v2.1.24**，包含 6.0.12 的稳定性闭环。v2.1.22、v2.1.23 标签的 Release 流水线先后暴露 Linux 测试编译门控与环境变量大小写夹具错误，均未产生 Release；v2.1.24 汇总修正 Linux、macOS 与 Windows 跨平台测试夹具（`libc::timeval`、`sysctlbyname`、holiday 数据库锁、content-storage 批量事务、代理 keep-alive 连接池夹具），五平台构建与资产核验均已通过：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>。上一版 v2.1.21：<https://github.com/wenzo001/jitter/releases/tag/v2.1.21>；上一版 v2.1.20：<https://github.com/wenzo001/jitter/releases/tag/v2.1.20>。
+**当前版本号：v2.1.25**，新增表单字段级 curl 校验错误：主请求、通知与前置检查会分别标红、就地显示原因并聚焦；字段被隐藏时错误回退到对话框顶部。多 URL 提示会明确说明未加引号空格、重复 curl，以及单引号 / `%20` 的正确写法：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>。上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>；上一版 v2.1.21：<https://github.com/wenzo001/jitter/releases/tag/v2.1.21>；上一版 v2.1.20：<https://github.com/wenzo001/jitter/releases/tag/v2.1.20>。
 发布走 `v*` 标签，标签打在哪一版 README 里就写哪一版。
 接手第一件事：跑一遍第五节的构建与测试，确认基线是绿的，再决定要不要提交。
 
@@ -345,6 +345,16 @@ cd D:/fwd/code/Jitter
 ---
 
 ## 六、本轮已经做完的事（可以直接接手）
+
+### 6.0.13 表单校验错误可感知（v2.1.25）
+
+- curl 多目标错误改为可执行提示：说明 URL 可能有未加引号空格或重复 curl，并给出单引号 / `%20` 写法；补有引号与编码 URL 的正向测试。
+- 任务保存解析错误返回稳定 `code=TASK_CURL_INVALID` 与 `field`，覆盖主请求 `curl`、通知 `notifyCurl`、前置检查 `condCurl`；旧客户端仍只读 `error` 文案。
+- 前端将错误写入对应字段：输入框标红、字段下显示原因、自动滚动聚焦；主请求不再误聚焦“试跑”按钮，Ant 隐藏测量 textarea 也不会被选中。
+- 保存请求期间切换模式或关闭通知/条件导致字段被隐藏时，错误回退到对话框顶部，并在下一帧滚动、聚焦 alert。
+- 验证：Rust workspace 全绿；前端 28 个文件共 210 项测试通过，`vue-tsc` 与 Vite production build 通过。真实浏览器点击验收因 Qoder 内置浏览器面板未打开而未完成。
+- 发布：提交 `1f88956cd6e3a54c7cac66553947df2eb4a4e57c`，annotated tag `v2.1.25`；流水线 <https://github.com/wenzo001/jitter/actions/runs/46353071585> 全绿，五平台构建成功。Release 非 draft、非 prerelease，发布时间 `2026-11-30T04:29:12Z`；10 个资产通过 sidecar SHA-256、ZIP 完整性与成员名校验，匿名 Range 请求均返回 HTTP 206。
+- Windows 包：`.tmp/release-v2.1.25/remote/jitter-windows-x64.zip`（3,752,846 字节），ZIP SHA-256 `39569f25dbbf5eb295a165d52db964e0e4d4ff8c1b7c6df7c5a1f3177112c1ab`；`jitter.exe` 8,962,048 字节，SHA-256 `9a61a8379becaf2e2ac253b235665315ff9272104b5acf70fa4245a553f4d250`。
 
 ### 6.0.12 稳定性闭环与最终隔离验收（v2.1.24）
 
