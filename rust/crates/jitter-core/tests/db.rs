@@ -288,6 +288,70 @@ fn next_run_update_rejects_a_stale_plan() {
 }
 
 #[test]
+fn missed_log_and_plan_update_commit_atomically() {
+    let dir = temp_dir();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = format!("{dir}\\app.db");
+    init_db(Some(&path)).expect("init");
+    create_task(&task_input("missed-atomic"), "t1", 1000).expect("create");
+    update_task_next_run("t1", Some(5000), 2000).expect("seed plan");
+    let missed = NewLogInput {
+        task_id: "t1".into(),
+        executed_at: 4000,
+        error: Some("错过计划时刻 5000（启动恢复）".into()),
+        kind: Some(LogKind::Missed),
+        run_source: Some("scheduled".into()),
+        ..Default::default()
+    };
+
+    assert!(record_missed_and_update_next_run_if("t1", Some(5000), Some(6000), 4000, &missed)
+        .expect("record missed"));
+    assert_eq!(get_task("t1").expect("read").expect("task").next_run_at, Some(6000));
+    let logs = list_logs("t1", 10, None).expect("logs");
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].kind, "missed");
+    cleanup(&path);
+    close_db();
+}
+
+#[test]
+fn missed_log_failure_rolls_back_the_plan_update() {
+    let dir = temp_dir();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = format!("{dir}\\app.db");
+    init_db(Some(&path)).expect("init");
+    create_task(&task_input("missed-rollback"), "t1", 1000).expect("create");
+    update_task_next_run("t1", Some(5000), 2000).expect("seed plan");
+    rusqlite::Connection::open(&path)
+        .expect("open")
+        .execute_batch(
+            "CREATE TRIGGER fail_missed_log BEFORE INSERT ON logs
+             WHEN NEW.kind = 'missed'
+             BEGIN SELECT RAISE(ABORT, 'fixture missed failure'); END;",
+        )
+        .expect("trigger");
+    let missed = NewLogInput {
+        task_id: "t1".into(),
+        executed_at: 4000,
+        error: Some("错过计划时刻 5000（启动恢复）".into()),
+        kind: Some(LogKind::Missed),
+        run_source: Some("scheduled".into()),
+        ..Default::default()
+    };
+
+    assert!(record_missed_and_update_next_run_if("t1", Some(5000), Some(6000), 4000, &missed)
+        .is_err());
+    assert_eq!(get_task("t1").expect("read").expect("task").next_run_at, Some(5000));
+    assert!(list_logs("t1", 10, None).expect("logs").is_empty());
+    cleanup(&path);
+    close_db();
+}
+
+#[test]
 fn delete_task_removes_all_related_rows() {
     let dir = temp_dir();
     let _db_guard = DB_LOCK

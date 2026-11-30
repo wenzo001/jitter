@@ -1338,6 +1338,32 @@ pub fn update_task_next_run_if(
     })
 }
 
+pub fn record_missed_and_update_next_run_if(
+    id: &str,
+    expected_next_run_at: Option<i64>,
+    next_run_at: Option<i64>,
+    now: i64,
+    missed: &NewLogInput,
+) -> Result<bool, DbError> {
+    with_db(|conn, _| {
+        let tx = conn.transaction()?;
+        let updated = tx.execute(
+            "UPDATE tasks SET next_run_at = ?1, updated_at = ?2
+             WHERE id = ?3 AND next_run_at IS ?4",
+            params![next_run_at, now, id, expected_next_run_at],
+        )?;
+        if updated == 0 {
+            return Ok(false);
+        }
+        let log_id = insert_log_row(&tx, missed)?;
+        if content_storage_settings(&tx)?.dual_write_enabled {
+            store_log_content(&tx, log_id, &log_content_of(missed))?;
+        }
+        tx.commit()?;
+        Ok(true)
+    })
+}
+
 /// 持久化暂停区间（`None` 清除）与下一次执行。
 pub fn set_task_pause(
     id: &str,

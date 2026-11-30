@@ -206,8 +206,8 @@ fn remove_runtime_file() {
 
 /// 唤醒已运行实例：读 runtime → 健康 + 完整身份核对 → activate，
 /// 只有没有任何页面 ack 时才回退 OS opener。绝不按默认端口猜测。
-fn open_existing_instance() {
-    runtime::handoff_to_existing_instance(open_url);
+fn open_existing_instance() -> bool {
+    runtime::handoff_to_existing_instance(open_url)
 }
 
 /// OS 层打开 URL（唯一的 opener 出口）。
@@ -232,12 +232,23 @@ fn open_url(url: &str) {
 }
 
 /// 第二实例的交接：handoff 走阻塞 HTTP，挪到 blocking 线程并给总预算。
-async fn handoff_to_existing_instance() {
-    let _ = tokio::time::timeout(
+async fn handoff_to_existing_instance() -> bool {
+    match tokio::time::timeout(
         Duration::from_millis(ACK_HANDOFF_BUDGET_MS),
         tokio::task::spawn_blocking(open_existing_instance),
     )
-    .await;
+    .await
+    {
+        Ok(Ok(handled)) => handled,
+        Ok(Err(error)) => {
+            tracing::warn!("已有实例交接任务异常：{error}");
+            false
+        }
+        Err(_) => {
+            tracing::warn!("已有实例交接超时（{ACK_HANDOFF_BUDGET_MS} ms）");
+            false
+        }
+    }
 }
 
 const ACK_HANDOFF_BUDGET_MS: u64 = 4_000;
@@ -271,6 +282,7 @@ fn acquire_single_instance() -> std::io::Result<bool> {
     let fresh = mutex_creation_succeeded(handle, last_error)?;
     let current_hit = !fresh;
     if runtime::mutex_indicates_existing(legacy_hit, current_hit) {
+        close_existing_mutex_handle(handle);
         return Ok(false);
     }
     // 句柄故意不关闭：互斥体要活到进程结束。
@@ -285,6 +297,19 @@ fn mutex_creation_succeeded(handle: isize, last_error: u32) -> std::io::Result<b
         Err(std::io::Error::last_os_error())
     } else {
         Ok(last_error != ERROR_ALREADY_EXISTS)
+    }
+}
+
+#[cfg(windows)]
+fn close_existing_mutex_handle(handle: isize) {
+    if handle != 0 {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        unsafe {
+            CloseHandle(handle);
+        }
     }
 }
 
@@ -315,6 +340,33 @@ where
         }
         tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
     }
+}
+
+async fn acquire_instance_with_handoff<F, Fut, H, HF>(
+    handoff_ms: u64,
+    mut acquire: F,
+    mut handoff: H,
+) -> std::io::Result<bool>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<bool>>,
+    H: FnMut() -> HF,
+    HF: std::future::Future<Output = bool>,
+{
+    if handoff_ms > 0 {
+        tracing::info!("升级交接：等待旧实例释放锁（最多 {handoff_ms} ms）");
+    }
+    if acquire_instance_with_retry(handoff_ms, &mut acquire).await? {
+        return Ok(true);
+    }
+    if handoff().await {
+        return Ok(false);
+    }
+    tracing::warn!("已有实例交接失败，重新尝试获取实例锁");
+    if handoff_ms > 0 && acquire_instance_with_retry(1_000, acquire).await? {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// 读取指定路径的配置文件。
@@ -426,11 +478,16 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
                 None => Ok(false),
             }
         };
-        match acquire_instance_with_retry(handoff_ms, || std::future::ready(acquire())).await {
+        match acquire_instance_with_handoff(
+            handoff_ms,
+            || std::future::ready(acquire()),
+            || handoff_to_existing_instance(),
+        )
+        .await
+        {
             Ok(true) => locked_file,
             Ok(false) => {
                 tracing::info!("检测到已有 Jitter 实例，激活它的界面后退出");
-                handoff_to_existing_instance().await;
                 std::process::exit(0);
             }
             Err(error) => {
@@ -442,15 +499,16 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
     };
     #[cfg(windows)]
     if !allow_multi {
-        match acquire_instance_with_retry(handoff_ms, || {
-            std::future::ready(acquire_single_instance())
-        })
+        match acquire_instance_with_handoff(
+            handoff_ms,
+            || std::future::ready(acquire_single_instance()),
+            || handoff_to_existing_instance(),
+        )
         .await
         {
             Ok(true) => {}
             Ok(false) => {
                 tracing::info!("检测到已有 Jitter 实例，激活它的界面后退出");
-                handoff_to_existing_instance().await;
                 std::process::exit(0);
             }
             Err(error) => {
@@ -588,6 +646,52 @@ mod tests {
         assert_eq!(attempts, 4, "等待预算耗尽后必须停止重试");
     }
 
+    #[tokio::test]
+    async fn failed_handoff_retries_the_instance_lock_before_giving_up() {
+        tokio::time::pause();
+        let mut attempts = 0;
+        let mut handoffs = 0;
+        let acquired = acquire_instance_with_handoff(
+            250,
+            || {
+                attempts += 1;
+                std::future::ready(Ok(attempts >= 5))
+            },
+            || {
+                handoffs += 1;
+                std::future::ready(false)
+            },
+        )
+        .await
+        .expect("acquire instance after failed handoff");
+        assert!(acquired, "旧实例退出后必须重新抢锁并继续启动");
+        assert_eq!(handoffs, 1, "只尝试一次已有实例交接");
+        assert_eq!(attempts, 5, "交接失败后必须再次获取实例锁");
+    }
+
+    #[tokio::test]
+    async fn ordinary_duplicate_start_does_not_retry_after_failed_handoff() {
+        tokio::time::pause();
+        let mut attempts = 0;
+        let mut handoffs = 0;
+        let acquired = acquire_instance_with_handoff(
+            0,
+            || {
+                attempts += 1;
+                std::future::ready(Ok(false))
+            },
+            || {
+                handoffs += 1;
+                std::future::ready(false)
+            },
+        )
+        .await
+        .expect("check instance");
+        assert!(!acquired);
+        assert_eq!(attempts, 1, "普通重复启动不得额外等待重试");
+        assert_eq!(handoffs, 1);
+    }
+
     #[cfg(windows)]
     #[test]
     fn mutex_creation_failure_is_an_error_not_an_acquired_lock() {
@@ -600,6 +704,44 @@ mod tests {
     fn an_existing_mutex_is_distinguished_from_a_new_mutex() {
         assert!(!mutex_creation_succeeded(1, 183).expect("existing mutex"));
         assert!(mutex_creation_succeeded(1, 0).expect("new mutex"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_existing_mutex_handle_is_closed_before_retry() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateMutexW(
+                attributes: *const std::ffi::c_void,
+                initial_owner: i32,
+                name: *const u16,
+            ) -> isize;
+            fn CloseHandle(handle: isize) -> i32;
+            fn GetLastError() -> u32;
+        }
+
+        let mut name: Vec<u16> = format!("Local\\JitterTestMutex-{}", std::process::id())
+            .encode_utf16()
+            .collect();
+        name.push(0);
+        let first = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        assert_ne!(first, 0);
+        let second = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        assert_ne!(second, 0);
+        assert_eq!(unsafe { GetLastError() }, 183);
+
+        close_existing_mutex_handle(second);
+        unsafe {
+            CloseHandle(first);
+        }
+
+        let third = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        assert_ne!(third, 0);
+        let last_error = unsafe { GetLastError() };
+        unsafe {
+            CloseHandle(third);
+        }
+        assert_ne!(last_error, 183, "已存在句柄必须关闭，否则 mutex 永远不会释放");
     }
 
     #[test]

@@ -181,7 +181,7 @@ pub async fn start() -> anyhow::Result<usize> {
     let mut recovered = 0usize;
     for task in tasks {
         if task.status == "active" {
-            schedule_new_task(&task.id).await;
+            schedule_recovered_task(&task.id).await;
             recovered += 1;
         }
     }
@@ -398,6 +398,73 @@ pub async fn schedule_new_task(task_id: &str) {
         Err(_) => return,
     };
     arm_timer_inner(task_id.to_string(), target, task.next_run_at, None).await;
+}
+
+async fn schedule_recovered_task(task_id: &str) {
+    if SWEEP_STOP.load(Ordering::SeqCst) {
+        return;
+    }
+    let read_id = task_id.to_string();
+    let Ok(Some(task)) =
+        jitter_core::db::blocking(move || jitter_core::db::get_task(&read_id)).await
+    else {
+        return;
+    };
+    if task.status != "active" {
+        return;
+    }
+    let Some(spec) = task_spec(&task) else {
+        return;
+    };
+    let pause = match (task.paused_from, task.paused_until) {
+        (Some(from), Some(until)) => Some(PauseInterval { from, until }),
+        _ => None,
+    };
+    let now = executor::now_ms();
+    let Ok(plan) =
+        schedule::plan_schedule_recovery(now, &spec, task.next_run_at, pause, &mut rand())
+    else {
+        return;
+    };
+    if let Some(missed) = plan.missed_planned_at {
+        let missed_log = NewLogInput {
+            task_id: task.id.clone(),
+            executed_at: now,
+            error: Some(format!("错过计划时刻 {missed}（启动恢复）")),
+            kind: Some(jitter_core::types::LogKind::Missed),
+            run_source: Some("scheduled".to_string()),
+            ..Default::default()
+        };
+        let generation = NEXT_TIMER_GENERATION.fetch_add(1, Ordering::SeqCst);
+        if !reserve_schedule_generation(&task.id, generation) {
+            return;
+        }
+        let missed_task_id = task.id.clone();
+        let recorded = jitter_core::db::blocking(move || {
+            jitter_core::db::record_missed_and_update_next_run_if(
+                &missed_task_id,
+                task.next_run_at,
+                Some(plan.target),
+                now,
+                &missed_log,
+            )
+        })
+        .await;
+        match recorded {
+            Ok(true) => {
+                arm_timer_inner_after_plan_commit(task.id.clone(), plan.target, generation).await;
+            }
+            Ok(false) => {
+                discard_reserved_schedule_generation(&task.id, generation);
+            }
+            Err(error) => {
+                discard_reserved_schedule_generation(&task.id, generation);
+                tracing::warn!("记录错过计划失败，保留原计划等待下次恢复: {error}");
+            }
+        }
+        return;
+    }
+    arm_timer_inner(task.id.clone(), plan.target, task.next_run_at, None).await;
 }
 
 /// 暂停结束时刻的定点恢复。
@@ -688,6 +755,10 @@ fn reserve_schedule_generation(task_id: &str, generation: u64) -> bool {
         .timers
         .get(task_id)
         .is_some_and(|timer| timer.generation > generation)
+        || guard
+            .schedule_generations
+            .get(task_id)
+            .is_some_and(|current| *current > generation)
     {
         return false;
     }
@@ -750,25 +821,67 @@ fn arm_timer_inner(
     expected_next_run_at: Option<i64>,
     expected_generation: Option<u64>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    arm_timer_inner_with_plan_update(
+        task_id,
+        target,
+        expected_next_run_at,
+        expected_generation,
+        true,
+        None,
+    )
+}
+
+fn arm_timer_inner_after_plan_commit(
+    task_id: String,
+    target: i64,
+    generation: u64,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    arm_timer_inner_with_plan_update(
+        task_id,
+        target,
+        None,
+        Some(generation),
+        false,
+        Some(generation),
+    )
+}
+
+fn arm_timer_inner_with_plan_update(
+    task_id: String,
+    target: i64,
+    expected_next_run_at: Option<i64>,
+    expected_generation: Option<u64>,
+    update_plan: bool,
+    reserved_generation: Option<u64>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     std::pin::Pin::from(Box::new(async move {
         if SWEEP_STOP.load(Ordering::SeqCst) {
+            if let Some(generation) = reserved_generation {
+                discard_reserved_schedule_generation(&task_id, generation);
+            }
             return;
         }
-        let generation = NEXT_TIMER_GENERATION.fetch_add(1, Ordering::SeqCst);
-        if expected_generation.is_none() && !reserve_schedule_generation(&task_id, generation) {
+        let generation = reserved_generation
+            .unwrap_or_else(|| NEXT_TIMER_GENERATION.fetch_add(1, Ordering::SeqCst));
+        if reserved_generation.is_none()
+            && expected_generation.is_none()
+            && !reserve_schedule_generation(&task_id, generation)
+        {
             return;
         }
         let update_id = task_id.clone();
         let timer_task_id = task_id.clone();
         let updated = jitter_core::db::blocking(move || {
-            let updated = jitter_core::db::update_task_next_run_if(
-                &update_id,
-                expected_next_run_at,
-                Some(target),
-                executor::now_ms(),
-            )?;
-            if !updated {
-                return Ok(false);
+            if update_plan {
+                let updated = jitter_core::db::update_task_next_run_if(
+                    &update_id,
+                    expected_next_run_at,
+                    Some(target),
+                    executor::now_ms(),
+                )?;
+                if !updated {
+                    return Ok(false);
+                }
             }
             // 提交与登记必须同处一个不可被外层 future 取消撤回的阻塞任务。
             let delay = (target - executor::now_ms()).max(0) as u64;
@@ -987,9 +1100,40 @@ async fn sweep_once() {
                         run_source: Some("scheduled".to_string()),
                         ..Default::default()
                     };
-                    let _ =
-                        jitter_core::db::blocking(move || jitter_core::db::insert_log(&missed_log))
+                    let generation = NEXT_TIMER_GENERATION.fetch_add(1, Ordering::SeqCst);
+                    if !reserve_schedule_generation(&task.id, generation) {
+                        continue;
+                    }
+                    let missed_task_id = task.id.clone();
+                    let recorded = jitter_core::db::blocking(move || {
+                        jitter_core::db::record_missed_and_update_next_run_if(
+                            &missed_task_id,
+                            task.next_run_at,
+                            Some(plan.target),
+                            now,
+                            &missed_log,
+                        )
+                    })
+                    .await;
+                    match recorded {
+                        Ok(true) => {
+                            arm_timer_inner_after_plan_commit(
+                                task.id.clone(),
+                                plan.target,
+                                generation,
+                            )
                             .await;
+                        }
+                        Ok(false) => {
+                            discard_reserved_schedule_generation(&task.id, generation);
+                        }
+                        Err(error) => {
+                            discard_reserved_schedule_generation(&task.id, generation);
+                            tracing::warn!("记录错过计划失败，保留原计划等待下次恢复: {error}");
+                            continue;
+                        }
+                    }
+                    continue;
                 }
                 arm_timer_inner(task.id.clone(), plan.target, task.next_run_at, None).await;
             }
@@ -1092,6 +1236,79 @@ mod tests {
         jitter_core::db::close_db();
         jitter_core::config::set_active_config(jitter_core::config::AppConfig::default());
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_keeps_a_future_plan() {
+        let _serial = crate::api::tests::TEST_CONFIG_LOCK.lock().await;
+        stop().await;
+        SWEEP_STOP.store(false, Ordering::SeqCst);
+        let (path, id) = init_interval_task("recovery-future", 60);
+        let future = executor::now_ms() + 30_000;
+        jitter_core::db::update_task_next_run(&id, Some(future), executor::now_ms())
+            .expect("set future plan");
+
+        schedule_recovered_task(&id).await;
+
+        let task = jitter_core::db::get_task(&id).expect("read task").expect("task");
+        assert_eq!(task.next_run_at, Some(future), "启动恢复不得重排未来计划");
+        cleanup_interval_task(&path);
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_records_a_missed_plan_without_catching_up() {
+        let _serial = crate::api::tests::TEST_CONFIG_LOCK.lock().await;
+        stop().await;
+        SWEEP_STOP.store(false, Ordering::SeqCst);
+        let (path, id) = init_interval_task("recovery-missed", 60);
+        let now = executor::now_ms();
+        let stale = now - 3_600_000;
+        jitter_core::db::update_task_next_run(&id, Some(stale), now).expect("set stale plan");
+
+        schedule_recovered_task(&id).await;
+
+        let logs = jitter_core::db::list_logs(&id, 10, None).expect("list logs");
+        assert_eq!(logs.len(), 1, "错过的计划只写一条 missed 日志");
+        assert_eq!(logs[0].kind, "missed");
+        assert!(logs[0].error.as_deref().unwrap_or_default().contains("启动恢复"));
+        assert!(logs[0].request_url.is_none(), "missed 日志不得伪装成真实请求");
+        let task = jitter_core::db::get_task(&id).expect("read task").expect("task");
+        assert!(task.next_run_at.is_some_and(|target| target > now), "错过之后只安排下一次");
+        cleanup_interval_task(&path);
+    }
+
+    #[tokio::test]
+    async fn older_reserve_cannot_overwrite_a_newer_pending_reservation() {
+        let _serial = crate::api::tests::TEST_CONFIG_LOCK.lock().await;
+        stop().await;
+        SWEEP_STOP.store(false, Ordering::SeqCst);
+        let id = test_id("pending-reservation");
+        let older = NEXT_TIMER_GENERATION.fetch_add(1, Ordering::SeqCst);
+        let newer = NEXT_TIMER_GENERATION.fetch_add(1, Ordering::SeqCst);
+
+        assert!(reserve_schedule_generation(&id, newer));
+        assert!(!reserve_schedule_generation(&id, older));
+        assert_eq!(state().lock().expect("state").schedule_generations.get(&id), Some(&newer));
+        discard_reserved_schedule_generation(&id, newer);
+    }
+
+    #[tokio::test]
+    async fn committed_plan_cannot_install_over_a_newer_pending_reservation() {
+        let _serial = crate::api::tests::TEST_CONFIG_LOCK.lock().await;
+        stop().await;
+        SWEEP_STOP.store(false, Ordering::SeqCst);
+        let id = test_id("committed-plan-race");
+        let older = NEXT_TIMER_GENERATION.fetch_add(1, Ordering::SeqCst);
+        let newer = NEXT_TIMER_GENERATION.fetch_add(1, Ordering::SeqCst);
+        assert!(reserve_schedule_generation(&id, newer));
+
+        arm_timer_inner_after_plan_commit(id.clone(), executor::now_ms() + 30_000, older).await;
+
+        let guard = state().lock().expect("state");
+        assert!(!guard.timers.contains_key(&id), "旧计划不得覆盖较新的未安装预留");
+        assert_eq!(guard.schedule_generations.get(&id), Some(&newer));
+        drop(guard);
+        discard_reserved_schedule_generation(&id, newer);
     }
 
     #[tokio::test]

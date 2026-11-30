@@ -2383,16 +2383,23 @@ async fn update_apply(AxumJson(body): AxumJson<UpdateApplyBody>) -> Response {
         body,
         || updater::check_for_update(),
         |info| async move { updater::apply_update(&info).await },
+        || crate::quit_token().cancel(),
     )
     .await
 }
 
-async fn update_apply_using<C, CF, A, AF>(body: UpdateApplyBody, check: C, apply: A) -> Response
+async fn update_apply_using<C, CF, A, AF, S>(
+    body: UpdateApplyBody,
+    check: C,
+    apply: A,
+    shutdown: S,
+) -> Response
 where
     C: FnOnce() -> CF,
     CF: std::future::Future<Output = updater::UpdateInfo>,
     A: FnOnce(updater::UpdateInfo) -> AF + Send + 'static,
     AF: std::future::Future<Output = (bool, String)> + Send + 'static,
+    S: FnOnce() + Send + 'static,
 {
     if body.confirm != Some(true) {
         return AxumJson(json!({ "ok": false, "message": "需要确认后才能升级" })).into_response();
@@ -2402,9 +2409,10 @@ where
     let result = tokio::spawn(async move {
         let (ok, message) = apply(info).await;
         if ok {
-            tokio::spawn(async {
+            tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                std::process::exit(0);
+                tracing::info!("升级完成，开始优雅关停");
+                shutdown();
             });
         }
         (ok, message)
@@ -2904,6 +2912,39 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn successful_update_uses_the_graceful_shutdown_path() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let response = update_apply_using(
+            UpdateApplyBody {
+                confirm: Some(true),
+            },
+            || {
+                std::future::ready(updater::UpdateInfo {
+                    current: "1.0.0".into(),
+                    latest: Some("1.1.0".into()),
+                    available: true,
+                    notes: None,
+                    url: None,
+                    published_at: None,
+                    asset: None,
+                    error: None,
+                })
+            },
+            |_| async { (true, "升级完成，正在重启…".into()) },
+            move || {
+                let _ = shutdown_tx.send(());
+            },
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        tokio::time::timeout(std::time::Duration::from_secs(2), shutdown_rx)
+            .await
+            .expect("升级成功后必须触发关停")
+            .expect("关停通知");
+    }
+
+    #[tokio::test]
     async fn cancelling_update_request_does_not_cancel_a_started_installation() {
         use std::time::Duration;
 
@@ -2932,6 +2973,7 @@ pub(crate) mod tests {
                 let _ = finished_tx.send(());
                 (false, "fixture complete".into())
             },
+            || {},
         ));
         tokio::time::timeout(Duration::from_secs(2), started_rx)
             .await

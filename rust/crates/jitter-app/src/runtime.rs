@@ -760,26 +760,46 @@ pub fn activate_existing_instance_blocking(
     }
 }
 
+fn handle_activate_outcome(outcome: ActivateOutcome, os_open: impl FnOnce(&str)) -> bool {
+    match outcome {
+        ActivateOutcome::Activated => true,
+        ActivateOutcome::OpenerNeeded(url) => {
+            os_open(&url);
+            true
+        }
+        ActivateOutcome::Mismatch(_) => {
+            tracing::warn!("已有实例身份不符，交接未完成");
+            false
+        }
+        ActivateOutcome::Unhealthy => {
+            tracing::warn!("已有实例健康检查失败，交接未完成");
+            false
+        }
+        ActivateOutcome::NoRecord => {
+            tracing::warn!("已有实例交接失败：runtime 文件缺失");
+            false
+        }
+    }
+}
+
 /// 第二实例 / 托盘的统一交接入口：读 runtime → 核对 → 激活 → 必要时 OS opener。
 /// `os_open` 是唯一的副作用出口，由调用方提供（保持本模块可测）。
-pub fn handoff_to_existing_instance(os_open: impl FnOnce(&str)) {
+pub fn handoff_to_existing_instance(os_open: impl FnOnce(&str)) -> bool {
     match read_runtime_file() {
         ParsedRuntime::V2(record) => {
-            match activate_existing_instance_blocking(Some(&record), ACK_BUDGET_MS) {
-                ActivateOutcome::Activated => {}
-                ActivateOutcome::OpenerNeeded(url) | ActivateOutcome::Mismatch(url) => {
-                    os_open(&url)
-                }
-                ActivateOutcome::Unhealthy => {
-                    tracing::warn!("已有实例健康检查失败，安静退出（不做端口猜测）")
-                }
-                ActivateOutcome::NoRecord => {}
-            }
+            handle_activate_outcome(
+                activate_existing_instance_blocking(Some(&record), ACK_BUDGET_MS),
+                os_open,
+            )
         }
         // v1：可读但不可激活 —— 只按文件里的实际端口开页。
-        ParsedRuntime::V1 { port, .. } => os_open(&format!("http://127.0.0.1:{port}")),
+        ParsedRuntime::V1 { port, .. } => {
+            os_open(&format!("http://127.0.0.1:{port}"));
+            true
+        }
         ParsedRuntime::Unreadable => {
-            tracing::warn!("runtime 文件缺失或不可读，放弃激活且不猜测端口")
+            tracing::warn!("已有实例交接失败：runtime 文件不可读");
+            false
         }
     }
 }
@@ -1515,6 +1535,28 @@ mod tests {
             db_path: String::new(),
             lock_id: String::new(),
         }
+    }
+
+    #[test]
+    fn identity_mismatch_is_not_a_successful_handoff() {
+        let mut opened = false;
+        let handled = handle_activate_outcome(
+            ActivateOutcome::Mismatch("http://127.0.0.1:3000".into()),
+            |_| opened = true,
+        );
+        assert!(!handled, "身份不符必须进入重新抢锁路径");
+        assert!(!opened, "身份不符不得打开可能属于其他服务的 URL");
+    }
+
+    #[test]
+    fn verified_opener_fallback_is_a_successful_handoff() {
+        let mut opened = None;
+        let handled = handle_activate_outcome(
+            ActivateOutcome::OpenerNeeded("http://127.0.0.1:3000".into()),
+            |url| opened = Some(url.to_string()),
+        );
+        assert!(handled);
+        assert_eq!(opened.as_deref(), Some("http://127.0.0.1:3000"));
     }
 
     #[test]
