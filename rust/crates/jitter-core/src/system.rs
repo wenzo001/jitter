@@ -102,7 +102,7 @@ pub fn os_boot_id() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         use std::ffi::c_void;
-        let mut name = b"kern.boottime\0";
+        let mut name: [u8; 14] = *b"kern.boottime\0";
         let mut value: libc::timeval = unsafe { std::mem::zeroed() };
         let mut size = std::mem::size_of::<libc::timeval>();
         let result = unsafe {
