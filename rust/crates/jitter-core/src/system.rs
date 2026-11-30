@@ -108,7 +108,7 @@ pub fn os_boot_id() -> Option<String> {
         let result = unsafe {
             libc::sysctlbyname(
                 name.as_mut_ptr().cast(),
-                (&mut value as *mut timeval).cast::<c_void>(),
+                (&mut value as *mut libc::timeval).cast::<c_void>(),
                 &mut size,
                 std::ptr::null_mut(),
                 0,
