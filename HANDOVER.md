@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-11-30 · v2.1.25 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-11-30 · v2.1.26 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -14,7 +14,7 @@ Jitter 是一个常驻本机的定时 HTTP 请求工具：粘 curl → 定时间
 早期那条 Bun/TypeScript 后端（根目录 `src/`、`bun.lock`、`tsconfig.json`、`ecosystem.config.cjs`）已**彻底删除**，
 Dockerfile / CI / 发布流水线都走 Rust 主线。不要把它捡回来。
 
-**当前版本号：v2.1.25**，新增表单字段级 curl 校验错误：主请求、通知与前置检查会分别标红、就地显示原因并聚焦；字段被隐藏时错误回退到对话框顶部。多 URL 提示会明确说明未加引号空格、重复 curl，以及单引号 / `%20` 的正确写法：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>。上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>；上一版 v2.1.21：<https://github.com/wenzo001/jitter/releases/tag/v2.1.21>；上一版 v2.1.20：<https://github.com/wenzo001/jitter/releases/tag/v2.1.20>。
+**当前版本号：v2.1.26**，修复 Windows 升级/重启后新进程无法取得单实例锁的问题；升级改为优雅关停，启动恢复保留数据库中的 `next_run_at`，错过任务只记日志不补跑：<https://github.com/wenzo001/jitter/releases/tag/v2.1.26>。上一版 v2.1.25：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>；上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>；上一版 v2.1.21：<https://github.com/wenzo001/jitter/releases/tag/v2.1.21>；上一版 v2.1.20：<https://github.com/wenzo001/jitter/releases/tag/v2.1.20>。
 发布走 `v*` 标签，标签打在哪一版 README 里就写哪一版。
 接手第一件事：跑一遍第五节的构建与测试，确认基线是绿的，再决定要不要提交。
 
@@ -345,6 +345,18 @@ cd D:/fwd/code/Jitter
 ---
 
 ## 六、本轮已经做完的事（可以直接接手）
+
+### 6.0.14 升级交接与启动恢复（v2.1.26）
+
+- 修复 Windows 单实例 mutex 句柄泄漏：`CreateMutexW` 返回“已存在”句柄时立即 `CloseHandle`，旧进程退出后新进程可以重新抢锁；真实 Win32 回归测试验证句柄释放。
+- 升级成功不再直接 `process::exit`，改为 300ms 后触发 `quit_token`，走现有优雅关停：停止调度、取消并等待在途任务、写日志、关闭 SSE、删除 runtime、释放锁。
+- 新进程记录锁等待与交接失败原因；已有实例健康检查失败、runtime 缺失/不可读或身份不符时，重新尝试获取实例锁，不再把身份不符当成交接成功。
+- 启动恢复改用 `plan_schedule_recovery`：未来 `next_run_at` 原样保留；容差内到点执行；超过容差写 missed 日志并安排下一次，不补跑。
+- missed 日志与计划推进在同一事务中提交，日志失败会回滚计划更新；启动恢复/sweep 在事务前预留 generation，较新的未安装计划不会被旧 committed plan 覆盖。
+- 验证：Rust workspace 全绿；前端 28 个文件共 210 项测试、`vue-tsc` 与 Vite production build 通过。隔离实测 v2.1.25 → v2.1.26 自动升级成功，新进程约 0.4 秒就绪，任务的未来 `next_run_at` 原样保留。
+- 发布：提交 `90f136a0347994870110c97b4ba485fb1d3692d2`，annotated tag `v2.1.26`；流水线 <https://github.com/wenzo001/jitter/actions/runs/46374124809> 全绿，五平台构建成功。Release 非 draft、非 prerelease，发布时间 `2026-11-30T07:34:06Z`；10 个资产通过 sidecar SHA-256、ZIP 完整性与成员名校验，匿名 Range 请求均返回 HTTP 206。
+- Windows 包：`.tmp/release-v2.1.26/remote/jitter-windows-x64.zip`（3,763,375 字节），ZIP SHA-256 `54b2755baf99d125bb4c30aaf336dd84e735d520a4de974aa0ed66f805bf6684`；`jitter.exe` 8,990,208 字节，SHA-256 `bae68d0483cd661bccc6c9f35e5c521286b8376cd809e4d69fb57945e4acc2b5`。
+- 生产实例未在本次修复中重启或升级；上述升级复现全部使用 `.tmp` 隔离副本。
 
 ### 6.0.13 表单校验错误可感知（v2.1.25）
 
