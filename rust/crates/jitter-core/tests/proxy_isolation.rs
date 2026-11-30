@@ -107,21 +107,18 @@ async fn spawn_idle_pool_probe(
     let listener = TcpListener::bind("127.0.0.2:0").await.unwrap();
     // A dedicated origin and owned handlers keep cached sockets from crossing fixtures.
     let url = format!("http://127.0.0.2:{}", listener.local_addr().unwrap().port());
+    let barrier = Arc::new(Barrier::new(connections));
     let task = tokio::spawn(async move {
-        let mut sockets = Vec::with_capacity(connections);
+        let mut handlers = JoinSet::new();
         for _ in 0..connections {
             let (socket, _) = listener.accept().await.unwrap();
             accepts.fetch_add(1, Ordering::SeqCst);
-            sockets.push(socket);
-        }
-
-        let mut handlers = JoinSet::new();
-        for socket in sockets {
             let requests = requests.clone();
             let responded = responded.clone();
             let closed = closed.clone();
+            let barrier = barrier.clone();
             handlers.spawn(async move {
-                let _ = serve_idle_pool_probe(socket, requests, responded, closed).await;
+                let _ = serve_idle_pool_probe(socket, barrier, requests, responded, closed).await;
             });
         }
         while handlers.join_next().await.is_some() {}
@@ -168,26 +165,24 @@ async fn spawn_concurrent_barrier_server(
 
 async fn serve_idle_pool_probe(
     mut socket: TcpStream,
+    barrier: Arc<Barrier>,
     requests: Arc<AtomicUsize>,
     responded: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
 ) -> std::io::Result<()> {
-    if read_headers(&mut socket).await.is_none() {
-        return Ok(());
-    }
-    requests.fetch_add(1, Ordering::SeqCst);
-    write_response(&mut socket, "200 OK", "", "direct", true).await?;
-    responded.fetch_add(1, Ordering::SeqCst);
-    let mut buffer = [0_u8; 1];
+    let mut first_request = true;
     loop {
-        match socket.read(&mut buffer).await {
-            Ok(0) => {
-                closed.fetch_add(1, Ordering::SeqCst);
-                return Ok(());
-            }
-            Ok(_) => {}
-            Err(_) => return Ok(()),
+        if read_headers(&mut socket).await.is_none() {
+            closed.fetch_add(1, Ordering::SeqCst);
+            return Ok(());
         }
+        requests.fetch_add(1, Ordering::SeqCst);
+        if first_request {
+            barrier.wait().await;
+            first_request = false;
+        }
+        write_response(&mut socket, "200 OK", "", "direct", true).await?;
+        responded.fetch_add(1, Ordering::SeqCst);
     }
 }
 
