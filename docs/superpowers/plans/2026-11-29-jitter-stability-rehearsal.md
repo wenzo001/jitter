@@ -1,6 +1,6 @@
 # Jitter 稳定性改造实施计划
 
-> **状态：** 2026-11-29 实施、独立复审与最终二进制隔离验收完成；已授权创建本地提交并打包，不推送、不打 tag、不发 Release。Windows 原生托盘鼠标操作、真实 OS 重启/登录、电池供电与 Degraded 真机路径仍未验证。
+> **状态：** 2026-11-30 已发布 v2.1.24；发布流水线五平台全绿，10 个 Release 资产已通过 SHA-256、ZIP 成员与匿名下载核验。Windows 原生托盘鼠标操作、真实 OS 重启/登录、电池供电与 Degraded 真机路径仍未验证。
 >
 > **目标：** 在不改变现有生产任务语义、生产数据与生产路径的前提下，降低 100 个定时任务同时触发时的资源峰值，关闭托盘、自启、防休眠、runtime、存储与前端状态闭环，并保持查询与写入性能不回归。
 
@@ -36,7 +36,7 @@
 - 迁移期 `SCHEMA_VERSION` 保持 1，使用独立迁移账本；旧版必须能打开升级后的库。
 - 新表与列只做加法；回填分批提交；任何一步失败都保留旧列可读路径。
 - 每个行为先写失败测试并确认红在目标判据上，再实现；测试必须能由对应变异证明不是恒真。
-- 用户已授权最终审查通过后创建本地提交并打包；仍不推送、不打 tag、不发 Release。
+- 用户已授权最终审查通过后创建本地提交并打包，随后明确授权提交发版；已推送 `main` 与 annotated tag `v2.1.24` 并完成 Release。
 
 ## 验证环境
 
@@ -337,9 +337,9 @@ pwsh -NoProfile -File scripts/dev-instance.ps1 -Port 3117 -DbPath 'D:\fwd\code\J
 - [x] 输出完成报告：已证事实、未证平台项、性能前后读数、数据库完整性、剩余欠账。
 - [x] 用户已授权审查通过后创建本地提交并打包；随后明确授权提交发版，版本提升为 v2.1.24 后推送 `main` 与 `v2.1.24` 标签。
 
-## 最终验收记录（2026-11-29）
+## 最终验收与发布记录（2026-11-29 至 2026-11-30）
 
-- 代码基线：`main` @ `14419f8ce2bb623840cf758eecd846f63fce9811`；本轮改动先按授权创建本地提交 `ff1c194` 并打包，随后用户明确授权发版，版本提升为 v2.1.24 后推送 `main` 与 `v2.1.24` 标签。
+- 代码基线：`main` @ `14419f8ce2bb623840cf758eecd846f63fce9811`；本轮改动先按授权创建本地提交 `ff1c194` 并打包，随后用户明确授权发版，版本提升为 v2.1.24 后推送 `main` 与 `v2.1.24` 标签。跨平台 CI 修复后的最终发布提交为 `e352e7052bcbbf9857321a35f088b7962ac84eda`。
 - 全量 Rust：`cargo test --workspace -- --test-threads=1`，17 个测试目标共 531 项通过，0 失败。
 - 前端：Vitest 28 个文件、205 项通过；`vue-tsc --noEmit` 通过；Vite 生产构建通过。构建仅保留既有 chunk 大小提示。
 - 最终 release：`cargo build --release -p jitter-app --target x86_64-pc-windows-msvc --jobs 1` 通过。
@@ -349,7 +349,8 @@ pwsh -NoProfile -File scripts/dev-instance.ps1 -Port 3117 -DbPath 'D:\fwd\code\J
 - Windows boot ID 最终实现：查询 System 事件通道最新 Event ID 6005，以 EventRecordID + SystemTime 组成身份；查询失败返回 None 并跳过启动任务，避免误判同 boot 重复执行。上述应用重启验收走通真实 Windows EventLog 路径，但不等同于真实 OS 重启/登录验收。
 - 标签复用：Playwright 双标签验证一次激活只 focus 一个标签，后端返回 `activated=true`、`openerAllowed=false`。
 - 防休眠：真实 Windows 交流供电路径完成 Desired→Active→Desired 转换；自启开发项创建/删除与实例隔离变量均已核对。
-- 最终包：`.tmp/release-v2.1.24/jitter-windows-x64.zip`，3,651,315 字节，ZIP SHA-256 `e6f9e3a3ccf0d5230e59a4b71f19e83354b63432d640fbf8bfaa4c6ab42ed7cb`；二进制 8,992,768 字节，SHA-256 `18d3ba3274f4cdf4f89958118dc816fef812b6869c1535b21f340caea59e32c2`。ZIP 仅含 `jitter.exe`，解压哈希一致，sidecar 校验通过。
+- 最终包：`.tmp/release-v2.1.24/jitter-windows-x64.zip`，3,650,243 字节，ZIP SHA-256 `e01216db516af35024bc1bdd77c10c0725e1897101c758042fe1232d4a0acdb9`；二进制 8,993,280 字节，SHA-256 `20ee4e34608bcb5804057f26cb4425f9b16eb9e90963702e4154bda6eb24cfc1`。ZIP 仅含 `jitter.exe`，解压哈希一致，sidecar 校验通过。
+- 发布：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24> 已非 draft、非 prerelease 发布；流水线 <https://github.com/wenzo001/jitter/actions/runs/46332737365> 全绿。5 个 ZIP 与 5 个 `.sha256` 全部通过 SHA-256、ZIP 完整性、成员名与匿名 Range 下载核验（HTTP 206）。ZIP 成员分别为 Windows `jitter.exe`、macOS/Linux `jitter`。
 - 未验证：Windows 原生托盘右键/双击鼠标事件（避免误触生产实例）、真实 OS 重启/登录、电池供电与 Degraded 真机路径、macOS/Linux 真机行为。
 - 剩余欠账：旧正文列尚未退役，因此本轮建立去重结构与迁移/GC，但不会立即带来物理存储下降；legacy-column 清理与压缩留待后续版本。`NO_PROXY` 首跳直连后重定向到代理的幂等请求回退欠账仍保留。
 

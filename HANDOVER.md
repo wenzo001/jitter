@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-11-29 · v2.1.24 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-11-30 · v2.1.24 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -14,7 +14,7 @@ Jitter 是一个常驻本机的定时 HTTP 请求工具：粘 curl → 定时间
 早期那条 Bun/TypeScript 后端（根目录 `src/`、`bun.lock`、`tsconfig.json`、`ecosystem.config.cjs`）已**彻底删除**，
 Dockerfile / CI / 发布流水线都走 Rust 主线。不要把它捡回来。
 
-**当前版本号：v2.1.24**，包含 6.0.12 的稳定性闭环。v2.1.22、v2.1.23 标签的 Release 流水线先后暴露 Linux 测试编译门控与环境变量大小写夹具错误，均未产生 Release；v2.1.24 修正这两个跨平台测试问题。上一版 v2.1.21：<https://github.com/wenzo001/jitter/releases/tag/v2.1.21>；上一版 v2.1.20：<https://github.com/wenzo001/jitter/releases/tag/v2.1.20>。
+**当前版本号：v2.1.24**，包含 6.0.12 的稳定性闭环。v2.1.22、v2.1.23 标签的 Release 流水线先后暴露 Linux 测试编译门控与环境变量大小写夹具错误，均未产生 Release；v2.1.24 汇总修正 Linux、macOS 与 Windows 跨平台测试夹具（`libc::timeval`、`sysctlbyname`、holiday 数据库锁、content-storage 批量事务、代理 keep-alive 连接池夹具），五平台构建与资产核验均已通过：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>。上一版 v2.1.21：<https://github.com/wenzo001/jitter/releases/tag/v2.1.21>；上一版 v2.1.20：<https://github.com/wenzo001/jitter/releases/tag/v2.1.20>。
 发布走 `v*` 标签，标签打在哪一版 README 里就写哪一版。
 接手第一件事：跑一遍第五节的构建与测试，确认基线是绿的，再决定要不要提交。
 
@@ -357,7 +357,7 @@ cd D:/fwd/code/Jitter
 - 审查修复：运行日志列表、分块读取和诊断健康检查使用轮次号丢弃迟到响应；刷新同一运行日志文件也会作废旧分块；页面隐藏时暂停健康轮询、恢复可见后补一轮，停止时清理监听器。独立复审确认以上三项修复无新增阻断问题。
 - 最终工作树验证：Rust 17 个测试目标共 531 项、前端 28 个文件共 205 项全绿；类型检查、前端生产构建、Windows release 构建均通过。最终二进制 100 任务验收同时确认 request version 1 份、body blob 2 份、100 条内容状态完整、SQLite `integrity_check=ok`；启动任务两次应用重启后日志始终为 1，`quick_check=ok`。
 - 最终包：`.tmp/release-v2.1.24/jitter-windows-x64.zip`（3,650,243 字节），ZIP SHA-256 `e01216db516af35024bc1bdd77c10c0725e1897101c758042fe1232d4a0acdb9`；`jitter.exe` 8,993,280 字节，SHA-256 `20ee4e34608bcb5804057f26cb4425f9b16eb9e90963702e4154bda6eb24cfc1`。ZIP 仅含 `jitter.exe`，解压后哈希与 release 二进制一致，sidecar 校验通过。
-- 发布状态：v2.1.24 已获授权提交、推送并通过 `v*` 标签流水线发布；Release 构建结果与五平台资产核验将在发布完成后补记。
+- 发布状态：v2.1.24 已发布，发布提交 `e352e7052bcbbf9857321a35f088b7962ac84eda`，Release 非 draft、非 prerelease，发布时间 `2026-11-30T01:08:57Z`。发布流水线 <https://github.com/wenzo001/jitter/actions/runs/46332737365> 全绿，Windows x64、macOS arm64/x64、Linux x64/arm64 五平台构建成功。Release 共 10 个资产（5 个 ZIP + 5 个 `.sha256`），全部通过 sidecar SHA-256、ZIP 完整性与成员名校验；匿名 Range 请求均返回 HTTP 206。
 - 未验证：Windows 原生托盘鼠标操作、真实 OS 重启/登录、电池供电与 Degraded 真机路径、macOS/Linux 真机行为。
 
 ### 6.0.11 阶段 8：日志内容寻址迁移（未发布）
