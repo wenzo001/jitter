@@ -948,9 +948,10 @@ fn content_reads_do_not_degrade_list_and_detail_queries() {
         // 迁移前基线：手建旧库 + 直插旧列。
         seed_legacy(&path, &[]);
         {
-            let conn = rusqlite::Connection::open(&path).expect("open seed");
+            let mut conn = rusqlite::Connection::open(&path).expect("open seed");
+            let tx = conn.transaction().expect("seed transaction");
             for i in 0..count as i64 {
-                conn.execute(
+                tx.execute(
                     "INSERT INTO logs (task_id, executed_at, request_url, request_method,
                         request_headers, request_body, response_status, response_headers,
                         response_body, duration_ms, error, kind, matched)
@@ -960,6 +961,7 @@ fn content_reads_do_not_degrade_list_and_detail_queries() {
                 )
                 .expect("seed perf log");
             }
+            tx.commit().expect("commit seed transaction");
         }
         init_db(Some(&path)).expect("upgrade perf db");
         content_dual_write_enable(true).expect("enable");
