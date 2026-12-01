@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-11-30 · v2.1.26 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-12-01 · v2.1.27 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -14,7 +14,7 @@ Jitter 是一个常驻本机的定时 HTTP 请求工具：粘 curl → 定时间
 早期那条 Bun/TypeScript 后端（根目录 `src/`、`bun.lock`、`tsconfig.json`、`ecosystem.config.cjs`）已**彻底删除**，
 Dockerfile / CI / 发布流水线都走 Rust 主线。不要把它捡回来。
 
-**当前版本号：v2.1.26**，修复 Windows 升级/重启后新进程无法取得单实例锁的问题；升级改为优雅关停，启动恢复保留数据库中的 `next_run_at`，错过任务只记日志不补跑：<https://github.com/wenzo001/jitter/releases/tag/v2.1.26>。上一版 v2.1.25：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>；上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>；上一版 v2.1.21：<https://github.com/wenzo001/jitter/releases/tag/v2.1.21>；上一版 v2.1.20：<https://github.com/wenzo001/jitter/releases/tag/v2.1.20>。
+**当前版本号：v2.1.27**，日志面板支持按分钟级时间范围检索：与结果筛选取交集，绕过 300 条上限与保留窗口，按页加载到全部匹配：<https://github.com/wenzo001/jitter/releases/tag/v2.1.27>。上一版 v2.1.26：<https://github.com/wenzo001/jitter/releases/tag/v2.1.26>；上一版 v2.1.25：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>；上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>；上一版 v2.1.21：<https://github.com/wenzo001/jitter/releases/tag/v2.1.21>。
 发布走 `v*` 标签，标签打在哪一版 README 里就写哪一版。
 接手第一件事：跑一遍第五节的构建与测试，确认基线是绿的，再决定要不要提交。
 
@@ -345,6 +345,16 @@ cd D:/fwd/code/Jitter
 ---
 
 ## 六、本轮已经做完的事（可以直接接手）
+
+### 6.0.15 日志时间范围检索（v2.1.27）
+
+- 日志面板新增分钟级时间范围选择（Ant Design RangePicker，`YYYY-MM-DD HH:mm`，`show-time` 只到分钟），与「结果筛选」取交集；下方显示当前范围摘要，选中后出现「清除时间范围」，清空回落到默认检索。中英文案同步补齐（`logs.range*`、`logs.loadMoreMatches`、`logs.allMatchesLoaded`）。
+- 时间范围查询**绕过 300 条上限与保留窗口**：`from`/`to` 以毫秒时间戳下发，后端向下取整到分钟；`to` 转成开区间（`executed_at < to + 60s`），只填一端也成立。参数非数字、负数、`to + 60s` 溢出 i64、`from > to` 均返回 400 且文案指明是哪个参数。
+- 时间范围检索**按页加载**（单页 500 条，`db::list_log_summaries_between` / `count_log_summaries_between`），前端点「加载更多」可一直取到全部匹配，「已显示加载数 / 匹配总数」实时可见；`matched_total` 只在首页回报。普通结果筛选维持原口径（5000 条一次取全），默认仍为 300 条。
+- 新增索引 `idx_logs_notify_parent (kind, parent_log_id, executed_at DESC, id DESC)`（建表与 `migrate` 两处），`list_notify_summaries` 改为按 500 一条 SQL 分块，避开 SQLite 变量上限；父行通知聚合由原来的 `find` 线性扫描改成按 `(executed_at, id)` 取最新的哈希查找，长列表不再 O(n²)。
+- 验证：前端 28 个文件 **215 项测试**（新增 5 项：分钟级选择、范围+筛选组合查询、内置清空不报错、清除后恢复默认、按页加载到全部匹配）、`vue-tsc`、Vite production build 通过；`jitter-core` **414 项测试**全绿（新增时间区间取交集与索引存在性断言）。本机无法编译 `jitter-app`（`build.rs` 嵌 Windows 图标需 `reg.exe` 定位 SDK，被本机沙箱程序黑名单拦截），该部分由流水线覆盖。
+- 发布：提交 `8bdea0a98e3342b8f279f781a14107bab05c06d1`，annotated tag `v2.1.27`；先推 main 跑 CI #87（<https://github.com/wenzo001/jitter/actions/runs/46552641474>）确认 Windows + Ubuntu Rust 门禁全绿，再打 tag。发布流水线 #58（<https://github.com/wenzo001/jitter/actions/runs/46554064850>）全绿，五平台构建成功。Release 非 draft、非 prerelease，发布时间 `2026-12-01T01:36:14Z`；共 10 个资产（5 个 ZIP + 5 个 `.sha256`），名称与字节数经 Release API 核对。
+- 未复验项：本机 GitHub 下载通道（`github.com/.../releases/download` → `objects.githubusercontent.com`）当时不可达，ZIP 哈希、ZIP 完整性与成员名、匿名 Range 请求均**未在本机复验**，与前几版不同；网络恢复后需补一遍 sidecar SHA-256 与 Range 206 校验。
 
 ### 6.0.14 升级交接与启动恢复（v2.1.26）
 
