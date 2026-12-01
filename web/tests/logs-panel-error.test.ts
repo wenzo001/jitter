@@ -118,6 +118,76 @@ describe('LogsPanel 查询失败', () => {
     wrapper.unmount()
   })
 
+  it('使用一个分钟级 Ant Design RangePicker 选择时间范围', async () => {
+    listLogs.mockResolvedValue({
+      logs: [],
+      has_more: false,
+      retention_days: 30,
+    })
+    const wrapper = await mountPanel()
+
+    const picker = wrapper.findComponent({ name: 'ARangePicker' })
+    expect(picker.exists()).toBe(true)
+    expect(picker.props('format')).toBe('YYYY-MM-DD HH:mm')
+    expect(picker.props('showTime')).toMatchObject({ format: 'HH:mm' })
+    wrapper.unmount()
+  })
+
+  it('选择时间范围后组合查询，清除后恢复默认检索', async () => {
+    listLogs.mockResolvedValue({
+      logs: [],
+      has_more: false,
+      retention_days: 30,
+    })
+    const wrapper = await mountPanel()
+    const picker = wrapper.findComponent({ name: 'ARangePicker' })
+    const fromText = '2026-11-30T10:00'
+    const toText = '2026-11-30T10:05'
+
+    picker.vm.$emit('change', [], [fromText, toText])
+    await flushPromises()
+
+    expect(listLogs).toHaveBeenLastCalledWith(
+      't1',
+      expect.objectContaining({
+        from: new Date(fromText).getTime(),
+        to: new Date(toText).getTime(),
+      }),
+    )
+    expect(wrapper.text()).toContain('时间范围')
+    expect(wrapper.text()).not.toContain('仅显示最近')
+
+    const clear = wrapper.findAll('button').find((button) => button.text().includes('清除时间范围'))
+    expect(clear).toBeTruthy()
+    await clear!.trigger('click')
+    await flushPromises()
+    const params = listLogs.mock.calls.at(-1)?.[1] as { from?: number; to?: number }
+    expect(params.from).toBeUndefined()
+    expect(params.to).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('RangePicker 内置清空不会报错，并清除时间范围查询', async () => {
+    listLogs.mockResolvedValue({
+      logs: [],
+      has_more: false,
+      retention_days: 30,
+    })
+    const wrapper = await mountPanel()
+    const picker = wrapper.findComponent({ name: 'ARangePicker' })
+
+    picker.vm.$emit('change', [], ['2026-11-30T10:00', '2026-11-30T10:05'])
+    await flushPromises()
+    picker.vm.$emit('change', null, null)
+    await flushPromises()
+
+    const params = listLogs.mock.calls.at(-1)?.[1] as { from?: number; to?: number }
+    expect(params.from).toBeUndefined()
+    expect(params.to).toBeUndefined()
+    expect(wrapper.text()).toContain('仅显示最近')
+    wrapper.unmount()
+  })
+
   it('点重试成功后错误提示消失', async () => {
     listLogs.mockRejectedValueOnce(new Error('连不上后台服务'))
     const wrapper = await mountPanel()

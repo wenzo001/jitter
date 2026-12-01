@@ -58,6 +58,7 @@ static PENDING_TRANSITIONS: Mutex<TransitionRegistry> = Mutex::new(TransitionReg
 /// 所以筛选模式不再按页翻，直接把匹配的全部记录取回来；
 /// 不筛选时仍按 `logsPageSize` 分页，避免一屏几千条把界面拖慢。
 const FILTERED_LOG_LIMIT: i64 = 5000;
+const TIME_RANGE_LOG_PAGE_SIZE: i64 = 500;
 
 fn started_at() -> Instant {
     *STARTED_AT.get_or_init(Instant::now)
@@ -1222,6 +1223,22 @@ async fn reorder_tasks(AxumJson(body): AxumJson<Json>) -> Response {
     }
 }
 
+fn parse_log_minute_param(
+    params: &std::collections::HashMap<String, String>,
+    key: &str,
+) -> Result<Option<i64>, String> {
+    let Some(raw) = params.get(key).map(|value| value.trim()).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let value = raw
+        .parse::<i64>()
+        .map_err(|_| format!("{key} 必须是毫秒时间戳"))?;
+    if value < 0 {
+        return Err(format!("{key} 不能是负数"));
+    }
+    Ok(Some(value - value % 60_000))
+}
+
 async fn list_logs(
     Path(id): Path<String>,
     Query(params): Query<std::collections::HashMap<String, String>>,
@@ -1240,10 +1257,37 @@ async fn list_logs(
         },
         None => db::LogOutcome::All,
     };
-    let filtered = outcome != db::LogOutcome::All;
+    let from = match parse_log_minute_param(&params, "from") {
+        Ok(from) => from,
+        Err(message) => return bad_request(message),
+    };
+    let to_minute = match parse_log_minute_param(&params, "to") {
+        Ok(to) => to,
+        Err(message) => return bad_request(message),
+    };
+    let until = match to_minute {
+        Some(minute) => match minute.checked_add(60_000) {
+            Some(until) => Some(until),
+            None => return bad_request("to 时间戳过大"),
+        },
+        None => None,
+    };
+    if let (Some(from), Some(to)) = (from, to_minute) {
+        if from > to {
+            return bad_request("from 不能晚于 to");
+        }
+    }
+    let time_filtered = from.is_some() || until.is_some();
+    let filtered = outcome != db::LogOutcome::All || time_filtered;
 
-    // 筛选模式一次性取回全部匹配记录；不筛选时按页取。
-    let limit = if filtered {
+    // 时间范围检索按页返回，前端自动翻页查全；单页有界，避免长时间占用数据库闸门。
+    let limit = if time_filtered {
+        params
+            .get("limit")
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(TIME_RANGE_LOG_PAGE_SIZE)
+            .clamp(1, TIME_RANGE_LOG_PAGE_SIZE)
+    } else if filtered {
         params
             .get("limit")
             .and_then(|value| value.parse::<i64>().ok())
@@ -1286,12 +1330,18 @@ async fn list_logs(
         let global_retention =
             db::get_effective_retention_days(default_retention).unwrap_or(default_retention);
         let retention_days = task_retention.unwrap_or(global_retention);
-        let since = if retention_days > 0 {
+        let since = if time_filtered {
+            from
+        } else if retention_days > 0 {
             Some(executor::now_ms() - retention_days * 24 * 60 * 60 * 1000)
         } else {
             None
         };
-        let mut rows = db::list_log_summaries(&id, limit + 1, before, since, outcome)?;
+        let mut rows = if time_filtered {
+            db::list_log_summaries_between(&id, limit + 1, before, since, until, outcome)?
+        } else {
+            db::list_log_summaries(&id, limit + 1, before, since, outcome)?
+        };
         let has_more = rows.len() > limit as usize;
         if has_more {
             rows.truncate(limit as usize);
@@ -1299,15 +1349,27 @@ async fn list_logs(
         // 通知是任务执行的附属数据：并入父行返回，不再单独成行。
         let parent_ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
         let notify_rows = db::list_notify_summaries(&parent_ids).unwrap_or_default();
+        let mut notify_by_parent: std::collections::HashMap<i64, db::LogSummary> =
+            std::collections::HashMap::new();
+        for notify in notify_rows {
+            let replace = match notify_by_parent.get(&notify.parent_log_id.unwrap_or(0)) {
+                None => true,
+                Some(current) => {
+                    (notify.executed_at, notify.id) > (current.executed_at, current.id)
+                }
+            };
+            if replace {
+                if let Some(parent_id) = notify.parent_log_id {
+                    notify_by_parent.insert(parent_id, notify);
+                }
+            }
+        }
         let logs: Vec<Json> = rows
             .iter()
             .map(|row| {
                 let mut value = serde_json::to_value(row).unwrap_or(Json::Null);
                 if let Some(object) = value.as_object_mut() {
-                    if let Some(notify) = notify_rows
-                        .iter()
-                        .find(|entry| entry.parent_log_id == Some(row.id))
-                    {
+                    if let Some(notify) = notify_by_parent.get(&row.id) {
                         object.insert(
                             "notify".into(),
                             serde_json::to_value(notify).unwrap_or(Json::Null),
@@ -1319,8 +1381,12 @@ async fn list_logs(
             .collect();
         // 筛选模式下回报匹配总数：用户要知道「共 N 条」，
         // 才知道看到的这些是不是全部。
-        let matched_total = if filtered {
-            db::count_log_summaries(&id, since, outcome).unwrap_or(0)
+        let matched_total = if filtered && (!time_filtered || before.is_none()) {
+            if time_filtered {
+                db::count_log_summaries_between(&id, since, until, outcome).unwrap_or(0)
+            } else {
+                db::count_log_summaries(&id, since, outcome).unwrap_or(0)
+            }
         } else {
             0
         };
@@ -2988,6 +3054,54 @@ pub(crate) mod tests {
             .await
             .expect("已开始的升级不得随请求取消而中止")
             .expect("installation finishes");
+    }
+
+    #[tokio::test]
+    async fn log_time_range_search_bypasses_retention_and_300_limit() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let (db_path, id, previous_config) = lifecycle_task("log-time-range").await;
+        let mut base = executor::now_ms() - 100 * 24 * 60 * 60 * 1000;
+        base -= base % 60_000;
+        for offset in 0..350 {
+            db::insert_log(&db::NewLogInput {
+                task_id: id.clone(),
+                executed_at: base + offset,
+                kind: Some(jitter_core::types::LogKind::Task),
+                matched: Some(1),
+                ..Default::default()
+            })
+            .expect("log");
+        }
+        let mut params = std::collections::HashMap::new();
+        params.insert("from".to_string(), base.to_string());
+        params.insert("to".to_string(), (base + 59_999).to_string());
+        params.insert("outcome".to_string(), "success".to_string());
+        params.insert("limit".to_string(), "10".to_string());
+
+        let response = list_logs(Path(id.clone()), Query(params.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let payload: Json = serde_json::from_slice(&bytes).expect("json response");
+        assert_eq!(payload["logs"].as_array().map(Vec::len), Some(10));
+        assert_eq!(payload["matched_total"], 350);
+        assert_eq!(payload["has_more"], true);
+
+        let last = &payload["logs"][9];
+        let before = format!("{}:{}", last["executed_at"].as_i64().unwrap(), last["id"].as_i64().unwrap());
+        params.insert("before".to_string(), before);
+        let next = list_logs(Path(id), Query(params)).await;
+        assert_eq!(next.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(next.into_body(), usize::MAX)
+            .await
+            .expect("next page body");
+        let next_payload: Json = serde_json::from_slice(&bytes).expect("next page json");
+        assert_eq!(next_payload["logs"].as_array().map(Vec::len), Some(10));
+        assert_eq!(next_payload["matched_total"], 0, "后续页不重复统计总数");
+        assert_eq!(next_payload["has_more"], true);
+
+        cleanup_lifecycle_task(&db_path, previous_config).await;
     }
 
     #[tokio::test]

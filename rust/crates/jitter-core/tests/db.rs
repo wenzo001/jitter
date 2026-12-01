@@ -545,6 +545,82 @@ fn log_outcome_filter_selects_by_result() {
 }
 
 #[test]
+fn log_time_range_intersects_with_outcome_and_counts_all_matches() {
+    let dir = temp_dir();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = format!("{dir}\\app.db");
+    init_db(Some(&path)).expect("init");
+    create_task(&task_input("range-filter"), "t1", 1000).expect("create");
+    for (at, kind, matched) in [
+        (1000, LogKind::Task, 1),
+        (2000, LogKind::Task, 0),
+        (3000, LogKind::Task, 1),
+        (4000, LogKind::Skipped, 0),
+    ] {
+        insert_log(&NewLogInput {
+            task_id: "t1".into(),
+            executed_at: at,
+            kind: Some(kind),
+            matched: Some(matched),
+            ..Default::default()
+        })
+        .expect("log");
+    }
+
+    let rows = list_log_summaries_between(
+        "t1",
+        100,
+        None,
+        Some(1500),
+        Some(3500),
+        LogOutcome::Success,
+    )
+    .expect("range success");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].executed_at, 3000);
+    assert_eq!(
+        count_log_summaries_between("t1", Some(1500), Some(3500), LogOutcome::Success)
+            .expect("count"),
+        1
+    );
+    let all = list_log_summaries_between(
+        "t1",
+        100,
+        None,
+        Some(1500),
+        Some(3500),
+        LogOutcome::All,
+    )
+    .expect("range all");
+    assert_eq!(all.iter().map(|row| row.executed_at).collect::<Vec<_>>(), vec![3000, 2000]);
+
+    cleanup(&path);
+    close_db();
+}
+
+#[test]
+fn notify_parent_lookup_has_an_index() {
+    let dir = temp_dir();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = format!("{dir}\\app.db");
+    init_db(Some(&path)).expect("init");
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    let mut statement = conn.prepare("PRAGMA index_list('logs')").expect("index list");
+    let names: Vec<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("indexes")
+        .map(|result| result.expect("index"))
+        .collect();
+    assert!(names.iter().any(|name| name == "idx_logs_notify_parent"));
+    cleanup(&path);
+    close_db();
+}
+
+#[test]
 fn log_outcome_parse_rejects_unknown_values() {
     assert_eq!(LogOutcome::parse(""), Some(LogOutcome::All));
     assert_eq!(LogOutcome::parse("all"), Some(LogOutcome::All));

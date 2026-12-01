@@ -11,6 +11,9 @@ const MAX_LOG_ROWS = 300
 /** 筛选时最多显示多少条：筛选是用户明确要「一次看完」的动作，所以给足。 */
 const MAX_FILTERED_LOG_ROWS = 5000
 
+/** 时间范围检索的单页大小；前端自动翻页查全。 */
+const TIME_RANGE_PAGE_SIZE = 500
+
 /** 结果筛选口径。 */
 export type LogOutcome = 'all' | 'success' | 'failed' | 'skipped'
 
@@ -31,12 +34,21 @@ export const useLogsStore = defineStore('logs', () => {
   const capped = ref(false)
   /** 结果筛选：按成功 / 失败 / 跳过过滤执行记录（记住上次选择）。 */
   const outcome = useStorage<LogOutcome>('jitter.logsOutcome', 'all')
+  /** 时间范围使用本地 datetime 字符串，精确到分钟；空串表示不限制。 */
+  const timeFrom = ref<string | null>(null)
+  const timeTo = ref<string | null>(null)
+  const searching = computed(() => Boolean(timeFrom.value || timeTo.value))
+  const filtering = computed(() => outcome.value !== 'all' || searching.value)
   /** 当前筛选口径下、保留窗口内的匹配总数。 */
   const matchedTotal = ref(0)
 
-  /** 当前一次最多显示多少条（筛选时给足，不筛选时维持原来的 300 条上限）。 */
+  /** 时间范围检索按页加载，可一直加载到全部匹配；结果筛选维持 5000 条；默认仍为 300 条。 */
   const maxRows = computed(() =>
-    outcome.value !== 'all' ? MAX_FILTERED_LOG_ROWS : MAX_LOG_ROWS,
+    searching.value
+      ? Number.MAX_SAFE_INTEGER
+      : outcome.value !== 'all'
+        ? MAX_FILTERED_LOG_ROWS
+        : MAX_LOG_ROWS,
   )
 
   const detailCache = new Map<number, LogDetail>()
@@ -46,6 +58,8 @@ export const useLogsStore = defineStore('logs', () => {
   let epoch = 0
   let currentTaskId: string | null = null
   let currentOutcome: LogOutcome | null = null
+  let currentTimeFrom: string | null = null
+  let currentTimeTo: string | null = null
   /** 上一次查询的参数，供「重试」按钮重放。 */
   let lastQuery: { taskId: string; options: { reset?: boolean; older?: boolean; pageSize?: number } } | null =
     null
@@ -60,6 +74,10 @@ export const useLogsStore = defineStore('logs', () => {
     cursor = null
     currentTaskId = null
     currentOutcome = null
+    currentTimeFrom = null
+    currentTimeTo = null
+    timeFrom.value = null
+    timeTo.value = null
     error.value = ''
     lastQuery = null
     epoch += 1
@@ -75,22 +93,34 @@ export const useLogsStore = defineStore('logs', () => {
       return
     }
     const requestedOutcome = outcome.value
+    const requestedTimeFrom = timeFrom.value
+    const requestedTimeTo = timeTo.value
+    const from = requestedTimeFrom ? new Date(requestedTimeFrom).getTime() : undefined
+    const to = requestedTimeTo ? new Date(requestedTimeTo).getTime() : undefined
+    const isSearching = typeof from === 'number' || typeof to === 'number'
+    const isFiltered = requestedOutcome !== 'all' || isSearching
+    const rowLimit = isSearching
+      ? Number.MAX_SAFE_INTEGER
+      : isFiltered
+        ? MAX_FILTERED_LOG_ROWS
+        : MAX_LOG_ROWS
     lastQuery = { taskId, options: { reset, older, pageSize } }
-
-    // 筛选状态下过滤发生在后端 SQL 层，一次就能把匹配记录取全，
-    // 所以这里的上限和请求条数都要放大，不能再按页翻。
-    const filtering = requestedOutcome !== 'all'
-    const maxRows = filtering ? MAX_FILTERED_LOG_ROWS : MAX_LOG_ROWS
 
     // 重置换算一次代际；查询失败时**不动**现有数据，只记录 error，
     // 界面继续展示旧日志并提供「重试」，不会出现「失败 = 没有记录」的误导。
-    const identityChanged = currentTaskId !== taskId || currentOutcome !== requestedOutcome
+    const identityChanged =
+      currentTaskId !== taskId ||
+      currentOutcome !== requestedOutcome ||
+      currentTimeFrom !== requestedTimeFrom ||
+      currentTimeTo !== requestedTimeTo
     const restarting = reset || identityChanged
     if (identityChanged) {
       logs.value = []
       cursor = null
       currentTaskId = taskId
       currentOutcome = requestedOutcome
+      currentTimeFrom = requestedTimeFrom
+      currentTimeTo = requestedTimeTo
     }
     if (restarting) {
       loading.value = false
@@ -103,7 +133,7 @@ export const useLogsStore = defineStore('logs', () => {
 
     // 已经显示到上限就不再往回翻了：再翻也只是把新加载的记录挤掉，
     // 按钮点了没反应。直接告诉用户上限，并让他去「数据库」里看更早的。
-    if (older && logs.value.length >= maxRows) {
+    if (older && !isSearching && logs.value.length >= rowLimit) {
       hasMore.value = false
       capped.value = true
       return
@@ -115,33 +145,49 @@ export const useLogsStore = defineStore('logs', () => {
     else loading.value = true
 
     try {
-      const data = await listLogs(taskId, {
-        limit: filtering ? MAX_FILTERED_LOG_ROWS : pageSize,
+      const params: {
+        limit?: number
+        before?: string | null
+        outcome?: string
+        from?: number
+        to?: number
+      } = {
         before: older && requestCursor ? `${requestCursor.executedAt}:${requestCursor.id}` : null,
         outcome: requestedOutcome,
-      })
+      }
+      if (isSearching) {
+        params.limit = TIME_RANGE_PAGE_SIZE
+        if (typeof from === 'number') params.from = from
+        if (typeof to === 'number') params.to = to
+      } else {
+        params.limit = isFiltered ? MAX_FILTERED_LOG_ROWS : pageSize
+      }
+      const data = await listLogs(taskId, params)
       if (myEpoch !== epoch) return
       error.value = ''
       if (restarting) {
         currentTaskId = taskId
         currentOutcome = requestedOutcome
+        currentTimeFrom = requestedTimeFrom
+        currentTimeTo = requestedTimeTo
       }
 
       const merged = new Map<number, LogSummary>()
       for (const row of restarting ? [] : logs.value) merged.set(row.id, row)
       for (const row of data.logs ?? []) merged.set(row.id, row)
       const sorted = [...merged.values()].sort(compareLogsDesc)
-      // 超过上限时，被挤掉的是**更早**的记录（列表按新到旧排），
-      // 所以"最新在最上面"的顺序不受影响。
-      const overflow = sorted.length > maxRows
-      logs.value = sorted.slice(0, maxRows)
+      // 时间范围检索按页加载，用户可一直加载到全部匹配；普通筛选与默认分页保留原上限。
+      const overflow = !isSearching && sorted.length > rowLimit
+      logs.value = isSearching ? sorted : sorted.slice(0, rowLimit)
       capped.value = overflow
 
       const oldest = logs.value[logs.value.length - 1]
       cursor = oldest ? { executedAt: oldest.executed_at, id: oldest.id } : null
       if (reset || older) hasMore.value = Boolean(data.has_more) && !overflow
       if (typeof data.retention_days === 'number') retentionDays.value = data.retention_days
-      if (typeof data.matched_total === 'number') matchedTotal.value = data.matched_total
+      if (typeof data.matched_total === 'number' && (!isSearching || !older)) {
+        matchedTotal.value = data.matched_total
+      }
     } catch (cause) {
       if (myEpoch !== epoch) return
       const message = cause instanceof Error ? cause.message : String(cause)
@@ -195,6 +241,10 @@ export const useLogsStore = defineStore('logs', () => {
     loadingOlder,
     error,
     outcome,
+    timeFrom,
+    timeTo,
+    searching,
+    filtering,
     matchedTotal,
     maxRows,
     clear,

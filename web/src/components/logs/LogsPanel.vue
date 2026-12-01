@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useStorage } from '@vueuse/core'
+import dayjs from 'dayjs'
 import type { LogSummary } from '@/types/task'
 import { useLogsStore } from '@/stores/logs'
 import { useTasksStore } from '@/stores/tasks'
@@ -25,6 +26,7 @@ const app = useAppStore()
 
 const detailOpen = ref(false)
 const detailId = ref<number | null>(null)
+const rangeValue = ref<[dayjs.Dayjs, dayjs.Dayjs] | null>(null)
 
 /** 合并连续的同型记录（默认开）：省渲染，也更好读。 */
 const mergeEnabled = useStorage('jitter.mergeLogs', true)
@@ -41,14 +43,14 @@ const outcomeOptions = computed(() => [
   { label: t('logs.filterSkipped'), value: 'skipped' },
 ])
 
-const filtering = computed(() => logs.outcome !== 'all')
+const filtering = computed(() => logs.filtering)
 
 const meta = computed(() => {
   const task = selectedTask.value
   if (!task) return ''
   const parts = [formatSchedule(task, t), t('logs.next', { time: formatTime(task.next_run_at) })]
   if (task.running) parts.push(t('logs.running'))
-  if (logs.retentionDays > 0) {
+  if (!logs.searching && logs.retentionDays > 0) {
     parts.push(t('logs.retentionWindow', { days: logs.retentionDays }))
   }
   if (filtering.value) {
@@ -83,6 +85,42 @@ watch(
     } catch (error) {
       app.setStatus(error instanceof Error ? error.message : String(error), true)
     }
+  },
+)
+
+const rangeSummary = computed(() => {
+  if (!logs.searching) return ''
+  const from = logs.timeFrom?.replace('T', ' ') ?? t('logs.rangeEarliest')
+  const to = logs.timeTo?.replace('T', ' ') ?? t('logs.rangeNow')
+  return t('logs.rangeActive', { from, to })
+})
+
+async function reloadLogs() {
+  expandedGroups.value = []
+  try {
+    await logs.load(tasks.selectedId, { reset: true, pageSize: app.config.logsPageSize })
+  } catch (error) {
+    app.setStatus(error instanceof Error ? error.message : String(error), true)
+  }
+}
+
+function onRangeChange(_dates: unknown, strings: [string, string] | null) {
+  logs.timeFrom = strings?.[0] || null
+  logs.timeTo = strings?.[1] || null
+  void reloadLogs()
+}
+
+function clearRange() {
+  rangeValue.value = null
+  logs.timeFrom = null
+  logs.timeTo = null
+  void reloadLogs()
+}
+
+watch(
+  () => logs.searching,
+  (active) => {
+    if (!active) rangeValue.value = null
   },
 )
 
@@ -177,6 +215,21 @@ const emptyText = computed(() => {
       </div>
     </div>
 
+    <div class="logs-range-bar">
+      <a-range-picker
+        v-model:value="rangeValue"
+        :show-time="{ format: 'HH:mm' }"
+        format="YYYY-MM-DD HH:mm"
+        :title="t('logs.rangeHint')"
+        :placeholder="[t('logs.rangeStart'), t('logs.rangeEnd')]"
+        @change="onRangeChange"
+      />
+      <a-button v-if="logs.searching" size="small" type="text" @click="clearRange">
+        {{ $t('logs.rangeClear') }}
+      </a-button>
+      <span v-if="rangeSummary" class="muted logs-range-summary">{{ rangeSummary }}</span>
+    </div>
+
     <!-- 查询失败：明确说「加载失败 + 原因 + 重试」，绝不能伪装成「没有记录」。 -->
     <a-alert
       v-if="logs.error"
@@ -219,9 +272,12 @@ const emptyText = computed(() => {
 
     <div v-if="logs.hasMore || logs.loadingOlder" class="logs-footer">
       <a-button size="small" type="text" :loading="logs.loadingOlder" @click="loadOlder">
-        {{ $t('logs.loadOlder') }}
+        {{ logs.searching ? t('logs.loadMoreMatches', { loaded: logs.logs.length, total: logs.matchedTotal }) : t('logs.loadOlder') }}
       </a-button>
     </div>
+    <p v-else-if="logs.searching" class="logs-cap muted">
+      {{ t('logs.allMatchesLoaded', { count: logs.matchedTotal }) }}
+    </p>
     <p v-else-if="logs.capped" class="logs-cap muted">
       {{ $t('logs.capHint', { count: logs.maxRows }) }}
     </p>

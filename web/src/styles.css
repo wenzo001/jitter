@@ -684,6 +684,20 @@ body {
   margin-right: 4px;
 }
 
+.logs-range-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 12px 10px;
+  font-size: 12px;
+}
+
+.logs-range-summary {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 /* ---------- 日志 ---------- */
 .log-list {
   display: flex;

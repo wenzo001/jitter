@@ -32,6 +32,7 @@ declare module 'vue' {
     APopover: typeof import('antdv-next')['Popover']
     ARadio: typeof import('antdv-next')['Radio']
     ARadioGroup: typeof import('antdv-next')['RadioGroup']
+    ARangePicker: typeof import('antdv-next')['DateRangePicker']
     AResult: typeof import('antdv-next')['Result']
     ASegmented: typeof import('antdv-next')['Segmented']
     ASelect: typeof import('antdv-next')['Select']

@@ -210,6 +210,70 @@ describe('stores/logs 错误与重试', () => {
     expect(logs.loadingOlder).toBe(false)
   })
 
+  it('时间范围与结果筛选取交集，并绕过 300 条上限', async () => {
+    const fromText = '2026-11-30T10:00'
+    const toText = '2026-11-30T10:05'
+    const from = new Date(fromText).getTime()
+    const to = new Date(toText).getTime()
+    listLogs.mockResolvedValueOnce({
+      logs: Array.from({ length: 350 }, (_, index) => logOf(index + 1)),
+      has_more: false,
+      retention_days: 30,
+      matched_total: 350,
+    })
+    const logs = useLogsStore()
+    logs.outcome = 'success'
+    ;(logs as any).timeFrom = fromText
+    ;(logs as any).timeTo = toText
+
+    await logs.load('t1', { reset: true })
+
+    expect(listLogs).toHaveBeenLastCalledWith(
+      't1',
+      expect.objectContaining({ outcome: 'success', from, to }),
+    )
+    expect(logs.logs).toHaveLength(350)
+    expect(logs.capped).toBe(false)
+  })
+
+  it('时间范围检索按页加载，可一直加载到全部匹配', async () => {
+    const fromText = '2026-11-30T10:00'
+    const toText = '2026-11-30T10:05'
+    const firstPage = Array.from({ length: 300 }, (_, index) => logOf(index + 1))
+    const secondPage = Array.from({ length: 50 }, (_, index) => logOf(index + 301))
+    listLogs
+      .mockResolvedValueOnce({
+        logs: firstPage,
+        has_more: true,
+        retention_days: 30,
+        matched_total: 350,
+      })
+      .mockResolvedValueOnce({
+        logs: secondPage,
+        has_more: false,
+        retention_days: 30,
+        matched_total: 0,
+      })
+    const logs = useLogsStore()
+    logs.timeFrom = fromText
+    logs.timeTo = toText
+
+    await logs.load('t1', { reset: true })
+    expect(listLogs).toHaveBeenCalledTimes(1)
+    expect(logs.logs).toHaveLength(300)
+    expect(logs.hasMore).toBe(true)
+    expect(logs.matchedTotal).toBe(350)
+
+    await logs.load('t1', { older: true })
+    expect(listLogs).toHaveBeenCalledTimes(2)
+    expect(listLogs.mock.calls[1][1]).toEqual(
+      expect.objectContaining({ before: `${firstPage[0].executed_at}:${firstPage[0].id}` }),
+    )
+    expect(logs.logs).toHaveLength(350)
+    expect(logs.hasMore).toBe(false)
+    expect(logs.matchedTotal).toBe(350)
+  })
+
   it('clear() 复位仍在途的加载更早状态', async () => {
     let resolveOlder!: (value: { logs: LogSummary[]; has_more: boolean; retention_days: number }) => void
     const logs = useLogsStore()

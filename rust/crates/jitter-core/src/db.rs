@@ -123,6 +123,7 @@ CREATE TABLE IF NOT EXISTS test_runs (
 
 CREATE INDEX IF NOT EXISTS idx_logs_task_time ON logs(task_id, executed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_logs_task_id ON logs(task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_logs_notify_parent ON logs(kind, parent_log_id, executed_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_logs_time ON logs(executed_at);
 CREATE INDEX IF NOT EXISTS idx_test_runs_task ON test_runs(task_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_logs_summary
@@ -944,6 +945,7 @@ fn migrate(conn: &Connection, legacy: bool) -> Result<(), DbError> {
     ensure_column(conn, "logs", "content_error", "TEXT")?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_logs_content_state ON logs(content_state, id);
+         CREATE INDEX IF NOT EXISTS idx_logs_notify_parent ON logs(kind, parent_log_id, executed_at DESC, id DESC);
          CREATE INDEX IF NOT EXISTS idx_logs_request_version ON logs(request_version_id);
          CREATE INDEX IF NOT EXISTS idx_logs_request_body_hash ON logs(request_body_hash);
          CREATE INDEX IF NOT EXISTS idx_logs_response_headers_hash ON logs(response_headers_hash);
@@ -2602,6 +2604,17 @@ pub fn list_log_summaries(
     since: Option<i64>,
     outcome: LogOutcome,
 ) -> Result<Vec<LogSummary>, DbError> {
+    list_log_summaries_between(task_id, limit, before, since, None, outcome)
+}
+
+pub fn list_log_summaries_between(
+    task_id: &str,
+    limit: i64,
+    before: Option<LogCursor>,
+    since: Option<i64>,
+    until: Option<i64>,
+    outcome: LogOutcome,
+) -> Result<Vec<LogSummary>, DbError> {
     with_db(|conn, _| {
         // 通知行不单独出现在列表里：作为父任务行的附属数据由 API 聚合返回。
         let mut sql = format!(
@@ -2620,6 +2633,11 @@ pub fn list_log_summaries(
             let index = parameters.len() + 1;
             sql.push_str(&format!(" AND executed_at >= ?{index}"));
             parameters.push(Box::new(since));
+        }
+        if let Some(until) = until {
+            let index = parameters.len() + 1;
+            sql.push_str(&format!(" AND executed_at < ?{index}"));
+            parameters.push(Box::new(until));
         }
         sql.push_str(outcome.sql_filter());
 
@@ -2643,6 +2661,15 @@ pub fn count_log_summaries(
     since: Option<i64>,
     outcome: LogOutcome,
 ) -> Result<i64, DbError> {
+    count_log_summaries_between(task_id, since, None, outcome)
+}
+
+pub fn count_log_summaries_between(
+    task_id: &str,
+    since: Option<i64>,
+    until: Option<i64>,
+    outcome: LogOutcome,
+) -> Result<i64, DbError> {
     with_db(|conn, _| {
         let mut sql =
             "SELECT COUNT(*) FROM logs WHERE task_id = ?1 AND kind != 'notify'".to_string();
@@ -2650,6 +2677,11 @@ pub fn count_log_summaries(
         if let Some(since) = since {
             sql.push_str(" AND executed_at >= ?2");
             parameters.push(Box::new(since));
+        }
+        if let Some(until) = until {
+            let index = parameters.len() + 1;
+            sql.push_str(&format!(" AND executed_at < ?{index}"));
+            parameters.push(Box::new(until));
         }
         sql.push_str(outcome.sql_filter());
 
@@ -2666,19 +2698,24 @@ pub fn list_notify_summaries(parent_ids: &[i64]) -> Result<Vec<LogSummary>, DbEr
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    with_db(|conn, _| {
-        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT {LOG_SUMMARY_COLUMNS} FROM logs WHERE kind = 'notify' AND parent_log_id IN ({placeholders})"
-        );
-        let parameters: Vec<Box<dyn rusqlite::ToSql>> = ids
-            .iter()
-            .map(|id| Box::new(*id) as Box<dyn rusqlite::ToSql>)
-            .collect();
-        let mut statement = conn.prepare(&sql)?;
-        let rows = statement.query_map(rusqlite::params_from_iter(parameters), map_log_summary)?;
-        Ok(rows.filter_map(|result| result.ok()).collect())
-    })
+    let mut all: Vec<LogSummary> = Vec::new();
+    for chunk in ids.chunks(500) {
+        let rows = with_db(|conn, _| {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT {LOG_SUMMARY_COLUMNS} FROM logs WHERE kind = 'notify' AND parent_log_id IN ({placeholders})"
+            );
+            let parameters: Vec<Box<dyn rusqlite::ToSql>> = chunk
+                .iter()
+                .map(|id| Box::new(*id) as Box<dyn rusqlite::ToSql>)
+                .collect();
+            let mut statement = conn.prepare(&sql)?;
+            let rows = statement.query_map(rusqlite::params_from_iter(parameters), map_log_summary)?;
+            Ok(rows.filter_map(|result| result.ok()).collect::<Vec<_>>())
+        })?;
+        all.extend(rows);
+    }
+    Ok(all)
 }
 
 /// 详情页附属通知：某次执行对应的通知完整行（1:1，取最新）。
