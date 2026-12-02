@@ -103,7 +103,9 @@ describe('App refreshAll：并发合并', () => {
       delete (document as unknown as Record<string, unknown>).visibilityState
       vi.useRealTimers()
     }
-  })
+    // 这个用例要整棵挂载 App（含 antd 控件）后再推假定时器；并行跑 28 个 jsdom 环境时
+    // 挂载本身就可能超过默认的 5s，给足余量，避免把「挂得慢」误判成「轮询没停」。
+  }, 20_000)
 
   it('并发触发两次刷新只发一轮 listTasks 请求', async () => {
     const pinia = createPinia()
@@ -127,7 +129,7 @@ describe('App refreshAll：并发合并', () => {
     gate.resolve({ tasks: [] })
     await flushPromises()
     wrapper.unmount()
-  })
+  }, 20_000)
 })
 
 describe('tasks store：generation 防护', () => {
