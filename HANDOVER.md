@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-12-01 · v2.1.27 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-12-02 · v2.1.28 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -14,7 +14,7 @@ Jitter 是一个常驻本机的定时 HTTP 请求工具：粘 curl → 定时间
 早期那条 Bun/TypeScript 后端（根目录 `src/`、`bun.lock`、`tsconfig.json`、`ecosystem.config.cjs`）已**彻底删除**，
 Dockerfile / CI / 发布流水线都走 Rust 主线。不要把它捡回来。
 
-**当前版本号：v2.1.27**，日志面板支持按分钟级时间范围检索：与结果筛选取交集，绕过 300 条上限与保留窗口，按页加载到全部匹配：<https://github.com/wenzo001/jitter/releases/tag/v2.1.27>。上一版 v2.1.26：<https://github.com/wenzo001/jitter/releases/tag/v2.1.26>；上一版 v2.1.25：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>；上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>；上一版 v2.1.21：<https://github.com/wenzo001/jitter/releases/tag/v2.1.21>。
+**当前版本号：v2.1.28**，执行记录的查询条件重做：筛选条件独立成一条工具栏（左「结果」、右「时间范围」），和结果列表分层，窄屏整组换行不再被挤散：<https://github.com/wenzo001/jitter/releases/tag/v2.1.28>。上一版 v2.1.27：<https://github.com/wenzo001/jitter/releases/tag/v2.1.27>；上一版 v2.1.26：<https://github.com/wenzo001/jitter/releases/tag/v2.1.26>；上一版 v2.1.25：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>；上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>。
 发布走 `v*` 标签，标签打在哪一版 README 里就写哪一版。
 接手第一件事：跑一遍第五节的构建与测试，确认基线是绿的，再决定要不要提交。
 
@@ -345,6 +345,19 @@ cd D:/fwd/code/Jitter
 ---
 
 ## 六、本轮已经做完的事（可以直接接手）
+
+### 6.0.16 执行记录的查询条件条重做（v2.1.28）
+
+- 查询条件从标题行里拆出来，独立成 `.logs-filters` 一条：`var(--bg)` 浅底 + 下边框，和下面的日志列表明确分层。标题行只留标题/调度信息 + 视图操作（合并重复记录、清理本任务日志、刷新），操作按钮统一靠右（`.panel-actions-end`）。
+- 条件条左右分布：左侧「结果」分段控件（全部 / 只看成功 / 只看失败 / 只看跳过），右侧「时间范围」RangePicker + 重置 + 匹配条数。外层 `justify-content: space-between`，够宽时两组分别贴左右边；面板窄到约 600px 以下时右侧整组换行并自然左对齐，标签与控件包在 `.logs-filter-field` 里一起换行，不会再出现「标签留一行、控件掉一行」。
+- RangePicker 固定 252px 宽 + `size="small"`，不再忽宽忽窄把后面的按钮挤走；时间选择口径不变（分钟级 `YYYY-MM-DD HH:mm`，后端仍转开区间）。
+- 「清除时间范围」改为「重置」，一次清掉结果口径 + 时间范围；结果口径切换的重载从 `watch(() => logs.outcome)` 移到 `onOutcomeChange` 里直接触发，重置只发一次请求。
+- 匹配条数从标题下的元信息挪到条件条右侧（「筛选出 N 条」）；时间检索期间元信息不再显示「仅显示最近 N 天」，避免和「时间检索绕过保留窗口」自相矛盾。
+- 文案：删除不再使用的 `logs.rangeClear` / `logs.rangeActive` / `logs.rangeEarliest` / `logs.rangeNow`，新增 `logs.filterLabel` / `logs.rangeLabel` / `logs.resetFilters`，中英同步。
+- 顺带修既有偶发失败：`refresh-race` 里两个整棵挂载 App 的用例在 28 个并行 jsdom 环境下会顶到默认 5s 上限（本次新增日期控件后更容易命中，基线连跑 3 次全绿、改后 4 次挂 2 次），给这两个用例加 20s 超时上限，断言未改。
+- 验证：`vue-tsc` 通过；前端 28 文件 215 项测试连跑 3 次全绿；Vite production build 通过；vite dev + Playwright 在 1440 / 1120 两种宽度、中英两种语言下实测，覆盖默认态、只看失败的筛选态、重置与条数显示，未见裁切或错位。
+- 发布：提交 `806b84016ddf884fc88493d63a59df1db2211d4e`，annotated tag `v2.1.28`；先推 main 跑 CI #89（<https://github.com/wenzo001/jitter/actions/runs/46807691368>）确认 Windows + Ubuntu Rust 门禁全绿，再打 tag。发布流水线 #59（<https://github.com/wenzo001/jitter/actions/runs/46809400374>）全绿，五平台构建成功。Release 非 draft、非 prerelease，发布时间 `2026-12-02T04:26:36Z`；共 10 个资产（5 个 ZIP + 5 个 `.sha256`），名称与字节数经 Release API 核对（Windows 包 3,768,589 字节）。
+- 未复验项：本机 GitHub 下载通道（`github.com/.../releases/download` → `objects.githubusercontent.com`）仍然不通（node fetch `fetch failed`，连续 40 次重试全失败），ZIP 哈希、ZIP 完整性与成员名、匿名 Range 请求**未在本机复验**；网络恢复后需补 sidecar SHA-256 与 Range 206 校验。
 
 ### 6.0.15 日志时间范围检索（v2.1.27）
 
