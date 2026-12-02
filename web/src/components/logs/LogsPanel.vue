@@ -53,9 +53,6 @@ const meta = computed(() => {
   if (!logs.searching && logs.retentionDays > 0) {
     parts.push(t('logs.retentionWindow', { days: logs.retentionDays }))
   }
-  if (filtering.value) {
-    parts.push(t('logs.filterMatched', { count: logs.matchedTotal }))
-  }
   return parts.join(' · ')
 })
 
@@ -73,28 +70,6 @@ watch(
   { immediate: true },
 )
 
-// 换筛选口径：重新按新口径拉一次。
-// 筛选是在后端 SQL 层做的，所以这次返回的就是该口径下的全部匹配记录，
-// 不需要再点「加载更早的记录」往下翻。
-watch(
-  () => logs.outcome,
-  async () => {
-    expandedGroups.value = []
-    try {
-      await logs.load(tasks.selectedId, { reset: true, pageSize: app.config.logsPageSize })
-    } catch (error) {
-      app.setStatus(error instanceof Error ? error.message : String(error), true)
-    }
-  },
-)
-
-const rangeSummary = computed(() => {
-  if (!logs.searching) return ''
-  const from = logs.timeFrom?.replace('T', ' ') ?? t('logs.rangeEarliest')
-  const to = logs.timeTo?.replace('T', ' ') ?? t('logs.rangeNow')
-  return t('logs.rangeActive', { from, to })
-})
-
 async function reloadLogs() {
   expandedGroups.value = []
   try {
@@ -110,10 +85,12 @@ function onRangeChange(_dates: unknown, strings: [string, string] | null) {
   void reloadLogs()
 }
 
-function clearRange() {
+/** 一键清掉全部查询条件（结果口径 + 时间范围），回到默认检索。 */
+function resetFilters() {
   rangeValue.value = null
   logs.timeFrom = null
   logs.timeTo = null
+  if (logs.outcome !== 'all') logs.outcome = 'all'
   void reloadLogs()
 }
 
@@ -149,7 +126,9 @@ function openDetail(log: LogSummary) {
 /** 切换结果筛选口径（值来自分段控件，这里做一次白名单校验）。 */
 function onOutcomeChange(value: unknown) {
   if (value === 'all' || value === 'success' || value === 'failed' || value === 'skipped') {
+    if (value === logs.outcome) return
     logs.outcome = value
+    void reloadLogs()
   }
 }
 
@@ -189,15 +168,7 @@ const emptyText = computed(() => {
         </h2>
         <span v-if="meta" class="muted panel-meta">{{ meta }}</span>
       </div>
-      <div class="panel-actions">
-        <a-segmented
-          :value="logs.outcome"
-          size="small"
-          :options="outcomeOptions"
-          class="logs-filter"
-          :title="$t('logs.filterHint')"
-          @change="onOutcomeChange"
-        />
+      <div class="panel-actions panel-actions-end">
         <label class="logs-merge-toggle" :title="$t('logs.mergeHint')">
           <a-switch size="small" :checked="mergeEnabled" @change="mergeEnabled = $event" />
           <span class="muted">{{ $t('logs.mergeToggle') }}</span>
@@ -215,19 +186,38 @@ const emptyText = computed(() => {
       </div>
     </div>
 
-    <div class="logs-range-bar">
-      <a-range-picker
-        v-model:value="rangeValue"
-        :show-time="{ format: 'HH:mm' }"
-        format="YYYY-MM-DD HH:mm"
-        :title="t('logs.rangeHint')"
-        :placeholder="[t('logs.rangeStart'), t('logs.rangeEnd')]"
-        @change="onRangeChange"
-      />
-      <a-button v-if="logs.searching" size="small" type="text" @click="clearRange">
-        {{ $t('logs.rangeClear') }}
-      </a-button>
-      <span v-if="rangeSummary" class="muted logs-range-summary">{{ rangeSummary }}</span>
+    <!-- 查询条件区：独立一条，带底色与分隔线，和下面的结果列表明确分开。 -->
+    <div class="logs-filters">
+      <div class="logs-filter-field">
+        <span class="logs-filter-label">{{ $t('logs.filterLabel') }}</span>
+        <a-segmented
+          :value="logs.outcome"
+          size="small"
+          :options="outcomeOptions"
+          class="logs-filter"
+          :title="$t('logs.filterHint')"
+          @change="onOutcomeChange"
+        />
+      </div>
+      <div class="logs-filter-field logs-filter-field-end">
+        <span class="logs-filter-label">{{ $t('logs.rangeLabel') }}</span>
+        <a-range-picker
+          v-model:value="rangeValue"
+          class="logs-range-picker"
+          size="small"
+          :show-time="{ format: 'HH:mm' }"
+          format="YYYY-MM-DD HH:mm"
+          :title="t('logs.rangeHint')"
+          :placeholder="[t('logs.rangeStart'), t('logs.rangeEnd')]"
+          @change="onRangeChange"
+        />
+        <a-button v-if="filtering" size="small" type="text" @click="resetFilters">
+          {{ $t('logs.resetFilters') }}
+        </a-button>
+        <span v-if="filtering" class="logs-filter-count">
+          {{ t('logs.filterMatched', { count: logs.matchedTotal }) }}
+        </span>
+      </div>
     </div>
 
     <!-- 查询失败：明确说「加载失败 + 原因 + 重试」，绝不能伪装成「没有记录」。 -->
@@ -236,7 +226,6 @@ const emptyText = computed(() => {
       class="logs-error-alert"
       type="error"
       show-icon
-      style="margin: 0 12px 10px"
       :message="$t('logs.loadFailed', { error: logs.error })"
     >
       <template #action>

@@ -157,9 +157,9 @@ describe('LogsPanel 查询失败', () => {
     expect(wrapper.text()).toContain('时间范围')
     expect(wrapper.text()).not.toContain('仅显示最近')
 
-    const clear = wrapper.findAll('button').find((button) => button.text().includes('清除时间范围'))
-    expect(clear).toBeTruthy()
-    await clear!.trigger('click')
+    const reset = wrapper.findAll('button').find((button) => button.text().includes('重置'))
+    expect(reset).toBeTruthy()
+    await reset!.trigger('click')
     await flushPromises()
     const params = listLogs.mock.calls.at(-1)?.[1] as { from?: number; to?: number }
     expect(params.from).toBeUndefined()

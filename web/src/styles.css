@@ -267,6 +267,11 @@ body {
   min-width: 0;
 }
 
+/* 操作按钮靠右对齐：标题在左、操作在右，中间留白。 */
+.panel-actions-end {
+  justify-content: flex-end;
+}
+
 /* 标题 + 副信息归为一段：窄的时候整段按钮一起换行，不会只掉下一个按钮。 */
 .panel-head-main {
   display: flex;
@@ -678,24 +683,58 @@ body {
   white-space: nowrap;
 }
 
+/* 查询条件条：一整块独立区域，底色 + 分隔线，和下面的结果列表分开。 */
+.logs-filters {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 16px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+
 /* 结果筛选（全部 / 只看成功 / 只看失败 / 只看跳过）。 */
 .logs-filter {
   font-size: 12px;
-  margin-right: 4px;
 }
 
-.logs-range-bar {
-  display: flex;
+/* 标签 + 控件作为一个整体换行：不会出现标签留在上一行、控件掉到下一行。 */
+.logs-filter-field {
+  display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 0 12px 10px;
-  font-size: 12px;
+  gap: 6px;
+  min-width: 0;
 }
 
-.logs-range-summary {
+/* 右半边：时间范围 + 重置 + 条数。够宽时靠右对齐；换行后自然靠左，跟上一行左对齐。 */
+.logs-filter-field-end {
   min-width: 0;
-  overflow-wrap: anywhere;
+}
+
+.logs-filter-label {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* 固定宽度：时间控件不会忽宽忽窄，也不把后面的按钮挤走。 */
+.logs-range-picker {
+  width: 252px;
+  flex: none;
+}
+
+/* 生效中的条件条数，像后台列表的「共 N 条」。 */
+.logs-filter-count {
+  font-size: 12px;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.logs-error-alert {
+  margin: 12px 16px 0;
 }
 
 /* ---------- 日志 ---------- */
