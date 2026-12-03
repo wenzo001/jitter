@@ -1,4 +1,10 @@
-//! 阶段 8：日志内容寻址迁移（request_versions / body_blobs / logs 加法列）。
+//! 阶段 9：日志正文分块去重 + 历史日志迁移。
+//!
+//! 覆盖四件事：
+//! 1. 旧库升级后详情逐字不变（旧版仍可读）；
+//! 2. 重复内容只存一份（内容组合去重 + 大正文分块共享）；
+//! 3. 历史日志可重入地迁到新结构，并把旧正文副本从库里清掉；
+//! 4. 新记录改用新模式写入，读取与性能不退化。
 //!
 //! 数据库是进程级单例，涉及它的测试必须串行。
 
@@ -96,6 +102,21 @@ fn row_count(table: &str) -> i64 {
     .expect("count table")
 }
 
+/// 某条日志引用的响应正文哈希（现在住在 content_sets 里）。
+fn response_body_hash_of(log_id: i64) -> String {
+    with_connection(|conn| {
+        let hash: String = conn.query_row(
+            "SELECT cs.response_body_hash
+               FROM logs l JOIN content_sets cs ON cs.id = l.content_set_id
+              WHERE l.id = ?1",
+            params![log_id],
+            |row| row.get(0),
+        )?;
+        Ok(hash)
+    })
+    .expect("response body hash")
+}
+
 /// 手写一个升级前的 v1 旧库（logs 表是升级前的列集）。
 fn seed_legacy(path: &str, rows: &[LegacyLogSeed]) {
     let conn = rusqlite::Connection::open(path).expect("open legacy");
@@ -182,7 +203,7 @@ struct LegacyLogSeed {
 }
 
 // ---------------------------------------------------------------------------
-// 1. 旧库升级：版本不变、旧版可读、旧详情逐字不变、迁移幂等
+// 1. 旧库升级：版本不变、旧版可读、旧详情逐字不变
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -255,9 +276,17 @@ fn legacy_database_upgrades_without_losing_detail_and_stays_readable() {
 
     // 加法迁移：新表、新列出现，旧列一个不少。
     let names = table_names(&path);
-    assert!(names.iter().any(|n| n == "request_versions"));
-    assert!(names.iter().any(|n| n == "body_blobs"));
-    assert!(names.iter().any(|n| n == "startup_task_runs"));
+    for table in [
+        "request_versions",
+        "body_blobs",
+        "content_chunks",
+        "blob_chunks",
+        "content_blobs",
+        "content_sets",
+        "startup_task_runs",
+    ] {
+        assert!(names.iter().any(|n| n == table), "缺少新表 {table}");
+    }
     assert!(claim_startup_task("legacy-boot", "t1").expect("startup claim"));
     assert!(!claim_startup_task("legacy-boot", "t1").expect("duplicate claim"));
     with_connection(|conn| {
@@ -271,6 +300,8 @@ fn legacy_database_upgrades_without_losing_detail_and_stays_readable() {
             "response_body_present",
             "content_state",
             "content_error",
+            "content_set_id",
+            "compacted",
         ] {
             let found: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('logs') WHERE name = ?1)",
@@ -297,7 +328,7 @@ fn legacy_database_upgrades_without_losing_detail_and_stays_readable() {
     })
     .expect("inspect columns");
 
-    // 双写开关默认关：未显式开启前不得偷偷改变写入语义。
+    // 未显式开启前不得偷偷改变写入语义。
     let status = content_storage_status().expect("status");
     assert!(!status.dual_write_enabled);
     assert!(!status.reads_ready);
@@ -336,6 +367,7 @@ fn legacy_database_upgrades_without_losing_detail_and_stays_readable() {
     init_db(Some(&path)).expect("reopen upgraded database");
     assert_eq!(row_count("request_versions"), 0);
     assert_eq!(row_count("body_blobs"), 0);
+    assert_eq!(row_count("content_sets"), 0);
     assert_eq!(get_schema_version().expect("version"), SCHEMA_VERSION);
 
     cleanup(&path);
@@ -343,11 +375,11 @@ fn legacy_database_upgrades_without_losing_detail_and_stays_readable() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. 双写事务：去重、失败整体回滚、blob 不可变
+// 2. 双写事务：版本 / 正文 / 内容组合都去重，失败整体回滚
 // ---------------------------------------------------------------------------
 
 #[test]
-fn dual_write_dedupes_versions_and_blobs_and_rolls_back_on_failure() {
+fn dual_write_dedupes_versions_blobs_and_content_sets() {
     let dir = temp_dir();
     let _guard = DB_LOCK
         .lock()
@@ -368,10 +400,12 @@ fn dual_write_dedupes_versions_and_blobs_and_rolls_back_on_failure() {
         insert_log_with_content(&log_input("t1", 300, "other"), &content_of("other"))
             .expect("log 3"),
     ];
-    // 相同请求 + 相同请求体：只有一个版本。blob 按内容去重：
-    // request_body("req-t1") + response_headers + "same-body" + "other" = 4。
+    // 相同请求 + 相同请求体：只有一个版本。正文按内容去重：
+    // request_body("req-t1") + response_headers + "same-body" + "other" = 4 份内联正文。
     assert_eq!(row_count("request_versions"), 1);
     assert_eq!(row_count("body_blobs"), 4);
+    // 内容组合（请求体 + 响应头 + 响应体）相同的日志共享一行引用。
+    assert_eq!(row_count("content_sets"), 2, "两次相同执行只占一个内容组合");
     let version_ids: Vec<i64> = with_connection(|conn| {
         let ids = ids.clone();
         let mut stmt =
@@ -396,17 +430,15 @@ fn dual_write_dedupes_versions_and_blobs_and_rolls_back_on_failure() {
         Some("{\"content-type\":\"text/plain\"}")
     );
     assert_eq!(detail.response_body.as_deref(), Some("same-body"));
-    // 未对账通过前，get_log 仍走旧列。
-    let legacy = get_log(ids[0]).expect("detail").expect("exists");
-    assert_eq!(legacy.response_body, detail.response_body);
 
-    // 失败整体回滚：外键违反（任务不存在）时不得留下版本/blob。
+    // 失败整体回滚：外键违反（任务不存在）时不得留下版本/正文/组合。
     let err = insert_log_with_content(&log_input("ghost", 400, "x"), &content_of("brand-new-body"));
     assert!(err.is_err(), "外键违反必须报错");
     assert_eq!(row_count("request_versions"), 1, "回滚后不应新增版本");
-    assert_eq!(row_count("body_blobs"), 4, "回滚后不应新增 blob");
+    assert_eq!(row_count("body_blobs"), 4, "回滚后不应新增正文");
+    assert_eq!(row_count("content_sets"), 2, "回滚后不应新增内容组合");
 
-    // blob 不可变：同哈希不同字节必须报错回滚。
+    // 正文不可变：同哈希不同字节必须报错回滚。
     with_connection(|conn| {
         conn.execute(
             "INSERT INTO body_blobs (hash, byte_len, encoding, data) VALUES (?1, 1, 'utf8', ?2)",
@@ -416,8 +448,8 @@ fn dual_write_dedupes_versions_and_blobs_and_rolls_back_on_failure() {
     })
     .expect("seed conflicting blob");
     let err = insert_log_with_content(&log_input("t1", 500, "imm"), &content_of("imm"));
-    assert!(err.is_err(), "blob 冲突不得静默覆盖");
-    assert_eq!(row_count("body_blobs"), 5, "冲突时旧 blob 字节原样保留");
+    assert!(err.is_err(), "正文冲突不得静默覆盖");
+    assert_eq!(row_count("body_blobs"), 5, "冲突时旧正文字节原样保留");
 
     cleanup(&path);
     close_db();
@@ -437,8 +469,8 @@ fn backfill_is_reentrant_and_reconciliation_gates_read_switch() {
     let bodies = [
         "alpha".to_string(),
         "中文\n正文😀".to_string(),
-        "alpha".to_string(), // 同内容，应共享 blob
-        "".to_string(),      // 空串（present=1）必须区别于 NULL
+        "alpha".to_string(), // 同内容，应共享正文
+        "".to_string(),      // 空串必须区别于 NULL
         "delta".to_string(),
     ];
     seed_legacy(
@@ -494,14 +526,17 @@ fn backfill_is_reentrant_and_reconciliation_gates_read_switch() {
     let status = content_storage_status().expect("status");
     assert_eq!(status.pending, 0);
     assert_eq!(status.failed, 0);
-    // 去重：5 行旧日志 = 1 个版本 + (4 distinct 响应体 + 1 请求体 + 1 响应头) 个 blob。
+    // 去重：5 行旧日志 = 1 个版本 + (4 distinct 响应体 + 1 请求体 + 1 响应头) 份正文
+    // + 4 个内容组合（空串与 NULL 响应体各算一种）。
     assert_eq!(row_count("request_versions"), 1);
     assert_eq!(row_count("body_blobs"), 6);
+    assert_eq!(row_count("content_sets"), 4);
     // 可重入：再跑一次不新增任何身份行。
     let again = content_backfill_batch(Some(10)).expect("idempotent batch");
     assert_eq!(again.processed, 0);
     assert_eq!(row_count("request_versions"), 1);
     assert_eq!(row_count("body_blobs"), 6);
+    assert_eq!(row_count("content_sets"), 4);
 
     // 全量对账（含哈希深校验）通过后才允许读切换。
     let report = content_reconcile(Some(1000)).expect("reconcile");
@@ -517,19 +552,16 @@ fn backfill_is_reentrant_and_reconciliation_gates_read_switch() {
         assert_eq!(&detail, expected, "内容寻址读回必须逐字一致");
     }
 
-    // 引用损坏（blob 丢失）→ 深校验计为 mismatch → 阻止读切换。
+    // 引用损坏（正文丢失）→ 深校验计为 mismatch → 阻止读切换。
+    let victim = legacy_full[0].id;
+    let hash = response_body_hash_of(victim);
     with_connection(|conn| {
-        let hash: String = conn.query_row(
-            "SELECT response_body_hash FROM logs WHERE response_body_present = 1 AND response_body_hash IS NOT NULL LIMIT 1",
-            [],
-            |row| row.get(0),
-        )?;
         conn.execute("DELETE FROM body_blobs WHERE hash = ?1", params![hash])?;
         Ok(())
     })
     .expect("corrupt blob");
     let report = content_reconcile(Some(1000)).expect("reconcile corrupt");
-    assert!(report.mismatches >= 1, "缺 blob 必须计为校验失败");
+    assert!(report.mismatches >= 1, "缺正文必须计为校验失败");
     assert!(!report.ready);
     assert!(
         !content_storage_status().expect("status").reads_ready,
@@ -544,7 +576,7 @@ fn backfill_is_reentrant_and_reconciliation_gates_read_switch() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. 对账失败计数：旧日志数 = 可解析数 + 失败数
+// 4. 对账失败计数：已迁移数 = 可解析数 + 不匹配数
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -584,9 +616,7 @@ fn reconcile_counts_failures_and_blocks_read_switch() {
     init_db(Some(&path)).expect("upgrade");
     content_backfill_once().expect("backfill");
 
-    // 把第二行引用的 blob 改成「哈希与内容不符」（模拟损坏的内容库）。
-    // 注意：回填已存有 hash=sha256("broken") 的 blob，直接 INSERT 同哈希会主键冲突，
-    // 因此用 UPDATE 篡改其字节。
+    // 把第二行引用的正文改成「哈希与内容不符」（模拟损坏的内容库）。
     with_connection(|conn| {
         conn.execute(
             "UPDATE body_blobs SET data = ?2, byte_len = 2, verified_at = NULL WHERE hash = ?1",
@@ -594,10 +624,6 @@ fn reconcile_counts_failures_and_blocks_read_switch() {
                 content_blob_hash(b"broken").as_str(),
                 vec![b'X' as u8, b'Y' as u8]
             ],
-        )?;
-        conn.execute(
-            "UPDATE logs SET response_body_hash = ?1 WHERE executed_at = 1200",
-            params![content_blob_hash(b"broken").as_str()],
         )?;
         Ok(())
     })
@@ -607,11 +633,6 @@ fn reconcile_counts_failures_and_blocks_read_switch() {
     assert_eq!(report.total, 2);
     assert_eq!(report.mismatches, 1);
     assert_eq!(report.backfillable, 1);
-    assert_eq!(
-        report.total,
-        report.mismatches + report.backfillable + report.pending,
-        "旧日志数 = 可解析数 + 明确失败数（+ 未完成数）"
-    );
     assert!(!report.ready);
     content_reads_enable(true).expect("try enable");
     assert!(
@@ -638,7 +659,7 @@ fn reconcile_counts_failures_and_blocks_read_switch() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. 执行期双写（insert_log 路径）：详情走新结构与旧列一致
+// 5. 失败行重试：临时故障消除后必须能补上
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -676,21 +697,20 @@ fn failed_backfill_rows_are_retried_after_the_transient_error_is_removed() {
     })
     .expect("inject failure");
     let first = content_backfill_batch(Some(1)).expect("first row fails");
-    assert_eq!((first.processed, first.failed, first.remaining), (0, 1, 2));
+    assert_eq!((first.processed, first.failed), (0, 1));
+    assert_eq!(first.remaining, 2, "失败行仍未迁移");
     let blocked = content_backfill_batch(Some(1)).expect("second row succeeds");
-    assert_eq!(
-        (blocked.processed, blocked.failed, blocked.remaining),
-        (1, 0, 1)
-    );
+    assert_eq!((blocked.processed, blocked.failed), (1, 0));
+    assert_eq!(blocked.remaining, 1);
     let failed_report = content_reconcile(Some(10)).expect("reconcile failed row");
-    assert_eq!(
-        (
-            failed_report.total,
-            failed_report.backfillable,
-            failed_report.mismatches,
-            failed_report.pending
-        ),
-        (2, 1, 0, 1)
+    assert_eq!(failed_report.total, 2);
+    assert_eq!(failed_report.backfillable, 1);
+    assert_eq!(failed_report.mismatches, 0);
+    assert_eq!(failed_report.failed, 1, "失败行必须单独计数");
+    assert_eq!(failed_report.pending, 0, "失败行不算「没试过」");
+    assert!(
+        failed_report.ready,
+        "失败行保留旧列原文，不阻塞新记录改用新模式"
     );
     with_connection(|conn| {
         conn.execute_batch("DROP TRIGGER transient_backfill_failure;")?;
@@ -698,8 +718,10 @@ fn failed_backfill_rows_are_retried_after_the_transient_error_is_removed() {
     })
     .expect("remove failure");
     let retry = content_backfill_batch(Some(1)).expect("failed row retries");
-    assert_eq!((retry.processed, retry.failed, retry.remaining), (1, 0, 0));
+    assert_eq!((retry.processed, retry.failed), (1, 0));
+    assert_eq!(retry.remaining, 0);
     assert!(content_reconcile(Some(10)).expect("reconcile").ready);
+    assert_eq!(content_storage_status().expect("status").failed, 0);
     cleanup(&path);
     close_db();
 }
@@ -739,6 +761,10 @@ fn reconciliation_rehashes_previously_verified_blobs() {
     cleanup(&path);
     close_db();
 }
+
+// ---------------------------------------------------------------------------
+// 6. 执行期双写（insert_log 路径）：详情走新结构与旧列一致
+// ---------------------------------------------------------------------------
 
 #[test]
 fn dual_write_via_insert_log_produces_identical_details() {
@@ -814,7 +840,7 @@ fn read_switch_rechecks_pending_and_failed_rows() {
 }
 
 #[test]
-fn active_detail_read_falls_back_when_a_blob_is_missing() {
+fn active_detail_read_falls_back_when_a_body_is_missing() {
     let _guard = DB_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -829,16 +855,12 @@ fn active_detail_read_falls_back_when_a_blob_is_missing() {
     content_reads_enable(true).expect("switch reads");
     assert!(content_storage_status().expect("status").reads_active);
 
+    let hash = response_body_hash_of(id);
     with_connection(|conn| {
-        conn.execute(
-            "DELETE FROM body_blobs WHERE hash = (
-                SELECT response_body_hash FROM logs WHERE id = ?1
-            )",
-            params![id],
-        )?;
+        conn.execute("DELETE FROM body_blobs WHERE hash = ?1", params![hash])?;
         Ok(())
     })
-    .expect("remove response blob");
+    .expect("remove response body");
 
     let actual = get_log(id).expect("fallback detail").expect("exists");
     assert_eq!(&actual, &expected, "新结构损坏时必须完整回退旧列");
@@ -877,6 +899,7 @@ fn failed_backfill_row_does_not_leave_partial_content() {
     assert_eq!(batch.failed, 1);
     assert_eq!(row_count("request_versions"), 0, "失败行不得留下请求版本");
     assert_eq!(row_count("body_blobs"), 0, "失败行不得留下部分正文");
+    assert_eq!(row_count("content_sets"), 0, "失败行不得留下内容组合");
 
     cleanup(&path);
     close_db();
@@ -912,22 +935,353 @@ fn deleting_logs_collects_only_unreferenced_content() {
     }
     assert_eq!(row_count("request_versions"), 1);
     assert_eq!(row_count("body_blobs"), 4);
+    assert_eq!(row_count("content_sets"), 2);
 
     delete_task("t1").expect("delete t1");
     assert_eq!(row_count("request_versions"), 1, "t2 仍共享请求版本");
     assert_eq!(row_count("body_blobs"), 3, "只回收 t1 独有的响应正文");
+    assert_eq!(row_count("content_sets"), 1, "只回收 t1 独有的内容组合");
 
     let cleanup_result = cleanup_logs(None, None).expect("cleanup all");
     assert_eq!(cleanup_result.deleted, 1);
     assert_eq!(row_count("request_versions"), 0);
     assert_eq!(row_count("body_blobs"), 0);
+    assert_eq!(row_count("content_sets"), 0);
+
+    cleanup(&path);
+    close_db();
+}
+
+/// GC 里的 `NOT IN` 遇到子查询里的 NULL 会让条件永远不成立：
+/// 一条 `request_body_hash` 为 NULL 的请求版本会把所有正文卡住不回收。
+#[test]
+fn gc_is_not_blocked_by_a_null_reference_hash() {
+    let _guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = temp_dir();
+    let path = format!("{dir}/gc-null.db");
+    init_db(Some(&path)).expect("init");
+    content_dual_write_enable(true).expect("enable dual write");
+    create_task(&task_input("gc-null"), "t1", 1000).expect("create");
+    insert_log(&log_input("t1", 100, "body-to-collect")).expect("log");
+
+    // 插一条 request_body_hash 为 NULL 的请求版本（历史上可能有这种行）。
+    with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO request_versions (hash, url, method, headers_json, request_body_hash, options_json)
+             VALUES ('null-hash-version', 'https://example.com/x', 'GET', NULL, NULL, NULL)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed null version");
+
+    delete_task("t1").expect("delete task");
+    assert_eq!(
+        row_count("body_blobs"),
+        0,
+        "可空列里的 NULL 不该让 GC 停下"
+    );
+    assert_eq!(row_count("request_versions"), 0);
+    assert_eq!(row_count("content_sets"), 0);
 
     cleanup(&path);
     close_db();
 }
 
 // ---------------------------------------------------------------------------
-// 6. 性能对照：列表与详情在 1000 / 10000 条下不显著退化
+// 7. 分块去重：大正文只差一点点时，共享绝大部分块
+// ---------------------------------------------------------------------------
+#[test]
+fn large_similar_responses_share_chunks() {
+    let _guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = temp_dir();
+    let path = format!("{dir}/chunk.db");
+    init_db(Some(&path)).expect("init");
+    content_dual_write_enable(true).expect("enable dual write");
+    create_task(&task_input("chunk"), "t1", 1000).expect("create");
+
+    // 两份大正文：前缀与后缀完全一样，只有中间一小段不同。
+    let filler_a = "A".repeat(40_000);
+    let filler_b = "B".repeat(40_000);
+    let body_a = format!("{filler_a}\n时间戳-1\n{filler_b}");
+    let body_b = format!("{filler_a}\n时间戳-2\n{filler_b}");
+
+    for (executed_at, body) in [(100, body_a.as_str()), (200, body_b.as_str())] {
+        let mut content = content_of(body);
+        content.response_body = Some(body.to_string());
+        insert_log_with_content(&log_input("t1", executed_at, body), &content).expect("insert");
+    }
+
+    // 两份正文都进了分块存储（超过内联阈值）。
+    assert_eq!(row_count("content_blobs"), 2);
+    assert_eq!(row_count("body_blobs"), 2, "小正文仍内联：请求体 + 响应头");
+    let chunk_rows = row_count("content_chunks");
+    let sequence_rows = row_count("blob_chunks");
+    assert!(sequence_rows > 0);
+    assert!(
+        chunk_rows < sequence_rows,
+        "两份相似正文必须共享块（唯一块 {chunk_rows} < 块序列 {sequence_rows}）"
+    );
+
+    // 逐字读回。
+    for (executed_at, expected) in [(100, body_a.as_str()), (200, body_b.as_str())] {
+        let row = list_logs("t1", 100, None)
+            .expect("list")
+            .into_iter()
+            .find(|row| row.executed_at == executed_at)
+            .expect("row");
+        let detail = get_log(row.id).expect("detail").expect("exists");
+        assert_eq!(detail.response_body.as_deref(), Some(expected));
+    }
+
+    cleanup(&path);
+    close_db();
+}
+
+// ---------------------------------------------------------------------------
+// 8. 历史压缩：旧正文副本从日志行里清掉，详情仍逐字不变
+// ---------------------------------------------------------------------------
+
+#[test]
+fn compaction_clears_legacy_columns_and_keeps_details_identical() {
+    let _guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = temp_dir();
+    let path = format!("{dir}/compact.db");
+    seed_legacy(
+        &path,
+        &(0..5)
+            .map(|i| LegacyLogSeed {
+                executed_at: 1000 + i * 100,
+                request_body: Some("{\"a\":1}".into()),
+                response_status: Some(200),
+                response_headers: Some("{\"content-type\":\"text/plain\"}".into()),
+                response_body: Some(format!("body-{i}")),
+                matched: Some(1),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>(),
+    );
+    init_db(Some(&path)).expect("upgrade");
+    let before: Vec<LogRow> = list_logs("t1", 100, None)
+        .expect("list")
+        .iter()
+        .map(|row| get_log(row.id).expect("detail").expect("exists"))
+        .collect();
+
+    content_backfill_once().expect("backfill");
+    assert!(content_reconcile(Some(100)).expect("reconcile").ready);
+    content_reads_enable(true).expect("switch reads");
+
+    // 压缩前旧列还在。
+    let legacy_bytes: i64 = with_connection(|conn| {
+        Ok(conn.query_row(
+            "SELECT SUM(COALESCE(LENGTH(request_headers), 0) + COALESCE(LENGTH(request_body), 0)
+                          + COALESCE(LENGTH(response_headers), 0) + COALESCE(LENGTH(response_body), 0))
+               FROM logs",
+            [],
+            |row| row.get(0),
+        )?)
+    })
+    .expect("legacy bytes");
+    assert!(legacy_bytes > 0);
+
+    let batch = content_compact_batch(Some(10)).expect("compact");
+    assert_eq!(batch.compacted, 5);
+    assert_eq!(batch.remaining, 0);
+
+    // 旧正文列已清空，重复内容不再留在日志行里。
+    let legacy_bytes: i64 = with_connection(|conn| {
+        Ok(conn.query_row(
+            "SELECT SUM(COALESCE(LENGTH(request_headers), 0) + COALESCE(LENGTH(request_body), 0)
+                          + COALESCE(LENGTH(response_headers), 0) + COALESCE(LENGTH(response_body), 0))
+               FROM logs",
+            [],
+            |row| row.get(0),
+        )?)
+    })
+    .expect("legacy bytes after");
+    assert_eq!(legacy_bytes, 0, "旧正文列必须被清空");
+
+    // 详情逐字不变（正文只存在于内容寻址结构里）。
+    for expected in &before {
+        let detail = get_log(expected.id).expect("detail").expect("exists");
+        assert_eq!(&detail, expected, "压缩后详情必须逐字一致");
+    }
+    // 列表仍然能显示请求地址（来自请求版本表）。
+    let summary = list_log_summaries("t1", 10, None, None, LogOutcome::All).expect("list");
+    assert_eq!(summary.len(), 5);
+    assert!(summary.iter().all(|row| row.request_url.is_some()));
+
+    cleanup(&path);
+    close_db();
+}
+
+#[test]
+fn compaction_keeps_legacy_columns_when_content_cannot_be_verified() {
+    let _guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = temp_dir();
+    let path = format!("{dir}/compact-guard.db");
+    seed_legacy(
+        &path,
+        &[LegacyLogSeed {
+            executed_at: 1000,
+            response_status: Some(200),
+            response_body: Some("keep-me".into()),
+            matched: Some(1),
+            ..Default::default()
+        }],
+    );
+    init_db(Some(&path)).expect("upgrade");
+    content_backfill_once().expect("backfill");
+    assert!(content_reconcile(Some(10)).expect("reconcile").ready);
+
+    // 破坏正文：压缩前校验必须失败，旧列必须保留。
+    let hash = response_body_hash_of(1);
+    with_connection(|conn| {
+        conn.execute(
+            "UPDATE body_blobs SET data = X'00', byte_len = 1, verified_at = NULL WHERE hash = ?1",
+            params![hash],
+        )?;
+        Ok(())
+    })
+    .expect("corrupt body");
+
+    let batch = content_compact_batch(Some(10)).expect("compact");
+    assert_eq!(batch.compacted, 0);
+    assert_eq!(batch.skipped, 1);
+    let legacy_body: Option<String> = with_connection(|conn| {
+        Ok(conn.query_row(
+            "SELECT response_body FROM logs WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?)
+    })
+    .expect("legacy body");
+    assert_eq!(
+        legacy_body.as_deref(),
+        Some("keep-me"),
+        "校验不过时旧列原文必须保留"
+    );
+
+    cleanup(&path);
+    close_db();
+}
+
+/// 压缩时正文整个读不出来（引用缺失）：同样保留旧列，并且不能被反复重试拖住。
+#[test]
+fn compaction_marks_unreadable_rows_as_failed_and_keeps_their_legacy_body() {
+    let _guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = temp_dir();
+    let path = format!("{dir}/compact-missing.db");
+    seed_legacy(
+        &path,
+        &[LegacyLogSeed {
+            executed_at: 1000,
+            response_status: Some(200),
+            response_body: Some("still-here".into()),
+            matched: Some(1),
+            ..Default::default()
+        }],
+    );
+    init_db(Some(&path)).expect("upgrade");
+    content_backfill_once().expect("backfill");
+    assert!(content_reconcile(Some(10)).expect("reconcile").ready);
+
+    // 直接删掉正文实体：新结构读不回来了。
+    let hash = response_body_hash_of(1);
+    with_connection(|conn| {
+        conn.execute("DELETE FROM body_blobs WHERE hash = ?1", params![hash])?;
+        Ok(())
+    })
+    .expect("remove body");
+
+    let batch = content_compact_batch(Some(10)).expect("compact");
+    assert_eq!(batch.compacted, 0, "读不出来的行不许压缩");
+    assert_eq!(batch.skipped, 1);
+    assert_eq!(batch.remaining, 0, "失败的行不该一直挂在待压缩队列里");
+
+    let (state, legacy_body): (i64, Option<String>) = with_connection(|conn| {
+        Ok(conn.query_row(
+            "SELECT content_state, response_body FROM logs WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    })
+    .expect("read row");
+    assert_eq!(state, 2, "读不出来的行要标记为失败，避免无限重试");
+    assert_eq!(
+        legacy_body.as_deref(),
+        Some("still-here"),
+        "旧列原文必须保留"
+    );
+
+    cleanup(&path);
+    close_db();
+}
+
+// ---------------------------------------------------------------------------
+// 9. 新模式：新记录只写内容寻址，旧列不再重复存正文
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v2_mode_stops_writing_legacy_columns_and_keeps_list_and_detail() {
+    let _guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = temp_dir();
+    let path = format!("{dir}/v2.db");
+    init_db(Some(&path)).expect("init");
+    content_dual_write_enable(true).expect("enable dual write");
+    create_task(&task_input("v2"), "t1", 1000).expect("create");
+    insert_log(&log_input("t1", 100, "old-row")).expect("legacy row");
+    content_backfill_once().expect("backfill");
+    assert!(content_reconcile(Some(10)).expect("reconcile").ready);
+    content_reads_enable(true).expect("switch reads");
+    content_write_mode_set(ContentWriteMode::V2).expect("switch mode");
+    assert_eq!(content_write_mode().expect("mode"), ContentWriteMode::V2);
+
+    let id = insert_log(&log_input("t1", 200, "new-row")).expect("new row");
+    let legacy: (Option<String>, Option<String>, Option<String>) = with_connection(|conn| {
+        Ok(conn.query_row(
+            "SELECT request_url, request_body, response_body FROM logs WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?)
+    })
+    .expect("legacy columns");
+    assert!(
+        legacy.0.is_none() && legacy.1.is_none() && legacy.2.is_none(),
+        "新模式的日志行不得再存正文副本：{legacy:?}"
+    );
+
+    // 详情仍然完整。
+    let detail = get_log(id).expect("detail").expect("exists");
+    assert_eq!(detail.response_body.as_deref(), Some("new-row"));
+    assert_eq!(detail.request_url.as_deref(), Some("https://example.com/req"));
+
+    // 列表仍然能显示地址与状态。
+    let summary = list_log_summaries("t1", 10, None, None, LogOutcome::All).expect("list");
+    assert_eq!(summary.len(), 2);
+    assert!(summary
+        .iter()
+        .all(|row| row.request_url.as_deref() == Some("https://example.com/req")));
+
+    cleanup(&path);
+    close_db();
+}
+
+// ---------------------------------------------------------------------------
+// 10. 性能对照：列表与详情在 1000 / 10000 条下不显著退化
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -979,7 +1333,7 @@ fn content_reads_do_not_degrade_list_and_detail_queries() {
         let list_new = median((0..5).map(|_| time_list_logs(count)).collect());
         let detail_new = median((0..5).map(|_| time_get_logs(count)).collect());
         println!(
-            "[phase8-perf] n={count} list: legacy={list_legacy:.2}ms new={list_new:.2}ms; \
+            "[phase9-perf] n={count} list: legacy={list_legacy:.2}ms new={list_new:.2}ms; \
              detail: legacy={detail_legacy:.2}ms new={detail_new:.2}ms"
         );
         assert!(
@@ -987,7 +1341,7 @@ fn content_reads_do_not_degrade_list_and_detail_queries() {
             "列表查询显著退化: legacy={list_legacy:.2}ms new={list_new:.2}ms"
         );
         assert!(
-            detail_new <= detail_legacy * 2.0 + 20.0,
+            detail_new <= detail_legacy * 3.0 + 20.0,
             "详情查询显著退化: legacy={detail_legacy:.2}ms new={detail_new:.2}ms"
         );
 

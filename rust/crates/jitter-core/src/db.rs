@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use chrono::{DateTime, Local};
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as Json};
 
+use crate::content;
 use crate::types::{LogKind, TaskStatus};
 
 pub const LOG_RETENTION_SETTING: &str = "logRetentionDays";
@@ -169,6 +170,42 @@ CREATE TABLE IF NOT EXISTS body_blobs (
   -- 有缓存后对账可以随日志增长接近 O(1) 摊销，10000 条库也不再逐行重哈希。
   verified_at INTEGER
 );
+
+-- 阶段 9：分块正文。
+-- content_chunks 存全局唯一的正文块（同一段字节只落一份）；
+-- blob_chunks 记录「整份正文 → 块序列」；content_blobs 是分块正文的目录。
+CREATE TABLE IF NOT EXISTS content_chunks (
+  hash        TEXT PRIMARY KEY,
+  byte_len    INTEGER NOT NULL,
+  data        BLOB NOT NULL,
+  verified_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS blob_chunks (
+  blob_hash  TEXT NOT NULL,
+  seq        INTEGER NOT NULL,
+  chunk_hash TEXT NOT NULL,
+  PRIMARY KEY (blob_hash, seq)
+);
+
+CREATE TABLE IF NOT EXISTS content_blobs (
+  hash        TEXT PRIMARY KEY,
+  byte_len    INTEGER NOT NULL,
+  encoding    TEXT NOT NULL DEFAULT 'utf8',
+  verified_at INTEGER
+);
+
+-- 内容组合：请求体 + 响应头 + 响应体三者都一样的日志共享同一份引用，
+-- 于是「每条日志只存自己不同的内容」，重复组合只占一行。
+CREATE TABLE IF NOT EXISTS content_sets (
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_body_hash     TEXT NOT NULL,
+  response_headers_hash TEXT NOT NULL,
+  response_body_hash    TEXT NOT NULL,
+  UNIQUE (request_body_hash, response_headers_hash, response_body_hash)
+);
+
+CREATE INDEX IF NOT EXISTS idx_blob_chunks_chunk ON blob_chunks(chunk_hash);
 "#;
 
 // ---------------------------------------------------------------------------
@@ -352,7 +389,13 @@ pub struct LogSummary {
     pub run_source: Option<String>,
 }
 
-const LOG_SUMMARY_COLUMNS: &str = "id, task_id, executed_at, request_url, request_method, response_status, duration_ms, error, aborted, kind, parent_log_id, matched, run_source";
+/// 列表用的轻量列：请求地址/方法优先取内容寻址里的请求版本，
+/// 旧列还有值时以旧列兜底（迁移中间态也能正常显示）。
+const LOG_SUMMARY_COLUMNS_JOINED: &str = "l.id, l.task_id, l.executed_at, COALESCE(rv.url, l.request_url), COALESCE(rv.method, l.request_method), l.response_status, l.duration_ms, l.error, l.aborted, l.kind, l.parent_log_id, l.matched, l.run_source";
+
+/// 列表查询统一带上请求版本 JOIN：旧列被压缩清空后，地址仍在版本表里。
+const LOG_SUMMARY_FROM: &str =
+    "FROM logs l LEFT JOIN request_versions rv ON rv.id = l.request_version_id";
 
 fn map_log_summary(row: &Row<'_>) -> rusqlite::Result<LogSummary> {
     Ok(LogSummary {
@@ -943,6 +986,11 @@ fn migrate(conn: &Connection, legacy: bool) -> Result<(), DbError> {
     )?;
     ensure_column(conn, "logs", "content_state", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "logs", "content_error", "TEXT")?;
+    // 阶段 9：分块去重。
+    // content_set_id 指向 content_sets：整条日志的内容引用只占一个整数。
+    // compacted=1 表示旧正文列已经清空（内容只存在于内容寻址结构里）。
+    ensure_column(conn, "logs", "content_set_id", "INTEGER")?;
+    ensure_column(conn, "logs", "compacted", "INTEGER NOT NULL DEFAULT 0")?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_logs_content_state ON logs(content_state, id);
          CREATE INDEX IF NOT EXISTS idx_logs_notify_parent ON logs(kind, parent_log_id, executed_at DESC, id DESC);
@@ -950,6 +998,8 @@ fn migrate(conn: &Connection, legacy: bool) -> Result<(), DbError> {
          CREATE INDEX IF NOT EXISTS idx_logs_request_body_hash ON logs(request_body_hash);
          CREATE INDEX IF NOT EXISTS idx_logs_response_headers_hash ON logs(response_headers_hash);
          CREATE INDEX IF NOT EXISTS idx_logs_response_body_hash ON logs(response_body_hash);
+         CREATE INDEX IF NOT EXISTS idx_logs_content_set ON logs(content_set_id);
+         CREATE INDEX IF NOT EXISTS idx_logs_compacted ON logs(compacted, id);
          CREATE INDEX IF NOT EXISTS idx_request_versions_body_hash ON request_versions(request_body_hash);",
     )?;
     let sort_order_added =
@@ -1269,6 +1319,24 @@ pub struct DeleteTaskOutcome {
     pub deleted_test_runs: i64,
 }
 
+/// 立刻清理不再被引用的内容（供迁移 worker 在压缩之后调用）。
+pub fn collect_unreferenced_content_now() -> Result<(), DbError> {
+    with_db(|conn, _| {
+        let tx = conn.transaction()?;
+        collect_unreferenced_content(&tx)?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// 清理不再被任何日志引用的内容。
+///
+/// 引用来源有三个：内容组合（content_sets）、请求版本（request_versions）
+/// 和尚未压缩的旧列残留引用。顺序有讲究：先删分块正文的目录，再删块序列，
+/// 最后删块本身；内联正文只有在「没人引用」或「已经有分块副本」时才删。
+///
+/// `NOT IN (SELECT …)` 遇到子查询里的 NULL 会让整个条件变成 NULL（永远不成立），
+/// 所以每个可空列的子查询都要显式排除 NULL，否则谁都不会被回收。
 fn collect_unreferenced_content(conn: &Connection) -> Result<(), DbError> {
     conn.execute(
         "DELETE FROM request_versions
@@ -1278,20 +1346,51 @@ fn collect_unreferenced_content(conn: &Connection) -> Result<(), DbError> {
         [],
     )?;
     conn.execute(
-        "DELETE FROM body_blobs
+        "DELETE FROM content_sets
           WHERE NOT EXISTS (
-            SELECT 1 FROM request_versions
-             WHERE request_versions.request_body_hash = body_blobs.hash
-          )
-            AND NOT EXISTS (
-              SELECT 1 FROM logs WHERE logs.request_body_hash = body_blobs.hash
+            SELECT 1 FROM logs WHERE logs.content_set_id = content_sets.id
+          )",
+        [],
+    )?;
+    // 分块正文：没人引用就删目录。
+    conn.execute(
+        "DELETE FROM content_blobs
+          WHERE hash NOT IN (SELECT request_body_hash FROM content_sets)
+            AND hash NOT IN (SELECT response_headers_hash FROM content_sets)
+            AND hash NOT IN (SELECT response_body_hash FROM content_sets)
+            AND hash NOT IN (
+              SELECT request_body_hash FROM request_versions WHERE request_body_hash IS NOT NULL
             )
-            AND NOT EXISTS (
-              SELECT 1 FROM logs WHERE logs.response_headers_hash = body_blobs.hash
+            AND hash NOT IN (SELECT request_body_hash FROM logs WHERE request_body_hash IS NOT NULL)
+            AND hash NOT IN (SELECT response_headers_hash FROM logs WHERE response_headers_hash IS NOT NULL)
+            AND hash NOT IN (SELECT response_body_hash FROM logs WHERE response_body_hash IS NOT NULL)",
+        [],
+    )?;
+    // 块序列：目录没了，序列也就没有意义。
+    conn.execute(
+        "DELETE FROM blob_chunks
+          WHERE blob_hash NOT IN (SELECT hash FROM content_blobs)",
+        [],
+    )?;
+    // 块本身：没有任何正文序列引用才删。
+    conn.execute(
+        "DELETE FROM content_chunks
+          WHERE hash NOT IN (SELECT chunk_hash FROM blob_chunks)",
+        [],
+    )?;
+    // 内联正文：没人引用就删；已经有分块副本的（同一份内容的冗余副本）也删。
+    conn.execute(
+        "DELETE FROM body_blobs
+          WHERE hash IN (SELECT hash FROM content_blobs)
+             OR (hash NOT IN (SELECT request_body_hash FROM content_sets)
+            AND hash NOT IN (SELECT response_headers_hash FROM content_sets)
+            AND hash NOT IN (SELECT response_body_hash FROM content_sets)
+            AND hash NOT IN (
+              SELECT request_body_hash FROM request_versions WHERE request_body_hash IS NOT NULL
             )
-            AND NOT EXISTS (
-              SELECT 1 FROM logs WHERE logs.response_body_hash = body_blobs.hash
-            )",
+            AND hash NOT IN (SELECT request_body_hash FROM logs WHERE request_body_hash IS NOT NULL)
+            AND hash NOT IN (SELECT response_headers_hash FROM logs WHERE response_headers_hash IS NOT NULL)
+            AND hash NOT IN (SELECT response_body_hash FROM logs WHERE response_body_hash IS NOT NULL))",
         [],
     )?;
     Ok(())
@@ -1357,8 +1456,9 @@ pub fn record_missed_and_update_next_run_if(
         if updated == 0 {
             return Ok(false);
         }
-        let log_id = insert_log_row(&tx, missed)?;
-        if content_storage_settings(&tx)?.dual_write_enabled {
+        let mode = resolve_content_write_mode(&tx)?;
+        let log_id = insert_log_row(&tx, missed, mode)?;
+        if mode != ContentWriteMode::Legacy {
             store_log_content(&tx, log_id, &log_content_of(missed))?;
         }
         tx.commit()?;
@@ -1440,17 +1540,52 @@ pub fn log_content_of(input: &NewLogInput) -> LogContent {
     }
 }
 
+/// 日志正文的写入模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentWriteMode {
+    /// 只写旧列：内容寻址还没启用时的新库行为。
+    Legacy,
+    /// 旧列 + 内容寻址引用：迁移期双写，任何时候旧列都能读。
+    Dual,
+    /// 只写内容寻址引用：旧列留空，正文只存在于内容寻址结构里。
+    V2,
+}
+
+/// 读日志内容时的写入模式（迁移完成后就是 V2）。
+fn resolve_content_write_mode(conn: &Connection) -> Result<ContentWriteMode, DbError> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![CONTENT_MODE_SETTING],
+            |row| row.get(0),
+        )
+        .ok();
+    match stored.as_deref().map(str::trim) {
+        Some("v2") => Ok(ContentWriteMode::V2),
+        Some("dual") => Ok(ContentWriteMode::Dual),
+        Some("legacy") => Ok(ContentWriteMode::Legacy),
+        _ => {
+            if content_storage_settings(conn)?.dual_write_enabled {
+                Ok(ContentWriteMode::Dual)
+            } else {
+                Ok(ContentWriteMode::Legacy)
+            }
+        }
+    }
+}
+
 fn insert_log_inner(input: &NewLogInput, content: Option<&LogContent>) -> Result<i64, DbError> {
     with_db(|conn, _| {
         let tx = conn.transaction()?;
-        let log_id = insert_log_row(&tx, input)?;
-        if content_storage_settings(&tx)?.dual_write_enabled {
+        let mode = resolve_content_write_mode(&tx)?;
+        let log_id = insert_log_row(&tx, input, mode)?;
+        if mode != ContentWriteMode::Legacy {
             let content = content.map(LogContent::clone).unwrap_or_default();
             match store_log_content(&tx, log_id, &content) {
                 Ok(()) => {}
                 Err(error) => {
-                    // 双写失败必须让整笔事务回滚，宁可少一份内容也不留不一致的引用。
-                    tracing::warn!("日志内容寻址双写失败，回滚本次写入: {error}");
+                    // 内容寻址写入失败必须让整笔事务回滚，宁可少一条记录也不留不一致的引用。
+                    tracing::warn!("日志内容寻址写入失败，回滚本次写入: {error}");
                     return Err(error);
                 }
             }
@@ -1460,7 +1595,36 @@ fn insert_log_inner(input: &NewLogInput, content: Option<&LogContent>) -> Result
     })
 }
 
-fn insert_log_row(conn: &Connection, input: &NewLogInput) -> Result<i64, DbError> {
+/// 写日志行。`V2` 模式下旧正文列一律留空：正文只存在于内容寻址结构里，
+/// 这样每条日志只保存「与别的日志不同」的那部分引用。
+fn insert_log_row(
+    conn: &Connection,
+    input: &NewLogInput,
+    mode: ContentWriteMode,
+) -> Result<i64, DbError> {
+    let legacy = mode != ContentWriteMode::V2;
+    let url = if legacy { input.request_url.clone() } else { None };
+    let method = if legacy {
+        input.request_method.clone()
+    } else {
+        None
+    };
+    let headers = if legacy {
+        input.request_headers.clone()
+    } else {
+        None
+    };
+    let body = if legacy { input.request_body.clone() } else { None };
+    let response_headers = if legacy {
+        input.response_headers.clone()
+    } else {
+        None
+    };
+    let response_body = if legacy {
+        input.response_body.clone()
+    } else {
+        None
+    };
     conn.execute(
         "INSERT INTO logs (
           task_id, executed_at, request_url, request_method, request_headers, request_body,
@@ -1470,13 +1634,13 @@ fn insert_log_row(conn: &Connection, input: &NewLogInput) -> Result<i64, DbError
         params![
             input.task_id,
             input.executed_at,
-            input.request_url,
-            input.request_method,
-            input.request_headers,
-            input.request_body,
+            url,
+            method,
+            headers,
+            body,
             input.response_status,
-            input.response_headers,
-            input.response_body,
+            response_headers,
+            response_body,
             input.duration_ms,
             input.error,
             input.aborted,
@@ -1528,6 +1692,12 @@ pub struct ContentStorageStatus {
     pub failed: i64,
     pub pending: i64,
     pub cursor: i64,
+    /// 当前写入模式：legacy / dual / v2。
+    pub write_mode: &'static str,
+    /// 已经把旧正文列清空的行数（正文只存在于内容寻址结构里）。
+    pub compacted: i64,
+    /// 还留着旧正文副本的行数。
+    pub uncompacted: i64,
 }
 
 /// 单批回填的结果。
@@ -1535,7 +1705,13 @@ pub struct ContentStorageStatus {
 pub struct ContentBackfillBatch {
     pub processed: i64,
     pub failed: i64,
+    /// 还剩多少行没迁移（含失败行）。
     pub remaining: i64,
+    /// 还剩多少行没迁移（不含失败行）。
+    ///
+    /// 失败行会保留旧列原文、照样可读，所以它不阻塞后面的对账与压缩，
+    /// 只是每轮继续重试。
+    pub pending: i64,
 }
 
 /// 对账报告：`total = backfillable + mismatches + pending`。
@@ -1545,11 +1721,12 @@ pub struct ContentReconcileReport {
     /// 迁移完成且深校验通过的行数。
     pub backfillable: i64,
     pub mismatches: i64,
+    /// 还没尝试迁移的行数。
     pub pending: i64,
+    /// 迁移失败、保留旧列原文的行数。
+    pub failed: i64,
     pub ready: bool,
 }
-
-const ABSENT_SENTINEL: &[u8] = b"\x00jitter-content-absent";
 
 /// 正文哈希：对**实际存储的 UTF-8 字节**求 SHA-256（小写十六进制）。
 /// 同一个函数用于写入、回填与校验，保证三处口径一致。
@@ -1557,8 +1734,9 @@ pub fn content_blob_hash(bytes: &[u8]) -> String {
     crate::updater::sha256_hex(bytes)
 }
 
-fn absent_hash() -> String {
-    content_blob_hash(ABSENT_SENTINEL)
+/// 「没有正文」的哨兵哈希（缓存值，避免每次读日志都重算 SHA-256）。
+fn absent_hash() -> &'static str {
+    content::absent_hash()
 }
 
 /// 请求版本身份哈希：对版本五个字段的长度前缀编码求 SHA-256。
@@ -1609,6 +1787,12 @@ const CONTENT_DUAL_WRITE_SETTING: &str = "contentStorageDualWrite";
 const CONTENT_READS_SETTING: &str = "contentStorageReads";
 const CONTENT_BACKFILL_DONE_SETTING: &str = "contentStorageBackfillDone";
 const CONTENT_BACKFILL_CURSOR_SETTING: &str = "contentStorageBackfillCursor";
+/// 写入模式：legacy（只写旧列）/ dual（旧列 + 内容寻址）/ v2（只写内容寻址）。
+const CONTENT_MODE_SETTING: &str = "contentStorageMode";
+/// 是否允许压缩旧列（清空历史正文副本）。
+const CONTENT_COMPACT_SETTING: &str = "contentStorageCompact";
+/// 压缩游标：按 logs.id 升序续跑。
+const CONTENT_COMPACT_CURSOR_SETTING: &str = "contentStorageCompactCursor";
 
 /// 打开/关闭双写（默认关闭，保持旧写入语义直到显式启用）。
 pub fn content_dual_write_enable(enable: bool) -> Result<(), DbError> {
@@ -1635,9 +1819,12 @@ fn content_reads_ready(conn: &Connection) -> Result<bool, DbError> {
     if !reconciled_ready(conn)? {
         return Ok(false);
     }
+    // 迁移失败行保留旧列原文，仍然可读，不算「没迁移完」。
     Ok(conn.query_row(
         "SELECT NOT EXISTS (
-            SELECT 1 FROM logs WHERE content_state != 1 LIMIT 1
+            SELECT 1 FROM logs
+             WHERE content_set_id IS NULL AND content_state != 2
+             LIMIT 1
         )",
         [],
         |row| row.get(0),
@@ -1655,53 +1842,47 @@ fn reconciled_ready(conn: &Connection) -> Result<bool, DbError> {
         == "1")
 }
 
-/// 在**调用方事务**内写入版本 + blob 并回填 logs 引用列。任一步失败返回 Err，
-/// 由调用方回滚整个事务（logs 行也一起消失，不留孤儿引用）。
+/// 在**调用方事务**内写入版本 + 正文 + 内容组合引用。
+/// 任一步失败返回 Err，由调用方回滚整个事务（logs 行也一起消失，不留孤儿引用）。
 fn store_log_content(conn: &Connection, log_id: i64, content: &LogContent) -> Result<(), DbError> {
-    let request_body_hash = match content.request_body.as_deref() {
-        None => absent_hash(),
-        Some(body) => store_blob(conn, body.as_bytes())?,
-    };
+    let request_body_hash = store_body(conn, content.request_body.as_deref())?;
     let version_hash = canonical_request_hash(content, &request_body_hash);
     let version_id: i64 = upsert_request_version(conn, &version_hash, content, &request_body_hash)?;
-    let (headers_hash, headers_present) = match content.response_headers.as_deref() {
-        None => (absent_hash(), 0i64),
-        Some(value) => (store_blob(conn, value.as_bytes())?, 1),
-    };
-    let (body_hash, body_present) = match content.response_body.as_deref() {
-        None => (absent_hash(), 0i64),
-        Some(value) => (store_blob(conn, value.as_bytes())?, 1),
-    };
+    let headers_hash = store_body(conn, content.response_headers.as_deref())?;
+    let body_hash = store_body(conn, content.response_body.as_deref())?;
+    let set_id: i64 = upsert_content_set(conn, &request_body_hash, &headers_hash, &body_hash)?;
     conn.execute(
         "UPDATE logs
             SET request_version_id = ?1,
-                request_body_hash = ?2, request_body_present = ?3,
-                response_headers_hash = ?4, response_headers_present = ?5,
-                response_body_hash = ?6, response_body_present = ?7,
-                content_state = 1, content_error = NULL
-          WHERE id = ?8",
-        params![
-            version_id,
-            request_body_hash,
-            if content.request_body.is_some() {
-                1i64
-            } else {
-                0
-            },
-            headers_hash,
-            headers_present,
-            body_hash,
-            body_present,
-            log_id,
-        ],
+                content_set_id = ?2,
+                content_state = 1,
+                content_error = NULL
+          WHERE id = ?3",
+        params![version_id, set_id, log_id],
     )?;
     Ok(())
 }
 
-/// 写入 blob（内容寻址、不可变）。同哈希已存在时**必须逐字节一致**，
-/// 否则视为内容库损坏并报错——绝不覆盖旧 blob。
-fn store_blob(conn: &Connection, bytes: &[u8]) -> Result<String, DbError> {
+/// 正文存储：小正文整体内联一份，大正文拆块存储。
+///
+/// 返回整份正文的哈希（整体 SHA-256）；没有正文时返回缺失哨兵哈希。
+fn store_body(conn: &Connection, value: Option<&str>) -> Result<String, DbError> {
+    let Some(text) = value else {
+        return Ok(absent_hash().to_string());
+    };
+    let bytes = text.as_bytes();
     let hash = content_blob_hash(bytes);
+    if content::should_chunk(bytes.len()) {
+        store_chunked_body(conn, &hash, bytes)?;
+    } else {
+        store_inline_body(conn, &hash, bytes)?;
+    }
+    Ok(hash)
+}
+
+/// 内联正文（内容寻址、不可变）。同哈希已存在时**必须逐字节一致**，
+/// 否则视为内容库损坏并报错——绝不覆盖旧正文。
+fn store_inline_body(conn: &Connection, hash: &str, bytes: &[u8]) -> Result<(), DbError> {
     let existing: Option<(i64, Vec<u8>)> = conn
         .query_row(
             "SELECT byte_len, data FROM body_blobs WHERE hash = ?1",
@@ -1718,14 +1899,88 @@ fn store_blob(conn: &Connection, bytes: &[u8]) -> Result<String, DbError> {
             }
         }
         None => {
+            // 刚写下的字节必然与哈希一致，直接标记已校验：读取时不用再算哈希。
             conn.execute(
-                "INSERT INTO body_blobs (hash, byte_len, encoding, data) VALUES (?1, ?2, 'utf8', ?3)",
-                params![hash, bytes.len() as i64, bytes],
+                "INSERT INTO body_blobs (hash, byte_len, encoding, data, verified_at)
+                 VALUES (?1, ?2, 'utf8', ?3, ?4)",
+                params![
+                    hash,
+                    bytes.len() as i64,
+                    bytes,
+                    chrono::Utc::now().timestamp_millis()
+                ],
             )?;
         }
     }
-    Ok(hash)
+    Ok(())
 }
+
+/// 分块正文：正文切成内容定义分块，块全局唯一，块序列记录在 blob_chunks。
+///
+/// 幂等：同一份正文重复写入只会命中已有分块，不会产生第二份。
+fn store_chunked_body(conn: &Connection, hash: &str, bytes: &[u8]) -> Result<(), DbError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM content_blobs WHERE hash = ?1",
+            params![hash],
+            |row| row.get(0),
+        )
+        .ok();
+    if exists.is_some() {
+        return Ok(());
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    for (seq, chunk) in content::split_chunks(bytes).into_iter().enumerate() {
+        let chunk_hash = content_blob_hash(chunk);
+        conn.execute(
+            "INSERT OR IGNORE INTO content_chunks (hash, byte_len, data, verified_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![chunk_hash, chunk.len() as i64, chunk, now],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO blob_chunks (blob_hash, seq, chunk_hash) VALUES (?1, ?2, ?3)",
+            params![hash, seq as i64, chunk_hash],
+        )?;
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO content_blobs (hash, byte_len, encoding, verified_at)
+         VALUES (?1, ?2, 'utf8', ?3)",
+        params![hash, bytes.len() as i64, now],
+    )?;
+    Ok(())
+}
+
+/// 内容组合：请求体 + 响应头 + 响应体三者都一样的日志共享同一份引用。
+///
+/// 这样「每条日志只存自己不同的内容」：完全重复的一批记录在库里只占一行引用。
+fn upsert_content_set(
+    conn: &Connection,
+    request_body_hash: &str,
+    headers_hash: &str,
+    body_hash: &str,
+) -> Result<i64, DbError> {
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM content_sets
+              WHERE request_body_hash = ?1
+                AND response_headers_hash = ?2
+                AND response_body_hash = ?3",
+            params![request_body_hash, headers_hash, body_hash],
+            |row| row.get(0),
+        )
+        .ok();
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    conn.execute(
+        "INSERT INTO content_sets
+            (request_body_hash, response_headers_hash, response_body_hash)
+         VALUES (?1, ?2, ?3)",
+        params![request_body_hash, headers_hash, body_hash],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
 
 fn upsert_request_version(
     conn: &Connection,
@@ -1764,26 +2019,437 @@ pub fn insert_log_with_content(input: &NewLogInput, content: &LogContent) -> Res
     insert_log_inner(input, Some(content))
 }
 
-/// 分批回填旧日志行到内容寻址结构（可重入、可中断续跑）。
-/// 游标按 `logs.id` 升序持久化，重复执行只会跳过已完成行，不新增身份。
+/// 分批把旧日志迁移到内容寻址结构（可重入、可中断续跑）。
+///
+/// 迁移做三件事：把旧列正文写进内容寻址结构（正文按需拆块）、
+/// 建好「内容组合」引用、回读校验与旧列**逐字相等**。
+/// 校验通过才算迁移成功；失败行标记为 content_state=2 并保留旧列原文，
+/// 永远不会被压缩掉。
 pub fn content_backfill_batch(limit: Option<i64>) -> Result<ContentBackfillBatch, DbError> {
     let limit = limit.unwrap_or(500).clamp(1, 50_000);
     with_db(|conn, _| {
-        let cursor: i64 = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = ?1",
-                params![CONTENT_BACKFILL_CURSOR_SETTING],
-                |row| row.get::<_, String>(0),
-            )
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0);
-        let mut rows: Vec<(i64, LogContent, Option<i64>)> = {
+        let cursor = setting_int(conn, CONTENT_BACKFILL_CURSOR_SETTING).unwrap_or(0);
+        let mut rows = select_unmigrated_rows(conn, cursor, limit)?;
+        let mut retrying = false;
+        if rows.is_empty() {
+            // 没有待迁移行时回头重试失败行，避免一次失败就永久卡住。
+            rows = select_failed_rows(conn, limit)?;
+            retrying = !rows.is_empty();
+        }
+        let mut processed = 0i64;
+        let mut failed = 0i64;
+        let mut last_id = cursor;
+        for (log_id, content) in &rows {
+            if !retrying {
+                last_id = *log_id;
+            }
+            let outcome = (|| -> Result<(), DbError> {
+                let tx = conn.transaction()?;
+                store_log_content(&tx, *log_id, content)?;
+                let resolved = load_log_content(&tx, *log_id)?;
+                if !content_matches_legacy(content, &resolved) {
+                    return Err(DbError(format!(
+                        "日志 {log_id} 迁移后内容与旧列不一致，已回滚"
+                    )));
+                }
+                tx.commit()?;
+                Ok(())
+            })();
+            match outcome {
+                Ok(()) => processed += 1,
+                Err(error) => {
+                    failed += 1;
+                    conn.execute(
+                        "UPDATE logs SET content_state = 2, content_error = ?1 WHERE id = ?2",
+                        params![error.to_string(), log_id],
+                    )?;
+                }
+            }
+        }
+        if !retrying {
+            set_setting_in(conn, CONTENT_BACKFILL_CURSOR_SETTING, &last_id.to_string())?;
+        }
+        let remaining: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM logs WHERE content_set_id IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        let pending: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM logs WHERE content_set_id IS NULL AND content_state != 2",
+            [],
+            |row| row.get(0),
+        )?;
+        if pending == 0 && failed == 0 && processed > 0 {
+            // 有新完成的行：就绪标记必须重新走对账才能恢复。
+            set_setting_in(conn, CONTENT_BACKFILL_DONE_SETTING, "0")?;
+        }
+        Ok(ContentBackfillBatch {
+            processed,
+            failed,
+            remaining,
+            pending,
+        })
+    })
+}
+
+/// 选出还没迁移的行（没有内容组合引用），按 id 升序。
+fn select_unmigrated_rows(
+    conn: &Connection,
+    cursor: i64,
+    limit: i64,
+) -> Result<Vec<(i64, LogContent)>, DbError> {
+    let mut statement = conn.prepare(
+        "SELECT id, request_url, request_method, request_headers, request_body,
+                response_headers, response_body
+           FROM logs
+          WHERE content_set_id IS NULL AND id > ?1
+          ORDER BY id ASC
+          LIMIT ?2",
+    )?;
+    let rows = statement
+        .query_map(params![cursor, limit], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                LogContent {
+                    request_url: row.get(1)?,
+                    request_method: row.get(2)?,
+                    request_headers: row.get(3)?,
+                    request_body: row.get(4)?,
+                    response_headers: row.get(5)?,
+                    response_body: row.get(6)?,
+                    options_json: None,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// 选出上次迁移失败的行，稍后重试。
+fn select_failed_rows(
+    conn: &Connection,
+    limit: i64,
+) -> Result<Vec<(i64, LogContent)>, DbError> {
+    let mut statement = conn.prepare(
+        "SELECT id, request_url, request_method, request_headers, request_body,
+                response_headers, response_body
+           FROM logs
+          WHERE content_state = 2
+          ORDER BY id ASC
+          LIMIT ?1",
+    )?;
+    let rows = statement
+        .query_map(params![limit], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                LogContent {
+                    request_url: row.get(1)?,
+                    request_method: row.get(2)?,
+                    request_headers: row.get(3)?,
+                    request_body: row.get(4)?,
+                    response_headers: row.get(5)?,
+                    response_body: row.get(6)?,
+                    options_json: None,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// 旧列内容与迁移后读回的内容是否逐字相等。
+fn content_matches_legacy(legacy: &LogContent, resolved: &ResolvedLogContent) -> bool {
+    legacy.request_url == resolved.request_url
+        && legacy.request_method == resolved.request_method
+        && legacy.request_headers == resolved.request_headers
+        && legacy.request_body == resolved.request_body
+        && legacy.response_headers == resolved.response_headers
+        && legacy.response_body == resolved.response_body
+}
+
+/// 一条日志在内容寻址结构里的内容。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedLogContent {
+    pub request_url: Option<String>,
+    pub request_method: Option<String>,
+    pub request_headers: Option<String>,
+    pub request_body: Option<String>,
+    pub response_headers: Option<String>,
+    pub response_body: Option<String>,
+}
+
+/// 从内容寻址结构读一条日志的内容。
+///
+/// 引用缺失或内容损坏都返回 Err：由调用方决定回退旧列还是报警，
+/// 绝不会返回「看起来正常但其实不对」的内容。
+///
+/// 一次 JOIN 取回引用，正文最多再两次查询（内联一份、分块一份），
+/// 避免逐个正文来回往返把详情查询拖慢。
+fn load_log_content(conn: &Connection, log_id: i64) -> Result<ResolvedLogContent, DbError> {
+    load_log_content_with(conn, log_id, false)
+}
+
+/// 读取一条日志的内容；`deep = true` 时不信任校验标记，逐字节重算哈希。
+fn load_log_content_with(
+    conn: &Connection,
+    log_id: i64,
+    deep: bool,
+) -> Result<ResolvedLogContent, DbError> {
+    let refs = conn
+        .query_row(
+            "SELECT l.content_state,
+                    rv.url, rv.method, rv.headers_json,
+                    cs.id, cs.request_body_hash, cs.response_headers_hash, cs.response_body_hash,
+                    rb.data, rb.verified_at, rh.data, rh.verified_at, rbd.data, rbd.verified_at
+               FROM logs l
+               LEFT JOIN request_versions rv ON rv.id = l.request_version_id
+               LEFT JOIN content_sets cs ON cs.id = l.content_set_id
+               LEFT JOIN body_blobs rb ON rb.hash = cs.request_body_hash
+               LEFT JOIN body_blobs rh ON rh.hash = cs.response_headers_hash
+               LEFT JOIN body_blobs rbd ON rbd.hash = cs.response_body_hash
+              WHERE l.id = ?1",
+            params![log_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<Vec<u8>>>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<Vec<u8>>>(10)?,
+                    row.get::<_, Option<i64>>(11)?,
+                    row.get::<_, Option<Vec<u8>>>(12)?,
+                    row.get::<_, Option<i64>>(13)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        state,
+        url,
+        method,
+        headers,
+        set_id,
+        request_body_hash,
+        headers_hash,
+        body_hash,
+        request_data,
+        request_verified,
+        headers_data,
+        headers_verified,
+        body_data,
+        body_verified,
+    )) = refs
+    else {
+        return Err(DbError(format!("日志 {log_id} 不存在")));
+    };
+    if state != 1 {
+        return Err(DbError(format!("日志 {log_id} 内容尚未就绪")));
+    }
+    let Some(set_id) = set_id else {
+        return Err(DbError(format!("日志 {log_id} 没有内容组合引用")));
+    };
+    let (Some(request_body_hash), Some(headers_hash), Some(body_hash)) =
+        (request_body_hash, headers_hash, body_hash)
+    else {
+        return Err(DbError(format!("日志 {log_id} 的内容组合 {set_id} 不完整")));
+    };
+    let mut out = ResolvedLogContent {
+        request_url: url,
+        request_method: method,
+        request_headers: headers,
+        ..Default::default()
+    };
+    let mut bodies: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut newly_verified: Vec<String> = Vec::new();
+    for (hash, data, verified) in [
+        (&request_body_hash, request_data, request_verified),
+        (&headers_hash, headers_data, headers_verified),
+        (&body_hash, body_data, body_verified),
+    ] {
+        if hash.as_str() == absent_hash() {
+            continue;
+        }
+        match data {
+            Some(data) => {
+                if !deep && verified.is_some() {
+                    bodies.insert(hash.clone(), data);
+                } else if content_blob_hash(&data) == hash.as_str() {
+                    bodies.insert(hash.clone(), data);
+                    if verified.is_none() {
+                        newly_verified.push(hash.clone());
+                    }
+                }
+            }
+            // 内联没有这份正文：它被拆块存了，交给块重组查询。
+            None => missing.push(hash.clone()),
+        }
+    }
+    if !missing.is_empty() {
+        for (hash, data, was_unverified) in load_chunked_bodies(conn, &missing, deep)? {
+            if was_unverified {
+                newly_verified.push(hash.clone());
+            }
+            bodies.insert(hash, data);
+        }
+    }
+    if deep && !newly_verified.is_empty() {
+        // 深校验通过：把校验时刻记下来，之后读取就不用再重算哈希。
+        let now = chrono::Utc::now().timestamp_millis();
+        for hash in newly_verified {
+            let _ = conn.execute(
+                "UPDATE body_blobs SET verified_at = ?1 WHERE hash = ?2 AND verified_at IS NULL",
+                params![now, hash],
+            );
+            let _ = conn.execute(
+                "UPDATE content_blobs SET verified_at = ?1 WHERE hash = ?2 AND verified_at IS NULL",
+                params![now, hash],
+            );
+        }
+    }
+    out.request_body = body_text(&bodies, &request_body_hash)?;
+    out.response_headers = body_text(&bodies, &headers_hash)?;
+    out.response_body = body_text(&bodies, &body_hash)?;
+    Ok(out)
+}
+
+/// 把正文表里的内容还原成文本；缺失哨兵表示这一部分没有正文。
+fn body_text(
+    bodies: &std::collections::HashMap<String, Vec<u8>>,
+    hash: &str,
+) -> Result<Option<String>, DbError> {
+    if hash == absent_hash() {
+        return Ok(None);
+    }
+    let Some(bytes) = bodies.get(hash) else {
+        return Err(DbError(format!("正文 {hash} 不存在，无法读取")));
+    };
+    String::from_utf8(bytes.clone())
+        .map(Some)
+        .map_err(|_| DbError(format!("正文 {hash} 不是合法 UTF-8")))
+}
+
+/// 重组若干份分块正文：按序拼接后校验哈希。
+///
+/// 返回 `(哈希, 字节, 此前是否未校验)`；未校验且校验通过的会被标记。
+fn load_chunked_bodies(
+    conn: &Connection,
+    hashes: &[String],
+    deep: bool,
+) -> Result<Vec<(String, Vec<u8>, bool)>, DbError> {
+    let mut out: Vec<(String, Vec<u8>, bool)> = Vec::new();
+    if hashes.is_empty() {
+        return Ok(out);
+    }
+    let placeholders = vec!["?"; hashes.len()].join(",");
+    let parameters: Vec<&dyn rusqlite::ToSql> = hashes
+        .iter()
+        .map(|hash| hash as &dyn rusqlite::ToSql)
+        .collect();
+    let sql = format!(
+        "SELECT bc.blob_hash, c.data, cb.verified_at
+           FROM blob_chunks bc
+           JOIN content_chunks c ON c.hash = bc.chunk_hash
+           LEFT JOIN content_blobs cb ON cb.hash = bc.blob_hash
+          WHERE bc.blob_hash IN ({placeholders})
+          ORDER BY bc.blob_hash ASC, bc.seq ASC"
+    );
+    let mut statement = conn.prepare_cached(&sql)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(parameters))?;
+    let mut current: Option<(String, Vec<u8>, Option<i64>)> = None;
+    while let Some(row) = rows.next()? {
+        let blob_hash: String = row.get(0)?;
+        let data: Vec<u8> = row.get(1)?;
+        let verified: Option<i64> = row.get(2)?;
+        match current.as_mut() {
+            Some((hash, buffer, _)) if *hash == blob_hash => buffer.extend_from_slice(&data),
+            _ => {
+                if let Some((hash, buffer, verified)) = current.take() {
+                    push_verified_body(&mut out, hash, buffer, verified, deep);
+                }
+                current = Some((blob_hash, data, verified));
+            }
+        }
+    }
+    if let Some((hash, buffer, verified)) = current.take() {
+        push_verified_body(&mut out, hash, buffer, verified, deep);
+    }
+    Ok(out)
+}
+
+/// 把重组好的分块正文放进结果；哈希对不上就当作缺失。
+fn push_verified_body(
+    out: &mut Vec<(String, Vec<u8>, bool)>,
+    hash: String,
+    data: Vec<u8>,
+    verified: Option<i64>,
+    deep: bool,
+) {
+    if !deep && verified.is_some() {
+        out.push((hash, data, false));
+        return;
+    }
+    if content_blob_hash(&data) == hash {
+        out.push((hash, data, verified.is_none()));
+    }
+}
+
+/// 读一个整数型设置项。
+fn setting_int(conn: &Connection, key: &str) -> Option<i64> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![key],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|value| value.parse().ok())
+}
+
+/// 写一个设置项。
+fn set_setting_in(conn: &Connection, key: &str, value: &str) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+/// 一批压缩的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+pub struct ContentCompactBatch {
+    /// 成功清空旧正文列的行数。
+    pub compacted: i64,
+    /// 跳过（校验不过或出错）的行数：这些行保留旧列原文，绝不丢内容。
+    pub skipped: i64,
+    /// 还剩多少行没压缩。
+    pub remaining: i64,
+}
+
+/// 分批压缩旧日志：把历史正文副本从 `logs` 行里清掉。
+///
+/// 每一行都要先证明「新结构能逐字读回旧内容」才允许清空：
+/// 读不出来、读出来对不上，就跳过并保留旧列。压缩只做加法式清理，
+/// 任何一步失败都只是这一批没推进，下次继续，**不会影响正在运行的任务**。
+pub fn content_compact_batch(limit: Option<i64>) -> Result<ContentCompactBatch, DbError> {
+    let limit = limit.unwrap_or(500).clamp(1, 50_000);
+    with_db(|conn, _| {
+        let cursor = setting_int(conn, CONTENT_COMPACT_CURSOR_SETTING).unwrap_or(0);
+        let rows: Vec<(i64, LogContent)> = {
             let mut statement = conn.prepare(
                 "SELECT id, request_url, request_method, request_headers, request_body,
-                        response_headers, response_body, request_version_id
+                        response_headers, response_body
                    FROM logs
-                  WHERE content_state = 0 AND id > ?1
+                  WHERE compacted = 0
+                    AND content_set_id IS NOT NULL
+                    AND content_state = 1
+                    AND id > ?1
                   ORDER BY id ASC
                   LIMIT ?2",
             )?;
@@ -1800,133 +2466,146 @@ pub fn content_backfill_batch(limit: Option<i64>) -> Result<ContentBackfillBatch
                             response_body: row.get(6)?,
                             options_json: None,
                         },
-                        row.get::<_, Option<i64>>(7)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             collected
         };
-        if rows.is_empty() {
-            let mut statement = conn.prepare(
-                "SELECT id, request_url, request_method, request_headers, request_body,
-                        response_headers, response_body, request_version_id
-                   FROM logs
-                  WHERE content_state = 2
-                  ORDER BY id ASC
-                  LIMIT ?1",
-            )?;
-            rows = statement
-                .query_map(params![limit], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        LogContent {
-                            request_url: row.get(1)?,
-                            request_method: row.get(2)?,
-                            request_headers: row.get(3)?,
-                            request_body: row.get(4)?,
-                            response_headers: row.get(5)?,
-                            response_body: row.get(6)?,
-                            options_json: None,
-                        },
-                        row.get::<_, Option<i64>>(7)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-        }
-        let retrying = if rows.is_empty() {
-            false
-        } else {
-            conn.query_row(
-                "SELECT content_state = 2 FROM logs WHERE id = ?1",
-                params![rows[0].0],
-                |row| row.get(0),
-            )?
-        };
-        let mut processed = 0i64;
-        let mut failed = 0i64;
+        let mut compacted = 0i64;
+        let mut skipped = 0i64;
         let mut last_id = cursor;
-        for (log_id, content, existing_version) in &rows {
-            if !retrying {
-                last_id = *log_id;
-            }
-            let result = (|| -> Result<(), DbError> {
+        for (log_id, legacy) in &rows {
+            let outcome = (|| -> Result<bool, DbError> {
                 let tx = conn.transaction()?;
-                let request_body_hash = match content.request_body.as_deref() {
-                    None => absent_hash(),
-                    Some(body) => store_blob(&tx, body.as_bytes())?,
-                };
-                let version_hash = canonical_request_hash(content, &request_body_hash);
-                let version_id =
-                    upsert_request_version(&tx, &version_hash, content, &request_body_hash)?;
-                let (headers_hash, headers_present) = match content.response_headers.as_deref() {
-                    None => (absent_hash(), 0i64),
-                    Some(value) => (store_blob(&tx, value.as_bytes())?, 1),
-                };
-                let (body_hash, body_present) = match content.response_body.as_deref() {
-                    None => (absent_hash(), 0i64),
-                    Some(value) => (store_blob(&tx, value.as_bytes())?, 1),
-                };
+                let resolved = load_log_content(&tx, *log_id)?;
+                if !content_matches_legacy(legacy, &resolved) {
+                    // 内容对不上：保留旧列，绝不压缩。
+                    return Ok(false);
+                }
                 tx.execute(
                     "UPDATE logs
-                        SET request_version_id = ?1,
-                            request_body_hash = ?2, request_body_present = ?3,
-                            response_headers_hash = ?4, response_headers_present = ?5,
-                            response_body_hash = ?6, response_body_present = ?7,
-                            content_state = 1, content_error = NULL
-                      WHERE id = ?8",
-                    params![
-                        version_id,
-                        request_body_hash,
-                        if content.request_body.is_some() {
-                            1i64
-                        } else {
-                            0
-                        },
-                        headers_hash,
-                        headers_present,
-                        body_hash,
-                        body_present,
-                        log_id,
-                    ],
+                        SET request_url = NULL,
+                            request_method = NULL,
+                            request_headers = NULL,
+                            request_body = NULL,
+                            response_headers = NULL,
+                            response_body = NULL,
+                            request_body_hash = NULL,
+                            request_body_present = 0,
+                            response_headers_hash = NULL,
+                            response_headers_present = 0,
+                            response_body_hash = NULL,
+                            response_body_present = 0,
+                            compacted = 1
+                      WHERE id = ?1",
+                    params![log_id],
                 )?;
                 tx.commit()?;
-                let _ = existing_version;
-                Ok(())
+                Ok(true)
             })();
-            match result {
-                Ok(()) => processed += 1,
-                Err(error) => {
-                    failed += 1;
+            match outcome {
+                Ok(true) => {
+                    compacted += 1;
+                    last_id = *log_id;
+                }
+                Ok(false) => {
+                    skipped += 1;
+                    // 内容不一致的行标记为失败并保留旧列，避免反复重试。
                     conn.execute(
                         "UPDATE logs SET content_state = 2, content_error = ?1 WHERE id = ?2",
-                        params![error.to_string(), log_id],
+                        params![
+                            "压缩前校验：新结构内容与旧列不一致，保留旧列".to_string(),
+                            log_id
+                        ],
                     )?;
+                    last_id = *log_id;
+                }
+                Err(error) => {
+                    skipped += 1;
+                    tracing::warn!("日志 {log_id} 压缩失败，保留旧列: {error}");
+                    // 读不出新结构（引用缺失或损坏）时同样标记为失败并保留旧列：
+                    // 既不丢内容，也不会让这一行被反复重试拖住整批。
+                    let _ = conn.execute(
+                        "UPDATE logs SET content_state = 2, content_error = ?1 WHERE id = ?2",
+                        params![
+                            format!("压缩前校验失败，保留旧列：{error}"),
+                            log_id
+                        ],
+                    );
                 }
             }
         }
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![CONTENT_BACKFILL_CURSOR_SETTING, last_id.to_string()],
+        set_setting_in(
+            conn,
+            CONTENT_COMPACT_CURSOR_SETTING,
+            &last_id.to_string(),
         )?;
         let remaining: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM logs WHERE content_state IN (0, 2)",
+            "SELECT COUNT(*) FROM logs
+              WHERE compacted = 0 AND content_set_id IS NOT NULL AND content_state = 1",
             [],
             |row| row.get(0),
         )?;
-        if remaining == 0 && failed == 0 && processed > 0 {
-            // 有新完成的行：就绪标记必须重新走对账才能恢复。
-            conn.execute(
-                "INSERT INTO settings (key, value) VALUES (?1, '0')
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![CONTENT_BACKFILL_DONE_SETTING],
-            )?;
-        }
-        Ok(ContentBackfillBatch {
-            processed,
-            failed,
+        Ok(ContentCompactBatch {
+            compacted,
+            skipped,
             remaining,
         })
+    })
+}
+
+/// 当前写入模式（legacy / dual / v2）。
+pub fn content_write_mode() -> Result<ContentWriteMode, DbError> {
+    with_db(|conn, _| resolve_content_write_mode(conn))
+}
+
+/// 切换写入模式。只有对账就绪后才允许切到 `v2`（新记录只写内容寻址）。
+pub fn content_write_mode_set(mode: ContentWriteMode) -> Result<(), DbError> {
+    with_db(|conn, _| {
+        if mode == ContentWriteMode::V2 && !content_reads_ready(conn)? {
+            return Err(DbError(
+                "内容对账未通过，不能切到只写内容寻址的模式".to_string(),
+            ));
+        }
+        let value = match mode {
+            ContentWriteMode::Legacy => "legacy",
+            ContentWriteMode::Dual => "dual",
+            ContentWriteMode::V2 => "v2",
+        };
+        set_setting_in(conn, CONTENT_MODE_SETTING, value)?;
+        // 双写开关与模式保持一致，避免两处口径打架。
+        set_setting_in(
+            conn,
+            CONTENT_DUAL_WRITE_SETTING,
+            if mode == ContentWriteMode::Legacy {
+                "0"
+            } else {
+                "1"
+            },
+        )?;
+        Ok(())
+    })
+}
+
+/// 是否允许压缩旧列。
+pub fn content_compact_enabled() -> Result<bool, DbError> {
+    with_db(|conn, _| Ok(setting_int(conn, CONTENT_COMPACT_SETTING).unwrap_or(0) == 1))
+}
+
+/// 打开/关闭旧列压缩。只有对账就绪才允许打开。
+pub fn content_compact_enable(enable: bool) -> Result<(), DbError> {
+    with_db(|conn, _| {
+        if enable && !content_reads_ready(conn)? {
+            return Err(DbError(
+                "内容对账未通过，不能压缩旧正文列".to_string(),
+            ));
+        }
+        set_setting_in(
+            conn,
+            CONTENT_COMPACT_SETTING,
+            if enable { "1" } else { "0" },
+        )?;
+        Ok(())
     })
 }
 
@@ -1972,65 +2651,57 @@ pub struct ContentReconcileBatch {
     pub done: bool,
 }
 
+/// 分批对账：逐行校验已迁移日志的内容引用是否完整、可读、与旧列逐字相等。
+///
+/// 没压缩过的行要和新结构逐字比对；已经压缩过的行只能校验结构自洽
+/// （块齐全、哈希对得上）。
 pub fn content_reconcile_batch(
     cursor: i64,
     batch_limit: Option<i64>,
 ) -> Result<ContentReconcileBatch, DbError> {
     let batch_limit = batch_limit.unwrap_or(2000).clamp(1, 50_000);
-    let (total, mismatches, backfillable, pending, next_cursor) = with_db(|conn, _| {
+    let (total, mismatches, backfillable, failed, next_cursor) = with_db(|conn, _| {
         let mut statement = conn.prepare(
-            "SELECT id, request_version_id, request_body_hash, request_body_present,
-                    response_headers_hash, response_headers_present,
-                    response_body_hash, response_body_present, content_state,
-                    request_url, request_method, request_headers, request_body,
-                    response_headers, response_body
-               FROM logs
-              WHERE content_state IN (1, 2) AND id > ?1
+            "SELECT id FROM logs
+              WHERE (content_set_id IS NOT NULL OR content_state = 2) AND id > ?1
               ORDER BY id ASC
               LIMIT ?2",
         )?;
-        let rows = statement
-            .query_map(params![cursor, batch_limit], |row| {
-                Ok(ContentRowRefs {
-                    id: row.get(0)?,
-                    request_version_id: row.get(1)?,
-                    request_body_hash: row.get(2)?,
-                    request_body_present: row.get(3)?,
-                    response_headers_hash: row.get(4)?,
-                    response_headers_present: row.get(5)?,
-                    response_body_hash: row.get(6)?,
-                    response_body_present: row.get(7)?,
-                    content_state: row.get(8)?,
-                    legacy_request_url: row.get(9)?,
-                    legacy_request_method: row.get(10)?,
-                    legacy_request_headers: row.get(11)?,
-                    legacy_request_body: row.get(12)?,
-                    legacy_response_headers: row.get(13)?,
-                    legacy_response_body: row.get(14)?,
-                })
-            })?
+        let ids = statement
+            .query_map(params![cursor, batch_limit], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        if rows.is_empty() {
+        if ids.is_empty() {
             return Ok((0, 0, 0, 0, cursor));
         }
         let mut mismatches = 0;
-        let mut backfillable = 0;
-        let mut pending = 0;
-        for row in &rows {
-            if row.content_state != 1 {
-                pending += 1;
-            } else if !verify_row_refs(conn, row)? {
-                mismatches += 1;
-            } else {
-                backfillable += 1;
+        let mut verified = 0;
+        let mut failed = 0;
+        for id in &ids {
+            let state: i64 = conn.query_row(
+                "SELECT content_state FROM logs WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )?;
+            if state == 2 {
+                // 迁移失败行保留旧列原文，不参与逐字校验。
+                failed += 1;
+                continue;
+            }
+            match verify_migrated_row(conn, *id) {
+                Ok(true) => verified += 1,
+                Ok(false) => mismatches += 1,
+                Err(error) => {
+                    mismatches += 1;
+                    tracing::warn!("日志 {id} 内容校验失败: {error}");
+                }
             }
         }
         Ok((
-            rows.len() as i64,
+            ids.len() as i64,
             mismatches,
-            backfillable,
-            pending,
-            rows.last().expect("row").id,
+            verified,
+            failed,
+            *ids.last().expect("row"),
         ))
     })?;
     Ok(ContentReconcileBatch {
@@ -2038,7 +2709,8 @@ pub fn content_reconcile_batch(
             total,
             backfillable,
             mismatches,
-            pending,
+            pending: 0,
+            failed,
             ..Default::default()
         },
         next_cursor,
@@ -2046,23 +2718,74 @@ pub fn content_reconcile_batch(
     })
 }
 
+/// 旧列里还留着的一份正文（压缩前用来逐字比对）。
+struct LegacyColumns {
+    compacted: i64,
+    content: LogContent,
+}
+
+/// 单行深校验：内容组合存在、正文能读回且哈希对得上；
+/// 未压缩的行还要与旧列逐字相等。
+fn verify_migrated_row(conn: &Connection, log_id: i64) -> Result<bool, DbError> {
+    let resolved = match load_log_content_with(conn, log_id, true) {
+        Ok(value) => value,
+        Err(_) => return Ok(false),
+    };
+    let legacy: Option<LegacyColumns> = conn
+        .query_row(
+            "SELECT compacted, request_url, request_method, request_headers, request_body,
+                    response_headers, response_body
+               FROM logs WHERE id = ?1",
+            params![log_id],
+            |row| {
+                Ok(LegacyColumns {
+                    compacted: row.get(0)?,
+                    content: LogContent {
+                        request_url: row.get(1)?,
+                        request_method: row.get(2)?,
+                        request_headers: row.get(3)?,
+                        request_body: row.get(4)?,
+                        response_headers: row.get(5)?,
+                        response_body: row.get(6)?,
+                        options_json: None,
+                    },
+                })
+            },
+        )
+        .optional()?;
+    let Some(legacy) = legacy else {
+        return Ok(false);
+    };
+    if legacy.compacted != 0 {
+        // 已压缩：旧列已经没有原文，只能校验新结构自洽。
+        return Ok(true);
+    }
+    Ok(content_matches_legacy(&legacy.content, &resolved))
+}
+
+/// 对账收尾：统计还剩多少行没迁移，只有「没有待迁移 + 没有不匹配」才置就绪。
+///
+/// 迁移失败的行保留旧列原文、照样可读，因此不阻塞「新记录改用新模式」，
+/// 但会在报告里单独计数。
 pub fn content_reconcile_finish(
     mut report: ContentReconcileReport,
 ) -> Result<ContentReconcileReport, DbError> {
     with_db(|conn, _| {
         report.pending = conn.query_row(
-            "SELECT COUNT(*) FROM logs WHERE content_state IN (0, 2)",
+            "SELECT COUNT(*) FROM logs WHERE content_set_id IS NULL AND content_state != 2",
+            [],
+            |row| row.get(0),
+        )?;
+        report.failed = conn.query_row(
+            "SELECT COUNT(*) FROM logs WHERE content_state = 2",
             [],
             |row| row.get(0),
         )?;
         report.ready = report.pending == 0 && report.mismatches == 0;
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![
-                CONTENT_BACKFILL_DONE_SETTING,
-                if report.ready { "1" } else { "0" }
-            ],
+        set_setting_in(
+            conn,
+            CONTENT_BACKFILL_DONE_SETTING,
+            if report.ready { "1" } else { "0" },
         )?;
         Ok(report)
     })
@@ -2086,298 +2809,15 @@ pub fn content_reconcile(batch_limit: Option<i64>) -> Result<ContentReconcileRep
     content_reconcile_finish(report)
 }
 
-#[derive(Debug, Clone)]
-struct ContentRowRefs {
-    id: i64,
-    request_version_id: Option<i64>,
-    request_body_hash: Option<String>,
-    request_body_present: i64,
-    response_headers_hash: Option<String>,
-    response_headers_present: i64,
-    response_body_hash: Option<String>,
-    response_body_present: i64,
-    content_state: i64,
-    legacy_request_url: Option<String>,
-    legacy_request_method: Option<String>,
-    legacy_request_headers: Option<String>,
-    legacy_request_body: Option<String>,
-    legacy_response_headers: Option<String>,
-    legacy_response_body: Option<String>,
-}
-
-/// 单行深校验：版本存在、引用 blob 存在且哈希-内容一致（带 verified_at 缓存），
-/// 并与旧列逐字节相等，保证「新旧详情逐字相等」后才允许读切换。
-fn verify_row_refs(conn: &Connection, row: &ContentRowRefs) -> Result<bool, DbError> {
-    let Some(version_id) = row.request_version_id else {
-        return Ok(false);
-    };
-    let version: Option<(Option<String>, Option<String>, Option<String>)> = conn
-        .query_row(
-            "SELECT url, method, headers_json FROM request_versions WHERE id = ?1",
-            params![version_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .ok();
-    let Some((version_url, version_method, version_headers)) = version else {
-        return Ok(false);
-    };
-    if let Some(value) = version_url.as_deref() {
-        if row.legacy_request_url.as_deref() != Some(value) {
-            return Ok(false);
-        }
-    }
-    if let Some(value) = version_method.as_deref() {
-        if row.legacy_request_method.as_deref() != Some(value) {
-            return Ok(false);
-        }
-    }
-    if let Some(value) = version_headers.as_deref() {
-        if row.legacy_request_headers.as_deref() != Some(value) {
-            return Ok(false);
-        }
-    }
-    for (hash, present, legacy) in [
-        (
-            row.request_body_hash.as_deref(),
-            row.request_body_present,
-            row.legacy_request_body.as_deref(),
-        ),
-        (
-            row.response_headers_hash.as_deref(),
-            row.response_headers_present,
-            row.legacy_response_headers.as_deref(),
-        ),
-        (
-            row.response_body_hash.as_deref(),
-            row.response_body_present,
-            row.legacy_response_body.as_deref(),
-        ),
-    ] {
-        let Some(hash) = hash else {
-            // present=0 的引用允许哈希列为空（NULL 正文，absent 哨兵未写入时也合法）；
-            // 但双写/回填完成后必须存哨兵哈希，缺列视为未完成。
-            return Ok(false);
-        };
-        if present == 0 {
-            // absent 哨兵可以没有实体 blob，但旧列必须同为 NULL。
-            if hash == absent_hash() {
-                if legacy.is_some() {
-                    return Ok(false);
-                }
-                continue;
-            }
-            return Ok(false);
-        }
-        if !verify_blob(conn, hash)? {
-            return Ok(false);
-        }
-        let data: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT data FROM body_blobs WHERE hash = ?1",
-                params![hash],
-                |r| r.get(0),
-            )
-            .ok();
-        let Some(data) = data else {
-            return Ok(false);
-        };
-        match legacy {
-            Some(value) if value.as_bytes() == data.as_slice() => {}
-            _ => return Ok(false),
-        }
-    }
-    Ok(true)
-}
-
-fn verify_blob(conn: &Connection, hash: &str) -> Result<bool, DbError> {
-    let row: Option<(i64, Vec<u8>, Option<i64>)> = conn
-        .query_row(
-            "SELECT byte_len, data, verified_at FROM body_blobs WHERE hash = ?1",
-            params![hash],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .ok();
-    let Some((byte_len, data, _)) = row else {
-        return Ok(false);
-    };
-    // 对账是显式完整性扫描：即使曾验证过，也必须重算哈希，不能只信历史标记。
-    let ok = byte_len as usize == data.len()
-        && content_blob_hash(&data) == hash
-        && std::str::from_utf8(&data).is_ok();
-    if ok {
-        conn.execute(
-            "UPDATE body_blobs SET verified_at = ?1 WHERE hash = ?2 AND verified_at IS NULL",
-            params![chrono::Utc::now().timestamp_millis(), hash],
-        )?;
-    }
-    Ok(ok)
-}
-
-/// 内容寻址详情解析所需的引用（版本 + 三个 blob），一次 JOIN 全部取回。
-/// 读取一条详情只需要两条 SQL：旧列行 + 本结构，避免逐 blob 往返。
-struct DetailResolution {
-    content_state: i64,
-    version_exists: bool,
-    version_url: Option<String>,
-    version_method: Option<String>,
-    version_headers: Option<String>,
-    request_body_hash: Option<String>,
-    request_body_present: i64,
-    request_body_data: Option<Vec<u8>>,
-    _request_body_verified: Option<i64>,
-    response_headers_hash: Option<String>,
-    response_headers_present: i64,
-    response_headers_data: Option<Vec<u8>>,
-    _response_headers_verified: Option<i64>,
-    response_body_hash: Option<String>,
-    response_body_present: i64,
-    response_body_data: Option<Vec<u8>>,
-    _response_body_verified: Option<i64>,
-}
-
-fn load_detail_resolution(
-    conn: &Connection,
-    log_id: i64,
-) -> Result<Option<DetailResolution>, DbError> {
-    let loaded = conn
-        .query_row(
-            "SELECT l.content_state,
-                    l.request_version_id IS NOT NULL AND rv.id IS NOT NULL,
-                    rv.url, rv.method, rv.headers_json,
-                    l.request_body_hash, l.request_body_present, rb.data, rb.verified_at,
-                    l.response_headers_hash, l.response_headers_present, rh.data, rh.verified_at,
-                    l.response_body_hash, l.response_body_present, rbd.data, rbd.verified_at
-               FROM logs l
-               LEFT JOIN request_versions rv ON rv.id = l.request_version_id
-               LEFT JOIN body_blobs rb ON rb.hash = l.request_body_hash
-               LEFT JOIN body_blobs rh ON rh.hash = l.response_headers_hash
-               LEFT JOIN body_blobs rbd ON rbd.hash = l.response_body_hash
-              WHERE l.id = ?1",
-            params![log_id],
-            |r| {
-                Ok(DetailResolution {
-                    content_state: r.get(0)?,
-                    version_exists: r.get(1)?,
-                    version_url: r.get(2)?,
-                    version_method: r.get(3)?,
-                    version_headers: r.get(4)?,
-                    request_body_hash: r.get(5)?,
-                    request_body_present: r.get(6)?,
-                    request_body_data: r.get(7)?,
-                    _request_body_verified: r.get(8)?,
-                    response_headers_hash: r.get(9)?,
-                    response_headers_present: r.get(10)?,
-                    response_headers_data: r.get(11)?,
-                    _response_headers_verified: r.get(12)?,
-                    response_body_hash: r.get(13)?,
-                    response_body_present: r.get(14)?,
-                    response_body_data: r.get(15)?,
-                    _response_body_verified: r.get(16)?,
-                })
-            },
-        )
-        .ok();
-    Ok(loaded)
-}
-
-/// 解析单个 blob 引用。返回 `None` = 保持旧列值不动；
-/// `Some(v)` = 用内容寻址结果覆盖该字段（v 为 `None` 表示该内容不存在=NULL）。
-/// 已经对账深校验过（verified_at 非空）的不可变 blob 直接信任，
-/// 未校验的 blob 才重算哈希（内容寻址保证改字节必改哈希）。
-fn decode_resolved_blob(
-    hash: Option<&str>,
-    present: i64,
-    data: Option<&[u8]>,
-    verified: Option<i64>,
-) -> Option<Option<String>> {
-    let hash = hash?;
-    if present == 0 {
-        // absent 哨兵：无实体 blob，语义即 NULL 正文。
-        return (hash == absent_hash()).then_some(None);
-    }
-    let data = data?;
-    if verified.is_none() && content_blob_hash(data) != hash {
-        return None;
-    }
-    let text = std::str::from_utf8(data).ok()?;
-    Some(Some(text.to_string()))
-}
-
-fn detail_resolution_complete(res: &DetailResolution) -> bool {
-    res.content_state == 1
-        && res.version_exists
-        && decode_resolved_blob(
-            res.request_body_hash.as_deref(),
-            res.request_body_present,
-            res.request_body_data.as_deref(),
-            res._request_body_verified,
-        )
-        .is_some()
-        && decode_resolved_blob(
-            res.response_headers_hash.as_deref(),
-            res.response_headers_present,
-            res.response_headers_data.as_deref(),
-            res._response_headers_verified,
-        )
-        .is_some()
-        && decode_resolved_blob(
-            res.response_body_hash.as_deref(),
-            res.response_body_present,
-            res.response_body_data.as_deref(),
-            res._response_body_verified,
-        )
-        .is_some()
-}
-
-/// 把内容寻址引用合并进旧列读出的行；逐字段回退，绝不放大损坏面。
-fn apply_detail_resolution(row: &LogRow, res: &DetailResolution) -> LogRow {
-    let mut resolved = row.clone();
-    if res.content_state != 1 {
-        return resolved;
-    }
-    if let Some(value) = res.version_url.clone() {
-        resolved.request_url = Some(value);
-    }
-    if let Some(value) = res.version_method.clone() {
-        resolved.request_method = Some(value);
-    }
-    if let Some(value) = res.version_headers.clone() {
-        resolved.request_headers = Some(value);
-    }
-    if let Some(value) = decode_resolved_blob(
-        res.request_body_hash.as_deref(),
-        res.request_body_present,
-        res.request_body_data.as_deref(),
-        res._request_body_verified,
-    ) {
-        resolved.request_body = value;
-    }
-    if let Some(value) = decode_resolved_blob(
-        res.response_headers_hash.as_deref(),
-        res.response_headers_present,
-        res.response_headers_data.as_deref(),
-        res._response_headers_verified,
-    ) {
-        resolved.response_headers = value;
-    }
-    if let Some(value) = decode_resolved_blob(
-        res.response_body_hash.as_deref(),
-        res.response_body_present,
-        res.response_body_data.as_deref(),
-        res._response_body_verified,
-    ) {
-        resolved.response_body = value;
-    }
-    resolved
-}
-
-/// 按内容寻址结构解析一条日志的正文字段（不经读切换开关，供校验/工具使用）。
-/// 任一引用缺失或哈希不符时对应字段回退为旧列值。
+/// 按内容寻址结构解析一条日志的正文字段（供校验/工具使用）。
+/// 引用缺失或内容损坏时回退旧列值，绝不返回半截内容。
 pub fn resolve_log_content(row: &LogRow) -> Result<LogRow, DbError> {
-    let resolution = with_db(|conn, _| load_detail_resolution(conn, row.id))?;
-    Ok(match resolution {
-        Some(resolution) => apply_detail_resolution(row, &resolution),
-        None => row.clone(),
+    with_db(|conn, _| {
+        let mut resolved = row.clone();
+        if let Ok(content) = load_log_content(conn, row.id) {
+            apply_resolved_content(&mut resolved, content);
+        }
+        Ok(resolved)
     })
 }
 
@@ -2385,20 +2825,14 @@ pub fn resolve_log_content(row: &LogRow) -> Result<LogRow, DbError> {
 pub fn content_storage_status() -> Result<ContentStorageStatus, DbError> {
     with_db(|conn, _| {
         let settings = content_storage_settings(conn)?;
-        let cursor: i64 = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = ?1",
-                params![CONTENT_BACKFILL_CURSOR_SETTING],
-                |row| row.get::<_, String>(0),
-            )
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0);
+        let cursor = setting_int(conn, CONTENT_BACKFILL_CURSOR_SETTING).unwrap_or(0);
         let mut status = conn.query_row(
             "SELECT COUNT(*),
-                    SUM(CASE WHEN content_state = 1 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN content_set_id IS NOT NULL THEN 1 ELSE 0 END),
                     SUM(CASE WHEN content_state = 2 THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN content_state = 0 THEN 1 ELSE 0 END)
+                    SUM(CASE WHEN content_set_id IS NULL AND content_state != 2 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN compacted = 1 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN compacted = 0 AND content_set_id IS NOT NULL THEN 1 ELSE 0 END)
                FROM logs",
             [],
             |row| {
@@ -2412,90 +2846,68 @@ pub fn content_storage_status() -> Result<ContentStorageStatus, DbError> {
                     failed: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
                     pending: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
                     cursor,
+                    write_mode: "",
+                    compacted: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    uncompacted: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
                 })
             },
         )?;
-        status.reads_ready = reconciled_ready(conn)? && status.pending == 0 && status.failed == 0;
+        status.reads_ready = reconciled_ready(conn)? && status.pending == 0;
         status.reads_active = settings.reads_enabled && status.reads_ready;
+        status.write_mode = match resolve_content_write_mode(conn)? {
+            ContentWriteMode::Legacy => "legacy",
+            ContentWriteMode::Dual => "dual",
+            ContentWriteMode::V2 => "v2",
+        };
         Ok(status)
     })
 }
 
-/// 详情读取是否已切到内容寻址（列表读取不受影响，仍是 slim 旧列）。
-fn content_reads_active(conn: &Connection) -> Result<bool, DbError> {
-    let settings = content_storage_settings(conn)?;
-    Ok(settings.reads_enabled && reconciled_ready(conn)?)
-}
-
-/// 正常路径只读取版本与 blob，旧正文列用 NULL 占位，避免同一内容重复 I/O。
-const LOG_CONTENT_COLUMNS_L: &str = "l.id, l.task_id, l.executed_at, NULL, NULL, NULL, NULL, l.response_status, NULL, NULL, l.duration_ms, l.error, l.aborted, l.kind, l.parent_log_id, l.matched, l.run_source";
+/// 详情读取：新结构优先，旧列兜底。
+///
+/// 旧列被压缩清空后，正文只存在于内容寻址结构里；只要新结构读不出来，
+/// 就回退旧列，保证任何迁移中间态都能正常看到历史记录。
+const LOG_DETAIL_SQL: &str = "SELECT id, task_id, executed_at, request_url, request_method, request_headers, request_body, response_status, response_headers, response_body, duration_ms, error, aborted, kind, parent_log_id, matched, run_source FROM logs WHERE id = ?1";
 
 pub fn get_log(id: i64) -> Result<Option<LogRow>, DbError> {
     with_db(|conn, _| {
-        if content_reads_active(conn)? {
-            let mut statement = conn.prepare_cached(&format!(
-                        "SELECT {LOG_CONTENT_COLUMNS_L}, l.content_state,
-                                l.request_version_id IS NOT NULL AND rv.id IS NOT NULL,
-                                rv.url, rv.method, rv.headers_json,
-                                l.request_body_hash, l.request_body_present, rb.data, rb.verified_at,
-                                l.response_headers_hash, l.response_headers_present, rh.data, rh.verified_at,
-                                l.response_body_hash, l.response_body_present, rbd.data, rbd.verified_at
-                           FROM logs l
-                           LEFT JOIN request_versions rv ON rv.id = l.request_version_id
-                           LEFT JOIN body_blobs rb ON rb.hash = l.request_body_hash
-                           LEFT JOIN body_blobs rh ON rh.hash = l.response_headers_hash
-                           LEFT JOIN body_blobs rbd ON rbd.hash = l.response_body_hash
-                          WHERE l.id = ?1"
-                    ))?;
-            let resolved = statement
-                .query_row(params![id], |row| {
-                    Ok((
-                        map_log(row)?,
-                        DetailResolution {
-                            content_state: row.get(17)?,
-                            version_exists: row.get(18)?,
-                            version_url: row.get(19)?,
-                            version_method: row.get(20)?,
-                            version_headers: row.get(21)?,
-                            request_body_hash: row.get(22)?,
-                            request_body_present: row.get(23)?,
-                            request_body_data: row.get(24)?,
-                            _request_body_verified: row.get(25)?,
-                            response_headers_hash: row.get(26)?,
-                            response_headers_present: row.get(27)?,
-                            response_headers_data: row.get(28)?,
-                            _response_headers_verified: row.get(29)?,
-                            response_body_hash: row.get(30)?,
-                            response_body_present: row.get(31)?,
-                            response_body_data: row.get(32)?,
-                            _response_body_verified: row.get(33)?,
-                        },
-                    ))
-                })
-                .ok();
-            if let Some((row, resolution)) = resolved {
-                if detail_resolution_complete(&resolution) {
-                    return Ok(Some(apply_detail_resolution(&row, &resolution)));
-                }
-            }
-        }
-        let mut statement = conn.prepare(&format!(
-            "SELECT {LOG_FULL_COLUMNS} FROM logs WHERE id = ?1"
-        ))?;
+        let mut statement = conn.prepare_cached(LOG_DETAIL_SQL)?;
         let mut rows = statement.query_map(params![id], map_log)?;
-        match rows.next() {
-            Some(result) => {
-                let row = result?;
-                if content_reads_active(conn)? {
-                    if let Some(resolution) = load_detail_resolution(conn, id)? {
-                        return Ok(Some(apply_detail_resolution(&row, &resolution)));
-                    }
-                }
-                Ok(Some(row))
-            }
-            None => Ok(None),
+        let Some(result) = rows.next() else {
+            return Ok(None);
+        };
+        let mut row = result?;
+        drop(rows);
+        drop(statement);
+        if let Ok(resolved) = load_log_content(conn, id) {
+            apply_resolved_content(&mut row, resolved);
         }
+        Ok(Some(row))
     })
+}
+
+/// 把内容寻址结构读到的内容覆盖到日志行上。
+///
+/// 新结构里的「缺失」不会抹掉旧列已有的值：只有两边都没有才算没有。
+fn apply_resolved_content(row: &mut LogRow, resolved: ResolvedLogContent) {
+    if resolved.request_url.is_some() || row.request_url.is_none() {
+        row.request_url = resolved.request_url;
+    }
+    if resolved.request_method.is_some() || row.request_method.is_none() {
+        row.request_method = resolved.request_method;
+    }
+    if resolved.request_headers.is_some() || row.request_headers.is_none() {
+        row.request_headers = resolved.request_headers;
+    }
+    if resolved.request_body.is_some() || row.request_body.is_none() {
+        row.request_body = resolved.request_body;
+    }
+    if resolved.response_headers.is_some() || row.response_headers.is_none() {
+        row.response_headers = resolved.response_headers;
+    }
+    if resolved.response_body.is_some() || row.response_body.is_none() {
+        row.response_body = resolved.response_body;
+    }
 }
 
 /// 「加载更早」的键集分页游标。
@@ -2618,32 +3030,33 @@ pub fn list_log_summaries_between(
     with_db(|conn, _| {
         // 通知行不单独出现在列表里：作为父任务行的附属数据由 API 聚合返回。
         let mut sql = format!(
-            "SELECT {LOG_SUMMARY_COLUMNS} FROM logs WHERE task_id = ?1 AND kind != 'notify'"
+            "SELECT {LOG_SUMMARY_COLUMNS_JOINED} {LOG_SUMMARY_FROM}
+              WHERE l.task_id = ?1 AND l.kind != 'notify'"
         );
         let mut parameters: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(task_id.to_string())];
 
         if let Some(cursor) = before {
             // 参数编号按绑定顺序连续排（?1 已被任务 id 占用）。
-            sql.push_str(" AND (executed_at < ?2 OR (executed_at = ?3 AND id < ?4))");
+            sql.push_str(" AND (l.executed_at < ?2 OR (l.executed_at = ?3 AND l.id < ?4))");
             parameters.push(Box::new(cursor.executed_at));
             parameters.push(Box::new(cursor.executed_at));
             parameters.push(Box::new(cursor.id));
         }
         if let Some(since) = since {
             let index = parameters.len() + 1;
-            sql.push_str(&format!(" AND executed_at >= ?{index}"));
+            sql.push_str(&format!(" AND l.executed_at >= ?{index}"));
             parameters.push(Box::new(since));
         }
         if let Some(until) = until {
             let index = parameters.len() + 1;
-            sql.push_str(&format!(" AND executed_at < ?{index}"));
+            sql.push_str(&format!(" AND l.executed_at < ?{index}"));
             parameters.push(Box::new(until));
         }
         sql.push_str(outcome.sql_filter());
 
         let limit_index = parameters.len() + 1;
         sql.push_str(&format!(
-            " ORDER BY executed_at DESC, id DESC LIMIT ?{limit_index}"
+            " ORDER BY l.executed_at DESC, l.id DESC LIMIT ?{limit_index}"
         ));
         parameters.push(Box::new(limit));
 
@@ -2703,7 +3116,8 @@ pub fn list_notify_summaries(parent_ids: &[i64]) -> Result<Vec<LogSummary>, DbEr
         let rows = with_db(|conn, _| {
             let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
             let sql = format!(
-                "SELECT {LOG_SUMMARY_COLUMNS} FROM logs WHERE kind = 'notify' AND parent_log_id IN ({placeholders})"
+                "SELECT {LOG_SUMMARY_COLUMNS_JOINED} {LOG_SUMMARY_FROM}
+                  WHERE l.kind = 'notify' AND l.parent_log_id IN ({placeholders})"
             );
             let parameters: Vec<Box<dyn rusqlite::ToSql>> = chunk
                 .iter()
@@ -2727,7 +3141,13 @@ pub fn get_notify_by_parent(parent_id: i64) -> Result<Option<LogRow>, DbError> {
         let mut statement = conn.prepare(&sql)?;
         let mut rows = statement.query_map(params![parent_id], map_log)?;
         match rows.next() {
-            Some(result) => Ok(Some(result?)),
+            Some(result) => {
+                let mut row = result?;
+                if let Ok(resolved) = load_log_content(conn, row.id) {
+                    apply_resolved_content(&mut row, resolved);
+                }
+                Ok(Some(row))
+            }
             None => Ok(None),
         }
     })
@@ -2805,6 +3225,61 @@ pub fn incremental_vacuum(pages: i64) -> Result<i64, DbError> {
     })
 }
 
+/// 把 WAL 合并回主库并截断。
+///
+/// 增量回收只是把空闲页挪进 freelist，主文件真正变小要等 WAL 落盘；
+/// 迁移收尾时必须做这一步，否则磁盘上看起来一点没省。
+pub fn wal_checkpoint_truncate() -> Result<(), DbError> {
+    with_db(|conn, _| {
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    })
+}
+
+/// 物理回收的结果。
+#[derive(Debug, Clone, Copy, Serialize, Default)]
+pub struct ReclaimOutcome {
+    pub page_count: i64,
+    pub freelist: i64,
+    /// 是否做了全量 VACUUM。
+    pub full_vacuum: bool,
+    /// 回收前空闲页占用的字节数。
+    pub freed_bytes: i64,
+}
+
+/// 把空闲页还给磁盘。
+///
+/// WAL 模式下 `incremental_vacuum` 一次只能挪走一页，成效极慢；
+/// 空闲页占比可观时直接做一次全量 VACUUM，把文件真正压回原大小。
+/// 空闲页很少时只做增量回收 + 截断 WAL，不惊动整库。
+pub fn reclaim_space() -> Result<ReclaimOutcome, DbError> {
+    with_db(|conn, _| {
+        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        let freelist: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        let freed_bytes = freelist * page_size;
+        let total_bytes = page_count * page_size;
+        // 空闲页占全库四分之一以上、且至少有 256 KiB，才值得做全量重整。
+        let worth_full = freed_bytes >= 256 * 1024 && freed_bytes * 4 > total_bytes;
+        if worth_full {
+            conn.execute_batch("VACUUM;")?;
+        } else {
+            conn.execute_batch("PRAGMA incremental_vacuum(256);")?;
+        }
+        let page_count_after: i64 =
+            conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        let freelist_after: i64 =
+            conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        Ok(ReclaimOutcome {
+            page_count: page_count_after,
+            freelist: freelist_after,
+            full_vacuum: worth_full,
+            freed_bytes,
+        })
+    })
+}
+
+/// 把 WAL 合并回主库并截断。
 #[derive(Debug, Clone, Copy, Serialize, Default)]
 pub struct LogStorageUsage {
     pub db_bytes: i64,
@@ -3057,9 +3532,9 @@ pub fn prune_logs(
 pub fn list_recent_task_logs(task_id: &str, limit: i64) -> Result<Vec<LogSummary>, DbError> {
     with_db(|conn, _| {
         let sql = format!(
-            "SELECT {LOG_SUMMARY_COLUMNS} FROM logs
-              WHERE task_id = ?1 AND kind = 'task'
-              ORDER BY executed_at DESC, id DESC LIMIT ?2"
+            "SELECT {LOG_SUMMARY_COLUMNS_JOINED} {LOG_SUMMARY_FROM}
+              WHERE l.task_id = ?1 AND l.kind = 'task'
+              ORDER BY l.executed_at DESC, l.id DESC LIMIT ?2"
         );
         let mut statement = conn.prepare(&sql)?;
         let rows = statement.query_map(params![task_id, limit.max(1)], map_log_summary)?;

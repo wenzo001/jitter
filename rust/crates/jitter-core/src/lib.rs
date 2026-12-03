@@ -5,6 +5,7 @@
 pub mod backup;
 pub mod condition;
 pub mod config;
+pub mod content;
 pub mod db;
 pub mod executor;
 pub mod guard;

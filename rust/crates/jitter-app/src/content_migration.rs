@@ -7,6 +7,8 @@ use tokio_util::sync::CancellationToken;
 pub(crate) const DEFAULT_BATCH_SIZE: i64 = 64;
 const ERROR_RETRY: Duration = Duration::from_secs(5);
 const BLOCKED_RETRY: Duration = Duration::from_secs(60);
+/// 迁移结束后的空闲复查间隔：日志被清理后，空出来的页要还回磁盘。
+const IDLE_RECHECK: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 struct ReconcileProgress {
@@ -34,7 +36,14 @@ enum ContentMigrationStep {
 }
 
 pub(crate) async fn enable_content_storage_writes() -> Result<(), db::DbError> {
-    db::blocking(|| db::content_dual_write_enable(true)).await
+    db::blocking(|| {
+        // 已经切到新模式就别退回双写：否则新记录又会写回旧列。
+        if db::content_write_mode()? == db::ContentWriteMode::V2 {
+            return Ok(());
+        }
+        db::content_write_mode_set(db::ContentWriteMode::Dual)
+    })
+    .await
 }
 
 pub(crate) fn notify_content_storage_migration() {
@@ -56,53 +65,93 @@ async fn run_content_migration_step(
         };
     }
     let status = db::blocking(|| db::content_storage_status()).await?;
-    if status.reads_active {
-        progress.reconcile = None;
-        return Ok(ContentMigrationStep::Idle);
-    }
 
-    let batch = db::blocking(move || db::content_backfill_batch(Some(batch_size))).await?;
-    if batch.processed > 0 || batch.failed > 0 {
-        progress.reconcile = None;
+    // 第一步：把旧日志迁到内容寻址结构（正文按需拆块）。
+    if status.pending > 0 {
+        let batch = db::blocking(move || db::content_backfill_batch(Some(batch_size))).await?;
+        if batch.processed > 0 {
+            progress.reconcile = None;
+            return Ok(ContentMigrationStep::Worked);
+        }
         if batch.failed > 0 {
             tracing::warn!("日志内容回填失败 {} 条，稍后重试", batch.failed);
             return Ok(ContentMigrationStep::Blocked);
         }
+        if batch.pending > 0 {
+            // 没有任何进展却还有待迁移行：退避重试，不能空转。
+            tracing::warn!("日志内容回填没有进展，{} 条待处理，稍后重试", batch.pending);
+            return Ok(ContentMigrationStep::Blocked);
+        }
+    }
+
+    // 第二步：逐行对账（块齐全、哈希对得上、与旧列逐字相等）。
+    if !status.reads_ready {
+        let reconcile = progress.reconcile.get_or_insert_with(Default::default);
+        let cursor = reconcile.cursor;
+        let scan = db::blocking(move || db::content_reconcile_batch(cursor, Some(batch_size))).await?;
+        reconcile.report.total += scan.report.total;
+        reconcile.report.mismatches += scan.report.mismatches;
+        reconcile.report.backfillable += scan.report.backfillable;
+        reconcile.cursor = scan.next_cursor;
+        if !scan.done {
+            #[cfg(test)]
+            reconcile_step_test_gate().await;
+            return Ok(ContentMigrationStep::Worked);
+        }
+        let completed = reconcile.report;
+        let report = db::blocking(move || db::content_reconcile_finish(completed)).await?;
+        progress.reconcile = None;
+        if !report.ready {
+            tracing::warn!(
+                "日志内容对账未通过：{} 条不匹配，{} 条待处理；保留旧列读取",
+                report.mismatches,
+                report.pending
+            );
+            return Ok(ContentMigrationStep::Blocked);
+        }
+        // 对账通过：切读 + 切写入模式，之后的新记录只写内容寻址结构。
+        db::blocking(|| db::content_reads_enable(true)).await?;
+        db::blocking(|| db::content_write_mode_set(db::ContentWriteMode::V2)).await?;
+        tracing::info!("日志内容对账通过，详情读取已切换，新记录改用分块去重模式写入");
+        return Ok(ContentMigrationStep::Ready);
+    }
+
+    // 第三步：压缩旧列——把历史里重复的正文副本从日志行里清掉。
+    let compact = db::blocking(move || db::content_compact_batch(Some(batch_size))).await?;
+    if compact.compacted > 0 {
+        progress.reconcile = None;
         return Ok(ContentMigrationStep::Worked);
     }
-    if batch.remaining > 0 {
+    if compact.remaining > 0 {
+        // 一行都没压缩却还有剩余：退避重试，不能空转。
         tracing::warn!(
-            "日志内容回填无法继续：仍有 {} 条待处理，保留旧列读取",
-            batch.remaining
+            "日志旧列压缩没有进展：剩余 {} 条，稍后重试",
+            compact.remaining
         );
         return Ok(ContentMigrationStep::Blocked);
     }
 
-    let reconcile = progress.reconcile.get_or_insert_with(Default::default);
-    let cursor = reconcile.cursor;
-    let scan = db::blocking(move || db::content_reconcile_batch(cursor, Some(batch_size))).await?;
-    reconcile.report.total += scan.report.total;
-    reconcile.report.mismatches += scan.report.mismatches;
-    reconcile.report.backfillable += scan.report.backfillable;
-    reconcile.cursor = scan.next_cursor;
-    if !scan.done {
-        #[cfg(test)]
-        reconcile_step_test_gate().await;
-        return Ok(ContentMigrationStep::Worked);
+    // 第四步：清理孤儿内容并把空闲页还给文件。
+    db::blocking(|| db::collect_unreferenced_content_now()).await?;
+    let reclaim = db::blocking(|| db::reclaim_space()).await?;
+    db::blocking(|| db::wal_checkpoint_truncate()).await?;
+    if reclaim.full_vacuum {
+        tracing::info!(
+            "日志内容压缩完成：回收空闲页 {} 字节，全库重整后共 {} 页",
+            reclaim.freed_bytes,
+            reclaim.page_count
+        );
     }
-    let completed = reconcile.report;
-    let report = db::blocking(move || db::content_reconcile_finish(completed)).await?;
-    progress.reconcile = None;
-    if !report.ready {
+
+    if status.failed > 0 {
+        // 失败行保留旧列原文，仍然可读；稍后继续重试。
         tracing::warn!(
-            "日志内容对账未通过：{} 条不匹配，{} 条待处理；保留旧列读取",
-            report.mismatches,
-            report.pending
+            "日志内容迁移仍有 {} 条失败（旧列保留），稍后重试",
+            status.failed
         );
         return Ok(ContentMigrationStep::Blocked);
     }
-    db::blocking(|| db::content_reads_enable(true)).await?;
-    Ok(ContentMigrationStep::Ready)
+    Ok(ContentMigrationStep::Idle)
 }
 
 async fn wait_for_wakeup(cancel: &CancellationToken, retry: Option<Duration>) {
@@ -142,7 +191,7 @@ async fn run_content_migration_worker(batch_size: i64, cancel: CancellationToken
                 tracing::info!("日志内容寻址迁移与对账完成，详情读取已切换");
                 wait_for_wakeup(&cancel, None).await;
             }
-            ContentMigrationStep::Idle => wait_for_wakeup(&cancel, None).await,
+            ContentMigrationStep::Idle => wait_for_wakeup(&cancel, Some(IDLE_RECHECK)).await,
             ContentMigrationStep::Blocked => wait_for_wakeup(&cancel, Some(BLOCKED_RETRY)).await,
         }
     }
@@ -560,5 +609,105 @@ mod tests {
         *WORKER_READY.lock().expect("worker ready") = Some(ready_tx);
         *WORKER_RELEASE.lock().expect("worker release") = Some(release_rx);
         (ready_rx, release_tx)
+    }
+
+    /// 迁移跑完必须做到三件事：新记录改用新模式写入、历史旧正文列被清空、
+    /// 详情逐字不变。中途任何一步都不许让正在运行的任务写不进去。
+    #[tokio::test]
+    async fn migration_switches_writes_to_the_new_mode_and_compacts_history() {
+        let _serial = crate::api::tests::TEST_CONFIG_LOCK.lock().await;
+        let path = temp_db();
+        seed_pending_log(&path);
+        enable_content_storage_writes()
+            .await
+            .expect("enable dual write");
+
+        let before: Vec<(Option<String>, Option<String>)> = db::blocking(|| {
+            let rows = db::list_logs("migration-task", 100, None).expect("list");
+            Ok(rows
+                .into_iter()
+                .map(|row| {
+                    let detail = db::get_log(row.id).expect("detail").expect("exists");
+                    (detail.response_body, detail.request_url)
+                })
+                .collect())
+        })
+        .await
+        .expect("read before");
+
+        // 跑到迁移彻底结束（Idle）。
+        let mut progress = MigrationProgress::default();
+        for _ in 0..20 {
+            match run_content_migration_step(64, &mut progress).await {
+                Ok(ContentMigrationStep::Idle) => break,
+                Ok(ContentMigrationStep::Blocked) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Ok(_) => tokio::task::yield_now().await,
+                Err(error) => panic!("迁移步骤失败: {error}"),
+            }
+        }
+
+        let status = db::blocking(|| db::content_storage_status())
+            .await
+            .expect("status");
+        assert_eq!(status.write_mode, "v2", "新记录必须改用只写内容寻址的模式");
+        assert_eq!(status.compacted, 1, "历史旧正文列必须被清空");
+        assert_eq!(status.uncompacted, 0);
+        assert_eq!(status.pending, 0);
+        assert_eq!(status.failed, 0);
+
+        // 详情逐字不变。
+        let after: Vec<(Option<String>, Option<String>)> = db::blocking(|| {
+            let rows = db::list_logs("migration-task", 100, None).expect("list");
+            Ok(rows
+                .into_iter()
+                .map(|row| {
+                    let detail = db::get_log(row.id).expect("detail").expect("exists");
+                    (detail.response_body, detail.request_url)
+                })
+                .collect())
+        })
+        .await
+        .expect("read after");
+        assert_eq!(before, after, "压缩后详情必须逐字不变");
+
+        // 新记录只写内容寻址结构：旧列必须为空。
+        let new_id = db::blocking(|| {
+            Ok(db::insert_log(&db::NewLogInput {
+                task_id: "migration-task".into(),
+                executed_at: 2000,
+                request_url: Some("http://127.0.0.1:1/".into()),
+                request_method: Some("GET".into()),
+                response_status: Some(200),
+                response_body: Some("新记录".into()),
+                ..Default::default()
+            })
+            .expect("insert"))
+        })
+        .await
+        .expect("insert log");
+        let legacy: (Option<String>, Option<String>) = db::blocking(move || {
+            Ok(db::with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT request_url, response_body FROM logs WHERE id = ?1",
+                    rusqlite::params![new_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })?)
+        })
+        .await
+        .expect("read legacy columns");
+        assert!(
+            legacy.0.is_none() && legacy.1.is_none(),
+            "新模式的记录不得再写旧正文列：{legacy:?}"
+        );
+        let detail = db::blocking(move || db::get_log(new_id))
+            .await
+            .expect("detail")
+            .expect("exists");
+        assert_eq!(detail.response_body.as_deref(), Some("新记录"));
+
+        cleanup(&path);
     }
 }

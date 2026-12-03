@@ -301,6 +301,37 @@ pwsh -NoProfile -File scripts/dev-instance.ps1 -Port 3117 -DbPath 'D:\fwd\code\J
 - [x] 内容存储集成测试 9/9、迁移 worker 测试 4/4、jitter-app 测试 120/120 通过。
 - [x] 跑 db 定向测试、SQLite `integrity_check`、备份恢复 round-trip，再跑 Rust 全量测试。
 
+## 阶段 8.5：日志正文分块去重与历史压缩
+
+阶段 8 只建立了去重结构，旧正文列仍然逐行保留，物理存储没有下降。本阶段把「重复内容只存一份」
+真正做到底，并把历史日志里重复的那份清掉。
+
+**文件：**
+- 新增：`rust/crates/jitter-core/src/content.rs`
+- 修改：`rust/crates/jitter-core/src/db.rs`
+- 修改：`rust/crates/jitter-app/src/content_migration.rs`
+- 测试：`rust/crates/jitter-core/tests/content_storage.rs`、`rust/crates/jitter-app/src/content_migration.rs`
+
+**接口：**
+- 新表：`content_chunks(hash, byte_len, data, verified_at)`、`blob_chunks(blob_hash, seq, chunk_hash)`、
+  `content_blobs(hash, byte_len, encoding, verified_at)`、
+  `content_sets(id, request_body_hash, response_headers_hash, response_body_hash)`。
+- `logs` 加法增加 `content_set_id`、`compacted`。
+- 写入模式 `contentStorageMode`：`legacy` / `dual` / `v2`（`v2` = 只写内容寻址引用）。
+- 正文按内容定义分块（gear 哈希，2–16 KiB），小正文（<4 KiB）整体内联。
+- 迁移顺序：双写 → 分批回填 → 对账 → 切读 + 切 `v2` → 压缩旧列 → GC → 回收空间。
+- 物理回收：WAL 模式下增量回收几乎无效，空闲页占比可观时做全量 `VACUUM`。
+
+- [x] 红测：两份只差一小段的大正文共享绝大多数块（唯一块数 < 块序列数）。
+- [x] 红测：压缩后旧正文列清空，详情逐字不变，列表仍能显示请求地址。
+- [x] 红测：压缩前校验不过时必须保留旧列原文，不许丢日志。
+- [x] 红测：`v2` 模式写入的新记录旧正文列必须为空，详情与列表照常可用。
+- [x] 红测：迁移 worker 跑完后新记录走新模式、历史旧列被清空。
+- [x] 实现分块存储、内容组合去重、三种写入模式、压缩批次与物理回收。
+- [x] 内容存储测试 16/16、迁移 worker 测试 7/7、jitter-core 全量 418 项通过。
+- [x] 在真实 `data/app.db` 副本上验证：旧列正文 281,166 → 0 字节，去重后正文占用 77,305 字节，
+  落盘总量 504,824 → 303,104 字节（-40%）。
+
 ## 阶段 9：前端竞态与状态闭环
 
 **文件：**
@@ -352,7 +383,7 @@ pwsh -NoProfile -File scripts/dev-instance.ps1 -Port 3117 -DbPath 'D:\fwd\code\J
 - 最终包：`.tmp/release-v2.1.24/jitter-windows-x64.zip`，3,650,243 字节，ZIP SHA-256 `e01216db516af35024bc1bdd77c10c0725e1897101c758042fe1232d4a0acdb9`；二进制 8,993,280 字节，SHA-256 `20ee4e34608bcb5804057f26cb4425f9b16eb9e90963702e4154bda6eb24cfc1`。ZIP 仅含 `jitter.exe`，解压哈希一致，sidecar 校验通过。
 - 发布：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24> 已非 draft、非 prerelease 发布；流水线 <https://github.com/wenzo001/jitter/actions/runs/46332737365> 全绿。5 个 ZIP 与 5 个 `.sha256` 全部通过 SHA-256、ZIP 完整性、成员名与匿名 Range 下载核验（HTTP 206）。ZIP 成员分别为 Windows `jitter.exe`、macOS/Linux `jitter`。
 - 未验证：Windows 原生托盘右键/双击鼠标事件（避免误触生产实例）、真实 OS 重启/登录、电池供电与 Degraded 真机路径、macOS/Linux 真机行为。
-- 剩余欠账：旧正文列尚未退役，因此本轮建立去重结构与迁移/GC，但不会立即带来物理存储下降；legacy-column 清理与压缩留待后续版本。`NO_PROXY` 首跳直连后重定向到代理的幂等请求回退欠账仍保留。
+- 剩余欠账：旧正文列的退役与物理压缩已在「阶段 8.5」补齐（见上）；`NO_PROXY` 首跳直连后重定向到代理的幂等请求回退欠账仍保留。
 
 ## 执行顺序
 
