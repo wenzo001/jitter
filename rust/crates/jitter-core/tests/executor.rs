@@ -745,3 +745,76 @@ async fn skip_log_write_failure_returns_error_without_panicking() {
     let error = outcome.error.clone().unwrap_or_default();
     assert!(error.contains("写入跳过日志失败"), "应报告写库失败: {error}");
 }
+
+/// 本地服务器：记录收到的请求行，便于断言「发出去的那一行」长什么样。
+async fn spawn_request_line_capture() -> (String, std::sync::Arc<Mutex<String>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let captured: std::sync::Arc<Mutex<String>> = std::sync::Arc::new(Mutex::new(String::new()));
+    let sink = captured.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buffer = [0u8; 4096];
+            let read = socket.read(&mut buffer).await.unwrap_or(0);
+            if let Ok(mut guard) = sink.lock() {
+                *guard = String::from_utf8_lossy(&buffer[..read]).to_string();
+            }
+            let body = "ok";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), captured)
+}
+
+/// 中文 query：发出去的是 percent-encode 后的 URL，
+/// 任务配置与执行记录里仍然是中文（用户无感知）。
+#[tokio::test]
+async fn encodes_chinese_query_parameters_before_sending() {
+    let _db = setup_db(jitter_core::config::AppConfig {
+        request_timeout_ms: 5000,
+        log_body_limit_bytes: 100 * 1024,
+        ..Default::default()
+    });
+    let (base, captured) = spawn_request_line_capture().await;
+    let url = format!("{base}/api?q=中文&x=1");
+    let input = task_input(&url);
+    let task = jitter_core::db::create_task(&input, "t1", 1000).expect("create");
+    // 任务配置里保存的是中文原样。
+    assert_eq!(task.request_url, url);
+
+    let outcome = execute_task_run(
+        &task,
+        &CancellationToken::new(),
+        jitter_core::types::RunSource::Scheduled,
+    )
+    .await;
+    assert_eq!(outcome.status, Some(200), "中文 query 不该让请求失败: {outcome:?}");
+    assert!(outcome.error.is_none());
+
+    // 真正发出去的那一行是编码后的。
+    let wire = captured.lock().map(|guard| guard.clone()).unwrap_or_default();
+    let request_line = wire.lines().next().unwrap_or_default();
+    assert!(
+        request_line.contains("q=%E4%B8%AD%E6%96%87"),
+        "请求行必须是 percent-encode 后的: {request_line}"
+    );
+    assert!(!request_line.contains('中'), "请求行不得出现非 ASCII: {request_line}");
+
+    // 执行记录里仍然是中文，界面上看到的还是他写的样子。
+    let log = jitter_core::db::get_log(outcome.main_log_id)
+        .expect("read")
+        .expect("exists");
+    assert_eq!(log.request_url.as_deref(), Some(url.as_str()));
+}

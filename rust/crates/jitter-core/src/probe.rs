@@ -132,9 +132,17 @@ pub fn collect_report(
     })
 }
 
+/// 表是否存在（只读探测要能跑在旧版本数据库上）。
+fn table_exists(conn: &Connection, name: &str) -> Result<bool, ProbeError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?1)",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+
 /// 读全局设置（键值对）。
-pub fn read_settings(conn: &Connection) -> Result<Vec<(String, String)>, ProbeError> {
-    let mut statement = conn.prepare("SELECT key, value FROM settings ORDER BY key")?;
+pub fn read_settings(conn: &Connection) -> Result<Vec<(String, String)>, ProbeError> {    let mut statement = conn.prepare("SELECT key, value FROM settings ORDER BY key")?;
     let rows = statement.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
@@ -187,15 +195,35 @@ pub fn read_tasks(conn: &Connection) -> Result<Vec<TaskSummary>, ProbeError> {
 /// 读最近的执行记录（新的在前）。
 pub fn read_recent_logs(conn: &Connection, limit: i64) -> Result<Vec<LogSummary>, ProbeError> {
     let limit = limit.clamp(1, 500);
-    let mut statement = conn.prepare(
+    // 请求地址优先取内容寻址里的请求版本：新模式的日志行不再存正文副本，
+    // 旧列可能已经为空，直接读列会看不到地址。
+    // 旧版本数据库没有这张表，探测要照样能跑。
+    let version_join = if table_exists(conn, "request_versions")? {
+        "LEFT JOIN request_versions rv ON rv.id = l.request_version_id"
+    } else {
+        ""
+    };
+    let method_expr = if version_join.is_empty() {
+        "l.request_method"
+    } else {
+        "COALESCE(rv.method, l.request_method)"
+    };
+    let url_expr = if version_join.is_empty() {
+        "l.request_url"
+    } else {
+        "COALESCE(rv.url, l.request_url)"
+    };
+    let mut statement = conn.prepare(&format!(
         "SELECT l.id, l.task_id, COALESCE(t.name, ''), l.executed_at,
-                l.request_method, l.request_url, l.response_status, l.duration_ms,
+                {method_expr}, {url_expr},
+                l.response_status, l.duration_ms,
                 l.kind, l.error
            FROM logs l
            LEFT JOIN tasks t ON t.id = l.task_id
+           {version_join}
           ORDER BY l.executed_at DESC, l.id DESC
-          LIMIT ?1",
-    )?;
+          LIMIT ?1"
+    ))?;
     let rows = statement.query_map([limit], |row| {
         Ok(LogSummary {
             id: row.get(0)?,

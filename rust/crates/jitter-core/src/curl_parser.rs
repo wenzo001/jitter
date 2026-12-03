@@ -648,6 +648,45 @@ fn validate_url(raw: &str) -> Result<String, CurlParseError> {
     Ok(raw.to_string())
 }
 
+/// 执行前把 URL 规范化：非 ASCII 字符一律 percent-encode。
+///
+/// 表单、任务配置与执行记录里保留中文原样（用户看到的就是他写的样子），
+/// 只有真正发出去的那一行请求是编码后的——HTTP 请求行必须是纯 ASCII。
+///
+/// 幂等：已经写好的 `%XX` 片段原样保留，不会二次编码；
+/// 全 ASCII 的 URL 原样返回（绝大多数情况零开销）。
+pub fn encode_url_for_request(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_ascii() {
+        return trimmed.to_string();
+    }
+    match Url::parse(trimmed) {
+        // url crate 会把 path / query / fragment 里的非 ASCII 编码掉，
+        // 同时保留已经写好的 %XX 片段。
+        Ok(url) => url.to_string(),
+        // 解析不了（例如协议写错）时，至少把非 ASCII 字符编码掉，
+        // 让请求有机会发出去，由服务端来判定对错。
+        Err(_) => percent_encode_non_ascii(trimmed),
+    }
+}
+
+/// 只把非 ASCII 字符 percent-encode，其余字节原样保留。
+fn percent_encode_non_ascii(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+            continue;
+        }
+        let mut buffer = [0u8; 4];
+        for byte in ch.encode_utf8(&mut buffer).as_bytes() {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn validate_method(raw: &str) -> Result<String, CurlParseError> {
     let method = raw.trim().to_uppercase();
     let valid = !method.is_empty()
@@ -1745,5 +1784,49 @@ mod tests {
             error.0,
             "不支持的 curl 参数: --definitely-not-a-curl-option"
         );
+    }
+
+    /// 中文 query：表单里保留中文，发出去之前 percent-encode。
+    #[test]
+    fn chinese_query_is_encoded_only_at_request_time() {
+        // 表单 / 任务配置里仍然是中文，用户看到的还是自己写的样子。
+        let spec = parse_curl_command("curl 'https://example.com/api?q=中文&x=1'")
+            .expect("解析 curl");
+        assert_eq!(spec.url, "https://example.com/api?q=中文&x=1");
+
+        // 发出去的那一行是编码后的。
+        assert_eq!(
+            encode_url_for_request("https://example.com/api?q=中文&x=1"),
+            "https://example.com/api?q=%E4%B8%AD%E6%96%87&x=1"
+        );
+        // 路径里的中文同样要编码。
+        assert_eq!(
+            encode_url_for_request("https://example.com/中文?q=值"),
+            "https://example.com/%E4%B8%AD%E6%96%87?q=%E5%80%BC"
+        );
+    }
+
+    /// 编码必须幂等：已经是 %XX 的片段不能被二次编码。
+    #[test]
+    fn url_encoding_is_idempotent() {
+        let once = encode_url_for_request("https://example.com/api?q=中文");
+        assert_eq!(encode_url_for_request(&once), once);
+        // 用户自己写的 %E4%B8%AD 也不能被再编一次。
+        assert_eq!(
+            encode_url_for_request("https://example.com/api?q=%E4%B8%AD%E6%96%87"),
+            "https://example.com/api?q=%E4%B8%AD%E6%96%87"
+        );
+        // 纯 ASCII 的 URL 原样返回（零开销）。
+        assert_eq!(
+            encode_url_for_request("https://example.com/api?q=a%20b&x=1"),
+            "https://example.com/api?q=a%20b&x=1"
+        );
+    }
+
+    /// 解析不了的 URL 也要尽力编码，不能因为中文直接失败。
+    #[test]
+    fn unparsable_urls_still_get_their_chinese_encoded() {
+        let encoded = encode_url_for_request("example.com/api?q=中文");
+        assert_eq!(encoded, "example.com/api?q=%E4%B8%AD%E6%96%87");
     }
 }

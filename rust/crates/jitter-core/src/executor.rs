@@ -625,13 +625,17 @@ async fn perform_request(
     let timeout_ms = options.timeout_ms.unwrap_or(default_timeout_ms);
     let headers = parse_stored_headers(raw_headers).unwrap_or(None);
 
+    // 表单里写的是中文，发出去之前统一 percent-encode：请求行必须是纯 ASCII。
+    // 任务配置与执行记录里仍然保留中文原样，用户看到的还是自己写的样子。
+    let request_url = crate::curl_parser::encode_url_for_request(url);
+
     // 环境代理探测：用户显式配置的代理绝不改写。
     let env_proxy = if options.proxy.is_none() {
         env_proxy_snapshot()
     } else {
         BTreeMap::new()
     };
-    let has_env_proxy = environment_has_proxy(&env_proxy, url);
+    let has_env_proxy = environment_has_proxy(&env_proxy, &request_url);
     let proxy = proxy_config(options, env_proxy);
     let request_method =
         reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
@@ -688,7 +692,7 @@ async fn perform_request(
         // 每次重试都要重建请求（RequestBuilder 不能克隆），
         // 所以把「组装请求」做成一个闭包，重试时带上 Connection: close。
         let build_request = |close: bool| {
-            let mut request = client.request(request_method.clone(), url);
+            let mut request = client.request(request_method.clone(), request_url.as_str());
             if let Some(map) = &headers {
                 for (name, value) in map {
                     if let (Ok(name), Ok(value)) = (
@@ -1358,6 +1362,30 @@ async fn run_precheck(task: &TaskRow, cancel: &CancellationToken) -> PrecheckRun
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 中文（含空格）的 query：代理探测与实际请求必须用同一个 URL 口径。
+    ///
+    /// 原始 URL 里有空格时 `http::Uri` 解析不了，环境代理会被静默跳过；
+    /// 编码之后既能解析、也能命中代理，与真正发出去的请求一致。
+    #[test]
+    fn the_proxy_probe_uses_the_encoded_url() {
+        let mut snapshot = BTreeMap::new();
+        snapshot.insert("HTTP_PROXY".to_string(), "http://127.0.0.1:7890".to_string());
+        let raw = "http://example.com/api?q=中文 关键词";
+        let encoded = crate::curl_parser::encode_url_for_request(raw);
+        assert!(
+            raw.parse::<http::Uri>().is_err(),
+            "带空格的原始 URL 解析不了 http::Uri"
+        );
+        assert!(
+            encoded.parse::<http::Uri>().is_ok(),
+            "编码之后必须能解析：http::Uri 只吃 ASCII"
+        );
+        assert!(
+            environment_has_proxy(&snapshot, &encoded),
+            "编码后的 URL 必须能命中环境代理"
+        );
+    }
 
     static PROXY_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
