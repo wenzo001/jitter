@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-12-03 · v2.1.29 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-12-03 · v2.1.30 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -14,7 +14,7 @@ Jitter 是一个常驻本机的定时 HTTP 请求工具：粘 curl → 定时间
 早期那条 Bun/TypeScript 后端（根目录 `src/`、`bun.lock`、`tsconfig.json`、`ecosystem.config.cjs`）已**彻底删除**，
 Dockerfile / CI / 发布流水线都走 Rust 主线。不要把它捡回来。
 
-**当前版本号：v2.1.29**，两块改动：执行记录正文只存一份（分块去重 + 历史重复内容清掉，实测落盘 -40%）与 URL 里的中文自动 percent-encode（表单仍是中文，用户无感知）：<https://github.com/wenzo001/jitter/releases/tag/v2.1.29>。上一版 v2.1.28：<https://github.com/wenzo001/jitter/releases/tag/v2.1.28>；上一版 v2.1.27：<https://github.com/wenzo001/jitter/releases/tag/v2.1.27>；上一版 v2.1.26：<https://github.com/wenzo001/jitter/releases/tag/v2.1.26>；上一版 v2.1.25：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>；上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>。
+**当前版本号：v2.1.30**，两块改动：托盘与设置页的「开机自启」状态实时同步、托盘双击打开页面不再空等 800ms（没有已打开页面时立刻唤起浏览器，改用 `ShellExecuteW` 而不是 `cmd /c start`）：<https://github.com/wenzo001/jitter/releases/tag/v2.1.30>。上一版 v2.1.29：<https://github.com/wenzo001/jitter/releases/tag/v2.1.29>；上一版 v2.1.28：<https://github.com/wenzo001/jitter/releases/tag/v2.1.28>；上一版 v2.1.27：<https://github.com/wenzo001/jitter/releases/tag/v2.1.27>；上一版 v2.1.26：<https://github.com/wenzo001/jitter/releases/tag/v2.1.26>；上一版 v2.1.25：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>；上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>。
 发布走 `v*` 标签，标签打在哪一版 README 里就写哪一版。
 接手第一件事：跑一遍第五节的构建与测试，确认基线是绿的，再决定要不要提交。
 
@@ -281,6 +281,19 @@ HTTP 请求行必须是纯 ASCII，而用户会在 query 里写中文（`?关键
 Rust 侧的 `stdout.is_terminal()` 在 GUI 程序里也会返回 `false`（没 AttachConsole），
 别拿它判断「输出到哪去了」。
 
+### 4.26 托盘自己订阅页面 SSE，会把「有没有页面开着」算错
+
+「页面开着没有」是用 `ActivationHub::event_subscriber_count()` 判断的
+（= `events` 通道上的 receiver 数 = 真实浏览器页面的 SSE 连接数）。
+**这个数只许包含页面**。
+
+踩过的坑：第一版把托盘也接到同一条 SSE 通道上收系统事件，于是托盘自己算一个订阅者，
+`event_subscriber_count()` 永远 ≥ 1，「没有页面就立刻开浏览器」的快速路径**永远不生效**，
+实测 `/api/runtime/activate` 仍然要等满 824ms——看代码全对，就是不生效，最容易查不出来。
+
+修法：托盘走独立的进程内通道（`ActivationHub.system`），页面订阅数只统计 `events` 通道。
+新增「进程内组件要订阅页面 SSE」这类需求时，先想清楚会不会污染订阅计数。
+
 ---
 
 ## 五、构建与测试
@@ -320,8 +333,8 @@ cd D:/fwd/code/Jitter
 想看真实数据（但**只读**）就另开一个探针，不要把生产库挂到跑着的实例上：
 
 ```powershell
-.\rust\target\release\jitter.exe probe --db "D:\下载\Compressed\data\app.db" `
-    --logs "D:\下载\Compressed\data\logs" --limit 20
+.\rust\target\release\jitter.exe probe --db "D:\下载\jitter\data\app.db" `
+    --logs "D:\下载\jitter\data\logs" --limit 20
 ```
 
 > ⚠️ v2.1.17 之前那段手工设 `JITTER_ALLOW_MULTI_INSTANCE=1` + `JITTER_CONFIG` / `JITTER_DB_PATH`
@@ -332,7 +345,7 @@ cd D:/fwd/code/Jitter
 任务表单 / 试跑 curl / 任务卡「更多」/「立即执行」，
 最后用浏览器控制台查询（console kind）确认没有 error。
 
-> 用户自己还有一个真实实例在跑：`D:\下载\Compressed\jitter.exe`（端口 3000/3001）。
+> 用户自己还有一个真实实例在跑：`D:\下载\jitter\jitter.exe`（端口 3000）。
 > **不要擅自重启它**，需要时先问用户。
 
 ### ⚠️ 起开发实例一律用 `scripts\dev-instance.ps1`（v2.1.18 起）
@@ -364,8 +377,8 @@ cd D:/fwd/code/Jitter
 ### 只读看生产数据：`jitter probe`（v2.1.18 起）
 
 ```powershell
-& rust\target\release\jitter.exe probe --db "D:\下载\Compressed\data\app.db" `
-    --logs "D:\下载\Compressed\data\logs" --limit 20
+& rust\target\release\jitter.exe probe --db "D:\下载\jitter\data\app.db" `
+    --logs "D:\下载\jitter\data\logs" --limit 20
 ```
 
 只读打开（`SQLITE_OPEN_READ_ONLY`），输出任务列表、设置、最近执行记录、运行日志尾部。
@@ -376,6 +389,23 @@ cd D:/fwd/code/Jitter
 ---
 
 ## 六、本轮已经做完的事（可以直接接手）
+
+### 6.0.20 v2.1.30 发布记录（托盘自启同步 + 双击秒开页面）
+
+- 提交：`f128010`（fix(tray)：同步开机自启状态并让托盘唤醒秒开页面）、`1a1f839`（chore(release)：prepare v2.1.30）、`35e9b74`（test(executor)：锁住通知与前置判断 curl 的中文 query 编码）；annotated tag `v2.1.30`。
+- 改动内容：
+  - **开机自启状态双向同步**。runtime 广播 `system/autostart` 事件：Web 端切了设置页开关 → 托盘菜单的勾选立刻跟着变；托盘里改了 → 设置页的开关自动刷新（复用页面已有的 SSE 连接，不新增连接）。
+  - **托盘事件走独立通道**。`ActivationHub` 增加 `system` 广播通道给托盘用；**踩过的坑**：托盘若订阅页面 SSE 通道，会把「页面订阅数」算成 1，导致「没有页面就立刻开浏览器」的快速路径永远不生效（第一版就是这么写的，实测 activate 仍要 824ms）。拆开通道后降到 ~2ms。
+  - **双击打开页面不再空等**。没有页面订阅 SSE 时直接判定可回退系统 opener；`/api/runtime/activate` 端点同样加快速判定（实测 824ms → 2ms）。
+  - **打开浏览器改用 `ShellExecuteW`**（`windows-sys` 的 `Win32_UI_Shell`），不再走 `cmd /c start`：少一次进程中转，无控制台环境下 `start` 偶发不生效的问题一并消失；失败时写 `tracing::warn!`。
+  - 唤醒加进程内防重入标记（`REVEAL_IN_FLIGHT` + Drop 复位），连续双击不会打开多个标签。
+- 本机端到端复验（全部实测，不是推断）：SSE 收到 `{"type":"system","scope":"autostart",...}`；托盘日志出现「开机自启状态已同步: false / true」；Playwright 观察设置页开关随外部切换实时变化（关闭 → 开关变灰，opening → 开关恢复）；`/api/runtime/activate` 无页面时 2ms 返回 `openerAllowed:true`；`ShellExecuteW` 返回 42（>32 即成功），默认浏览器确实被拉起。
+- 中文 URL 编码的全局复查（用户提问触发）：`curl_parser::encode_url_for_request` + `executor::perform_request` 仍是**唯一出站出口**，主请求 / 通知 / 前置判断 / 试跑 / 测试台五条路径全走它，**实现上没有漏**；缺的是测试覆盖 —— 原先只有主请求有端到端用例，本次补了通知与前置判断两条（`tests/executor.rs` 新增 `spawn_request_line_log` 逐条记录请求行），并锁住「发出去的是 `%E4%B8%AD%E6%96%87`、任务与执行记录里仍是中文」两条断言。请求体与请求头里的中文不编码（body 按 UTF-8 原样发）。
+- 发布：先推 main 跑 CI #47080523140（<https://github.com/wenzo001/jitter/actions/runs/47080523140>）确认前端 + Ubuntu + Windows Rust 门禁全绿，再打 tag。发布流水线 #47081624522（<https://github.com/wenzo001/jitter/actions/runs/47081624522>）第一次跑时 **macos-arm64 作业被取消**（macOS runner 被回收），`gh run rerun --failed` 重跑该作业后五平台全绿。
+- Release 非 draft、非 prerelease，发布时间 `2026-12-03T10:04:29Z`：<https://github.com/wenzo001/jitter/releases/tag/v2.1.30>；共 10 个资产（5 个 ZIP + 5 个 `.sha256`），Windows 包 3,785,503 字节。
+- 本机复验：下载 Windows 包后 sidecar SHA-256 与实际一致（`60de570f…844a`）；ZIP 成员只有 `jitter.exe`；解包出来的 exe 能正常启动并按单实例协议退出；匿名 Range 请求返回 206（Content-Length 1024）。其余四个平台的 sidecar 与 ZIP 未在本机逐个下载复验。
+- 本地验证：Rust 全工作区 567 项测试全绿（jitter-core 427 + jitter-app 140）；前端 28 文件 218 项测试全绿；`vue-tsc` 通过；Vite production build 通过。
+- 已知影响：无 schema 变更、无存量数据迁移，老任务升级后直接生效。托盘唤醒在「页面刚断线、EventSource 正在重连」的极小窗口内可能多开一个标签（此时页面订阅数为 0）。
 
 ### 6.0.19 v2.1.29 发布记录（日志正文去重 + 中文 URL 自动编码）
 
@@ -812,7 +842,7 @@ Dockerfile 改成三阶段 Rust 主线；cargo 警告清零（`cargo check --wor
 
 1. **用户自己的实例的更新**：安装版带产品自带的检查升级机制，会自动升级
    （v2.1.18 发布后已自动升到 2.1.18，并重写了一次 `Jitter.cmd` 自启项——仍指向生产 exe，属预期行为）。
-   之后由用户自己点更新即可；**不要擅自重启 `D:\下载\Compressed\jitter.exe`**。
+   之后由用户自己点更新即可；**不要擅自重启 `D:\下载\jitter\jitter.exe`**。
 2. **未实跑验证的**：`docker build`（本机没有 docker 命令），Dockerfile 改动后没跑过。
 3. **本地 vite dev server 起不来**（`bun run dev` 后台无响应），本机调试只能走
    `bun run build` + `cargo build --release` + `scripts\dev-instance.ps1` 起的隔离实例，
@@ -943,7 +973,7 @@ Linux x64 3,257,891 B、Linux arm64 3,229,429 B。
 
 **只读探针实测结论（v2.1.18）**
 
-- 对正式库跑 `probe --db "D:\下载\Compressed\data\app.db" --logs "…\data\logs" --limit 5`，
+- 对正式库跑 `probe --db "D:\下载\jitter\data\app.db" --logs "…\data\logs" --limit 5`，
   正常输出 4 个任务、364 条记录（其中 258 条出错）、全局设置、任务明细、最近记录、运行日志尾部。
 - **探针前后 `app.db`(684032 B) / `app.db-wal`(4169472 B) / `app.db-shm`(32768 B)
   的大小与 mtime 全部不变**，正式实例全程照常在跑。
