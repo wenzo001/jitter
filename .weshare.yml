@@ -1,0 +1,27 @@
+# weShare CLI 同步配置（由 weshare sync init 生成）
+version: 1
+mode: source
+projectId: "4e5d7968-3c59-4761-aa44-513510d874f7"
+workspaceId: "2981eeb1-9f1b-4b4c-9f3a-69d1d6be727a"
+sourceName: "Jitter"
+targetFolder: "Jitter"
+include:
+  - "AI-INDEX.md"
+  - "README.md"
+  - "HANDOVER.md"
+  - ".workbuddy/memory/*.md"
+exclude:
+  - "**/.env*"
+  - "**/*.key"
+  - "**/*.pem"
+  - "**/*.p12"
+  - "**/*.pfx"
+  - "node_modules/**"
+  - "dist/**"
+  - "build/**"
+  - ".git/**"
+delete: false
+limits:
+  maxFileBytes: 524288
+  maxTotalBytes: 10485760
+  maxFiles: 200

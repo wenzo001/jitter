@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Jitter 知识库自动同步 hook
+# 每次 git commit 后，把知识库增量同步到 weshare「个人项目 / Jitter」。
+# 同步是幂等的：内容没变就是 unchanged，不会重复写入。
+# 设计原则：本 hook 永远 exit 0，任何异常都不阻塞 git 提交。
+set -u
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+cd "$REPO_ROOT" || exit 0
+
+# 1) 定位 weshare：优先 PATH；找不到就扫 fnm 下的各个 Node 安装目录
+if ! command -v weshare >/dev/null 2>&1; then
+  APPDATA_POSIX="$(cygpath -u "$APPDATA" 2>/dev/null || echo "${APPDATA:-}")"
+  for d in "$APPDATA_POSIX"/fnm/node-versions/*/installation; do
+    if [ -f "$d/weshare.cmd" ] || [ -x "$d/weshare" ]; then
+      PATH="$d:$PATH"
+      export PATH
+      break
+    fi
+  done
+fi
+
+if ! command -v weshare >/dev/null 2>&1; then
+  echo "[weshare] 未找到 weshare，跳过自动同步（不影响提交）" >&2
+  exit 0
+fi
+
+# 2) 同步（幂等）。日志留痕，失败只告警不阻塞提交。
+LOG="${TMPDIR:-/tmp}/jitter-weshare-sync.log"
+if weshare sync --no-input --json >"$LOG" 2>&1; then
+  SUM="$(grep -o '"summary":{[^}]*}' "$LOG" | head -1)"
+  echo "[weshare] 自动同步完成 $SUM"
+else
+  echo "[weshare] 自动同步失败，日志：$LOG" >&2
+fi
+exit 0
