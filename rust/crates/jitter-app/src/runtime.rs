@@ -409,6 +409,9 @@ fn current_nonce() -> String {
 #[derive(Clone)]
 pub struct ActivationHub {
     events: broadcast::Sender<Value>,
+    /// 托盘等进程内组件专用的通道：与页面 SSE 分开，
+    /// 免得托盘自己的订阅把「页面订阅数」算高、让唤醒永远走不到快速回退。
+    system: broadcast::Sender<Value>,
     pending: Arc<Mutex<HashMap<String, PendingActivation>>>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -424,6 +427,7 @@ impl ActivationHub {
         let (shutdown_tx, _) = watch::channel(false);
         Self {
             events: broadcast::Sender::new(EVENT_CHANNEL_CAPACITY),
+            system: broadcast::Sender::new(EVENT_CHANNEL_CAPACITY),
             pending: Arc::new(Mutex::new(HashMap::new())),
             shutdown_tx,
         }
@@ -442,8 +446,41 @@ impl ActivationHub {
         self.events.subscribe()
     }
 
+    /// 托盘等进程内组件订阅系统设置变化（不计入页面订阅数）。
+    pub fn subscribe_system_events(&self) -> broadcast::Receiver<Value> {
+        self.system.subscribe()
+    }
+
     pub fn event_subscriber_count(&self) -> usize {
         self.events.receiver_count()
+    }
+
+    /// 广播系统设置变化：页面走 SSE，托盘走进程内通道。
+    pub fn publish_autostart_changed(&self, enabled: bool) {
+        let payload = json!({
+            "type": "system",
+            "scope": "autostart",
+            "enabled": enabled,
+        });
+        let _ = self.events.send(payload.clone());
+        let _ = self.system.send(payload);
+    }
+
+    /// 广播激活并等待页面 ack。没有任何 SSE 订阅者时直接返回 false，
+    /// 让调用方立即回退 OS opener，避免浏览器未打开时空等整个超时窗口。
+    pub fn reveal_primary_window_with(&self, ack_budget_ms: u64) -> bool {
+        let window = Duration::from_millis(ack_budget_ms.max(1));
+        if self.event_subscriber_count() == 0 {
+            return false;
+        }
+        let (_request_id, ack_rx) = self.request_activation(window, &current_nonce());
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime.block_on(wait_for_ack(ack_rx, window)),
+            Err(_) => false,
+        }
     }
 
     /// 发起一次激活请求：广播 SSE 事件，返回 (requestId, ack 等待句柄)。
@@ -529,8 +566,18 @@ pub fn subscribe_events() -> broadcast::Receiver<Value> {
     global_hub().subscribe_events()
 }
 
+/// 托盘订阅系统设置变化（独立通道，不占用页面 SSE 订阅数）。
+pub fn subscribe_system_events() -> broadcast::Receiver<Value> {
+    global_hub().subscribe_system_events()
+}
+
 pub fn shutdown_events() {
     global_hub().shutdown();
+}
+
+/// 通知所有已打开页面：开机自启状态已变化。
+pub fn publish_autostart_changed(enabled: bool) {
+    global_hub().publish_autostart_changed(enabled);
 }
 
 // 运维/调试可见性辅助：当前二进制内无人调用，保留为全局 hub 的只读探针。
@@ -587,15 +634,7 @@ pub fn pending_activation_count() -> usize {
 
 /// 主实例内直接唤醒已有页面（托盘用）：广播 + 等待 ack，返回是否被页面接住。
 pub fn reveal_primary_window(ack_budget_ms: u64) -> bool {
-    let window = Duration::from_millis(ack_budget_ms.max(1));
-    let (_request_id, ack_rx) = request_activation(window);
-    match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime.block_on(wait_for_ack(ack_rx, window)),
-        Err(_) => false,
-    }
+    global_hub().reveal_primary_window_with(ack_budget_ms)
 }
 
 // ---------------------------------------------------------------------------
@@ -623,6 +662,16 @@ async fn identity_handler() -> Response {
 
 async fn activate_handler() -> Response {
     let window = Duration::from_millis(ACK_BUDGET_MS);
+    // 没有任何页面订阅 SSE 时不可能有 ack：直接判定可回退 opener，
+    // 不让调用方空等整个 ack 窗口。
+    if event_subscriber_count() == 0 {
+        return Json(json!({
+            "requestId": format!("act-{}", generate_nonce()),
+            "activated": false,
+            "openerAllowed": true,
+        }))
+        .into_response();
+    }
     let (request_id, ack_rx) = request_activation(window);
     let activated = wait_for_ack(ack_rx, window).await;
     Json(json!({
@@ -1355,6 +1404,52 @@ mod tests {
             assert_eq!(hub.event_subscriber_count(), 1);
         }
         assert_eq!(hub.event_subscriber_count(), 0, "SSE 断连不得泄漏订阅者");
+    }
+
+    #[test]
+    fn autostart_changes_are_broadcast_to_pages() {
+        let hub = ActivationHub::new();
+        let mut rx = hub.subscribe_events();
+        hub.publish_autostart_changed(true);
+        let event = rx.try_recv().expect("system event must be broadcast");
+        assert_eq!(event["type"], "system");
+        assert_eq!(event["scope"], "autostart");
+        assert_eq!(event["enabled"], true);
+    }
+
+    #[test]
+    fn autostart_changes_also_reach_the_tray_channel() {
+        let hub = ActivationHub::new();
+        let mut rx = hub.subscribe_system_events();
+        hub.publish_autostart_changed(false);
+        let event = rx.try_recv().expect("tray event must be broadcast");
+        assert_eq!(event["scope"], "autostart");
+        assert_eq!(event["enabled"], false);
+    }
+
+    #[test]
+    fn tray_subscription_does_not_count_as_a_page_subscriber() {
+        let hub = ActivationHub::new();
+        let _tray = hub.subscribe_system_events();
+        assert_eq!(
+            hub.event_subscriber_count(),
+            0,
+            "托盘订阅不得占用页面订阅数，否则唤醒永远走不到快速回退"
+        );
+        let _page = hub.subscribe_events();
+        assert_eq!(hub.event_subscriber_count(), 1);
+    }
+
+    #[test]
+    fn reveal_without_page_subscribers_returns_immediately() {
+        let hub = ActivationHub::new();
+        let started = std::time::Instant::now();
+        assert!(!hub.reveal_primary_window_with(800));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "没有页面订阅时不得空等 ack 超时"
+        );
+        assert_eq!(hub.pending_count(), 0, "快速回退不应留下 pending 激活");
     }
 
     #[tokio::test]

@@ -41,6 +41,7 @@ pub fn tray_action_for(button: TrayButton, click: TrayClick) -> TrayAction {
 #[cfg(windows)]
 mod imp {
     use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use muda::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem};
     use tokio_util::sync::CancellationToken;
@@ -99,7 +100,19 @@ mod imp {
         let restart_id = restart.id().0.clone();
         let autostart_id = autostart.id().0.clone();
         let exit_id = exit.id().0.clone();
+        // 与 Web 设置页共用系统事件通道：任一侧切换开机自启，另一侧立即同步。
+        let mut system_events = crate::runtime::subscribe_system_events();
         loop {
+            while let Ok(event) = system_events.try_recv() {
+                if event.get("type").and_then(|value| value.as_str()) == Some("system")
+                    && event.get("scope").and_then(|value| value.as_str()) == Some("autostart")
+                {
+                    if let Some(enabled) = event.get("enabled").and_then(|value| value.as_bool()) {
+                        autostart.set_checked(enabled);
+                        tracing::info!("开机自启状态已同步: {enabled}");
+                    }
+                }
+            }
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 let id = event.id.0.clone();
                 if id == open_id {
@@ -109,7 +122,11 @@ mod imp {
                 } else if id == autostart_id {
                     let enabled = jitter_core::system::is_autostart_enabled();
                     match jitter_core::system::set_autostart(!enabled) {
-                        Ok(()) => autostart.set_checked(!enabled),
+                        Ok(()) => {
+                            let actual = jitter_core::system::is_autostart_enabled();
+                            autostart.set_checked(actual);
+                            crate::runtime::publish_autostart_changed(actual);
+                        }
                         Err(error) => tracing::warn!("切换开机自启失败: {error}"),
                     }
                 } else if id == exit_id {
@@ -151,10 +168,27 @@ mod imp {
         }
     }
 
+    static REVEAL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+    /// 唤醒期间的防重入标记：线程退出或 panic 时自动复位，避免连续双击
+    /// 同时唤醒导致打开多个标签。
+    struct RevealGuard;
+
+    impl Drop for RevealGuard {
+        fn drop(&mut self) {
+            REVEAL_IN_FLIGHT.store(false, Ordering::SeqCst);
+        }
+    }
+
     /// 激活已有界面：先让页面自己 focus（SSE + 单标签选举 + ack），
     /// 没有任何页面接住时才回退 OS opener。放后台线程做，不阻塞消息泵。
     fn reveal_ui(port: u16) {
+        if REVEAL_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let guard = RevealGuard;
         std::thread::spawn(move || {
+            let _guard = guard;
             if !crate::runtime::reveal_primary_window(crate::runtime::ACK_BUDGET_MS) {
                 open_browser(port);
             }
@@ -253,13 +287,28 @@ mod imp {
     }
 
     fn open_browser(port: u16) {
-        let url = format!("http://127.0.0.1:{port}");
-        let mut command = Command::new("cmd");
-        command.args(["/c", "start", "", &url]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let _ = command.creation_flags(0x0800_0000).spawn(); // CREATE_NO_WINDOW
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+
+        let url: Vec<u16> = std::ffi::OsStr::new(&format!("http://127.0.0.1:{port}"))
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let operation: Vec<u16> = "open\0".encode_utf16().collect();
+        // ShellExecuteW 直接交给系统默认浏览器，不经过 cmd /c start；
+        // 少一次进程中转，也避免无控制台环境下 start 偶发不生效。
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                url.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if result as isize <= 32 {
+            tracing::warn!("打开界面失败: ShellExecuteW 返回 {}", result as isize);
         }
     }
 

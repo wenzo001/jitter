@@ -4,6 +4,7 @@ import 'antdv-next/dist/reset.css'
 import './styles.css'
 import App from './App.vue'
 import { useDiagnosticsStore } from '@/stores/diagnostics'
+import { useAppStore } from '@/stores/app'
 import { i18n, translate } from '@/i18n'
 import { registerRuntimeBridge } from './runtime'
 
@@ -49,5 +50,10 @@ window.addEventListener('error', (event) => {
 
 app.mount('#app')
 
-// runtime v2 激活桥：拿实例身份 nonce、订阅激活事件、卸载时释放连接。
-registerRuntimeBridge()
+// runtime v2 激活桥：拿实例身份 nonce、订阅激活与系统设置事件、卸载时释放连接。
+// 托盘切换开机自启后，通过同一条 SSE 通知页面刷新设置状态。
+registerRuntimeBridge({
+  onSystemChange: (message) => {
+    if (message.scope === 'autostart') void useAppStore().loadSystem()
+  },
+})

@@ -4,7 +4,7 @@
  * 职责：
  * 1. 启动时从 `/api/runtime/identity` 拿当前实例身份（关键是 nonce）；
  * 2. 订阅 `/api/runtime/events`（SSE），收到 activate 事件时代表「有第二个实例
- *    或托盘想把这个已有实例的窗口带到前台」；
+ *    或托盘想把这个已有实例的窗口带到前台」；收到 system 事件时刷新设置状态；
  * 3. 同 origin 可能开了多个标签：用 `BroadcastChannel(jitter-activate-${nonce})`
  *    做单标签选举——短窗口收集候选，字典序最小的随机 id 胜出，只有胜者
  *    `window.focus()` 并向 `/api/runtime/activate/ack` 回报；
@@ -30,6 +30,11 @@ export interface RuntimeIdentity {
 export interface ActivateMessage {
   requestId: string
   nonce: string
+}
+
+export interface SystemMessage {
+  type: 'system'
+  scope: string
 }
 
 export interface Election {
@@ -61,6 +66,8 @@ export interface BridgeDeps {
   electionWindowMs?: number
   /** 测试可注入固定候选 id；默认随机。 */
   candidateSeed?: string
+  /** 收到系统设置变化（如开机自启）时刷新页面状态。 */
+  onSystemChange?: (message: SystemMessage) => void
 }
 
 export interface ActivationBridge {
@@ -114,6 +121,15 @@ export function parseActivateMessage(raw: unknown): ActivateMessage | null {
   if (typeof requestId !== 'string' || requestId.length === 0) return null
   if (typeof nonce !== 'string' || nonce.length === 0) return null
   return { requestId, nonce }
+}
+
+/** 解析 SSE 系统设置事件；只接受带 scope 的 system 消息。 */
+export function parseSystemMessage(raw: unknown): SystemMessage | null {
+  const record = asRecord(raw)
+  if (!record || record.type !== 'system') return null
+  const scope = record.scope
+  if (typeof scope !== 'string' || scope.length === 0) return null
+  return { type: 'system', scope }
 }
 
 /** 胜者 = 去重后字典序最小的候选 id。 */
@@ -273,6 +289,11 @@ export function createActivationBridge(deps: BridgeDeps): ActivationBridge {
           return
         }
       }
+      const systemMessage = parseSystemMessage(payload)
+      if (systemMessage) {
+        deps.onSystemChange?.(systemMessage)
+        return
+      }
       const message = parseActivateMessage(payload)
       if (!message || message.nonce !== nonce) return
       runElection(message.requestId)
@@ -309,12 +330,15 @@ export function createActivationBridge(deps: BridgeDeps): ActivationBridge {
  * 生产入口：用真实浏览器 API 启动桥接，并在页面卸载时释放资源。
  * 返回 stop 句柄，方便测试或热更新时手动关闭。
  */
-export function registerRuntimeBridge(): ActivationBridge {
+export function registerRuntimeBridge(
+  handlers: Pick<BridgeDeps, 'onSystemChange'> = {},
+): ActivationBridge {
   const bridge = createActivationBridge({
     fetch: (input, init) => fetch(input, init),
     EventSourceCtor:
       EventSource as unknown as new (url: string) => ActiveEventSource,
     BroadcastChannelCtor: (name: string) => new BroadcastChannel(name) as unknown as ActiveChannel,
+    onSystemChange: handlers.onSystemChange,
   })
   void bridge.start()
   window.addEventListener('pagehide', () => bridge.stop(), { once: true })

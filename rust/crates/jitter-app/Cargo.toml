@@ -42,5 +42,6 @@ tray-icon = "0.19"
 muda = "0.15"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

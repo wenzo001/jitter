@@ -2152,8 +2152,11 @@ struct AutostartBody {
 async fn set_autostart_handler(AxumJson(body): AxumJson<AutostartBody>) -> Response {
     let enabled = body.enabled.unwrap_or(false);
     match system::set_autostart(enabled) {
-        Ok(()) => AxumJson(json!({ "ok": true, "autostart": system::is_autostart_enabled() }))
-            .into_response(),
+        Ok(()) => {
+            let actual = system::is_autostart_enabled();
+            crate::runtime::publish_autostart_changed(actual);
+            AxumJson(json!({ "ok": true, "autostart": actual })).into_response()
+        }
         Err(message) => bad_request(message),
     }
 }

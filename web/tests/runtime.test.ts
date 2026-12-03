@@ -4,6 +4,7 @@ import {
   createActivationBridge,
   parseActivateMessage,
   parseRuntimeIdentity,
+  parseSystemMessage,
   winnerId,
   type BridgeDeps,
 } from '@/runtime'
@@ -156,6 +157,21 @@ describe('runtime activate 消息解析', () => {
   })
 })
 
+describe('runtime system 消息解析', () => {
+  it('提取系统设置 scope', () => {
+    expect(parseSystemMessage({ type: 'system', scope: 'autostart', enabled: true })).toEqual({
+      type: 'system',
+      scope: 'autostart',
+    })
+  })
+
+  it('非 system 类型或缺 scope 返回 null', () => {
+    expect(parseSystemMessage({ type: 'activate', scope: 'autostart' })).toBeNull()
+    expect(parseSystemMessage({ type: 'system' })).toBeNull()
+    expect(parseSystemMessage(null)).toBeNull()
+  })
+})
+
 describe('单标签选举（纯函数）', () => {
   it('最小（字典序）随机 id 胜出', () => {
     expect(winnerId(['aaa', 'zzz', 'mmm'])).toBe('aaa')
@@ -191,6 +207,20 @@ describe('激活桥（SSE + BroadcastChannel + ack）', () => {
     await bridge.start()
     expect(fetchMock).toHaveBeenCalledWith('/api/runtime/identity', expect.anything())
     expect(FakeEventSource.last().url).toBe('/api/runtime/events')
+    bridge.stop()
+  })
+
+  it('收到系统设置事件时通知页面刷新，不触发窗口激活', async () => {
+    FakeEventSource.instances = []
+    const onSystemChange = vi.fn()
+    const { deps, acks, focus } = makeHarness({ onSystemChange })
+    const bridge = createActivationBridge(deps)
+    await bridge.start()
+    FakeEventSource.last().emit({ type: 'system', scope: 'autostart', enabled: true })
+    await settle()
+    expect(onSystemChange).toHaveBeenCalledWith({ type: 'system', scope: 'autostart' })
+    expect(focus).not.toHaveBeenCalled()
+    expect(acks).toHaveLength(0)
     bridge.stop()
   })
 
