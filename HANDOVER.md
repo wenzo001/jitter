@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-12-02 · v2.1.28 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-12-03 · v2.1.29 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -14,7 +14,7 @@ Jitter 是一个常驻本机的定时 HTTP 请求工具：粘 curl → 定时间
 早期那条 Bun/TypeScript 后端（根目录 `src/`、`bun.lock`、`tsconfig.json`、`ecosystem.config.cjs`）已**彻底删除**，
 Dockerfile / CI / 发布流水线都走 Rust 主线。不要把它捡回来。
 
-**当前版本号：v2.1.28**，执行记录的查询条件重做：筛选条件独立成一条工具栏（左「结果」、右「时间范围」），和结果列表分层，窄屏整组换行不再被挤散：<https://github.com/wenzo001/jitter/releases/tag/v2.1.28>。上一版 v2.1.27：<https://github.com/wenzo001/jitter/releases/tag/v2.1.27>；上一版 v2.1.26：<https://github.com/wenzo001/jitter/releases/tag/v2.1.26>；上一版 v2.1.25：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>；上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>。
+**当前版本号：v2.1.29**，两块改动：执行记录正文只存一份（分块去重 + 历史重复内容清掉，实测落盘 -40%）与 URL 里的中文自动 percent-encode（表单仍是中文，用户无感知）：<https://github.com/wenzo001/jitter/releases/tag/v2.1.29>。上一版 v2.1.28：<https://github.com/wenzo001/jitter/releases/tag/v2.1.28>；上一版 v2.1.27：<https://github.com/wenzo001/jitter/releases/tag/v2.1.27>；上一版 v2.1.26：<https://github.com/wenzo001/jitter/releases/tag/v2.1.26>；上一版 v2.1.25：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>；上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>。
 发布走 `v*` 标签，标签打在哪一版 README 里就写哪一版。
 接手第一件事：跑一遍第五节的构建与测试，确认基线是绿的，再决定要不要提交。
 
@@ -377,6 +377,16 @@ cd D:/fwd/code/Jitter
 
 ## 六、本轮已经做完的事（可以直接接手）
 
+### 6.0.19 v2.1.29 发布记录（日志正文去重 + 中文 URL 自动编码）
+
+- 提交：`e39a6ed`（feat(storage)：存一份日志正文并把历史重复内容清掉）、`0cc24b0`（fix(url)：发请求前把 URL 里的中文 percent-encode）、`abeb9e3`（chore(release)：prepare v2.1.29）；annotated tag `v2.1.29`。
+- 先推 main 跑 CI #47060961171（<https://github.com/wenzo001/jitter/actions/runs/47060961171>）确认前端 + Windows + Ubuntu Rust 门禁全绿，再打 tag。发布流水线 #47061798659（<https://github.com/wenzo001/jitter/actions/runs/47061798659>）全绿，五平台构建成功。
+- Release 非 draft、非 prerelease，发布时间 `2026-12-03T07:58:36Z`：<https://github.com/wenzo001/jitter/releases/tag/v2.1.29>；共 10 个资产（5 个 ZIP + 5 个 `.sha256`），Windows 包 3,784,019 字节。
+- 本机复验（上一版因网络不通没能做的项这次补上了）：下载 Windows 包后 sidecar SHA-256 与实际一致（`3eb75d5a…19fb`），ZIP 成员只有 `jitter.exe`，符合发布契约；其余四个平台的 sidecar 与 ZIP 未在本机逐个下载复验。
+- 本地验证：Rust 全工作区 561 项测试全绿（含内容存储 18 项、执行器 28 项）；前端 28 文件 215 项测试全绿；`vue-tsc` 通过；Vite production build 通过。
+- 审查中发现并修掉的问题：GC 的 `NOT IN (SELECT …)` 混进了可空列（`request_versions.request_body_hash`），子查询里有 NULL 会让条件恒为 NULL、正文永远不回收（已加 `IS NOT NULL` 过滤并补回归用例）；压缩读不出新结构的行原本既不压缩也不标记失败，会被反复重试拖住整批（现在标记 `content_state=2` 并保留旧列）；worker 在「没有进展但仍有剩余」时会空转（改为退避重试）；诊断探针读最近执行记录时改从请求版本表取地址，并对没有该表的旧库自动回退。
+- 已知影响：压缩后旧版 Jitter 打开这个库看不到已压缩日志的正文（正文只在内容寻址结构里）；这是「把历史重复内容移除」的既定代价，schema 未变、`SCHEMA_VERSION` 仍为 1。
+
 ### 6.0.16 执行记录的查询条件条重做（v2.1.28）
 
 - 查询条件从标题行里拆出来，独立成 `.logs-filters` 一条：`var(--bg)` 浅底 + 下边框，和下面的日志列表明确分层。标题行只留标题/调度信息 + 视图操作（合并重复记录、清理本任务日志、刷新），操作按钮统一靠右（`.panel-actions-end`）。
@@ -436,7 +446,7 @@ cd D:/fwd/code/Jitter
 - 发布状态：v2.1.24 已发布，发布提交 `e352e7052bcbbf9857321a35f088b7962ac84eda`，Release 非 draft、非 prerelease，发布时间 `2026-11-30T01:08:57Z`。发布流水线 <https://github.com/wenzo001/jitter/actions/runs/46332737365> 全绿，Windows x64、macOS arm64/x64、Linux x64/arm64 五平台构建成功。Release 共 10 个资产（5 个 ZIP + 5 个 `.sha256`），全部通过 sidecar SHA-256、ZIP 完整性与成员名校验；匿名 Range 请求均返回 HTTP 206。
 - 未验证：Windows 原生托盘鼠标操作、真实 OS 重启/登录、电池供电与 Degraded 真机路径、macOS/Linux 真机行为。
 
-### 6.0.12 阶段 9：日志正文分块去重 + 历史压缩（未发布）
+### 6.0.17 阶段 9：日志正文分块去重 + 历史压缩（v2.1.29）
 
 在阶段 8 的内容寻址之上把「只存一份」真正做到底：
 
@@ -458,7 +468,7 @@ cd D:/fwd/code/Jitter
   （新增：分块共享、压缩清空旧列、压缩校验不过时保留旧列、`v2` 模式不再写旧列、
   端到端 worker 迁移后新记录走新模式）。
 
-### 6.0.13 URL 里的中文：执行前统一 percent-encode（未发布）
+### 6.0.18 URL 里的中文：执行前统一 percent-encode（v2.1.29）
 
 - 需求：query 参数里有中文时，执行前先把中文 URI 编码再发出去，表单界面仍然显示中文，
   用户全程无感知、不再出现「发送失败」。
