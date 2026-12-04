@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-12-04 · v2.1.31 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-12-04 · v2.1.32 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -14,7 +14,7 @@ Jitter 是一个常驻本机的定时 HTTP 请求工具：粘 curl → 定时间
 早期那条 Bun/TypeScript 后端（根目录 `src/`、`bun.lock`、`tsconfig.json`、`ecosystem.config.cjs`）已**彻底删除**，
 Dockerfile / CI / 发布流水线都走 Rust 主线。不要把它捡回来。
 
-**当前版本号：v2.1.31**，改动：URL 里所有不符合 RFC 3986 的字符（中文、空格、`|`、`{}`、`^` 等）在发送前统一 percent-encode，出站请求行保证纯 ASCII：<https://github.com/wenzo001/jitter/releases/tag/v2.1.31>。上一版 v2.1.30：<https://github.com/wenzo001/jitter/releases/tag/v2.1.30>；上一版 v2.1.29：<https://github.com/wenzo001/jitter/releases/tag/v2.1.29>；上一版 v2.1.28：<https://github.com/wenzo001/jitter/releases/tag/v2.1.28>；上一版 v2.1.27：<https://github.com/wenzo001/jitter/releases/tag/v2.1.27>；上一版 v2.1.26：<https://github.com/wenzo001/jitter/releases/tag/v2.1.26>；上一版 v2.1.25：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>；上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>。
+**当前版本号：v2.1.32**，改动：任务卡加状态标签（已启用 / 执行中 / 暂停中 / 已停止），停用与暂停的任务整卡灰化 —— 复制出来的新任务默认停用，一眼就能看出来：<https://github.com/wenzo001/jitter/releases/tag/v2.1.32>。上一版 v2.1.31：<https://github.com/wenzo001/jitter/releases/tag/v2.1.31>；上一版 v2.1.30：<https://github.com/wenzo001/jitter/releases/tag/v2.1.30>；上一版 v2.1.29：<https://github.com/wenzo001/jitter/releases/tag/v2.1.29>；上一版 v2.1.28：<https://github.com/wenzo001/jitter/releases/tag/v2.1.28>；上一版 v2.1.27：<https://github.com/wenzo001/jitter/releases/tag/v2.1.27>；上一版 v2.1.26：<https://github.com/wenzo001/jitter/releases/tag/v2.1.26>；上一版 v2.1.25：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>；上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>。
 发布走 `v*` 标签，标签打在哪一版 README 里就写哪一版。
 接手第一件事：跑一遍第五节的构建与测试，确认基线是绿的，再决定要不要提交。
 
@@ -396,6 +396,19 @@ cd D:/fwd/code/Jitter
 ---
 
 ## 六、本轮已经做完的事（可以直接接手）
+
+### 6.0.22 v2.1.32 发布记录（任务卡灰化 + 状态标签）
+
+- 提交：`8ea1418`（feat(task-card)：停用与暂停的任务整卡灰化并加状态标签）、`a5c1d85`（chore(release)：prepare v2.1.32）；annotated tag `v2.1.32`。
+- 需求：用户复制出一个新任务后，不知道它没启动 —— 复制出来的任务默认 `status=stopped`（`TaskForm` 的 copyDraft 分支，避免立刻产生真实请求），但卡片和启用中的任务长得一模一样，只有脚注一行小字「调度已停用」。
+- 改动：
+  - 卡片标题行加状态标签：**已启用**（绿）/ **执行中**（蓝）/ **暂停中**（橙）/ **已停止**（灰）。
+  - 停用 / 暂停的卡片**整卡灰化**（`#e6e9ee` 底 + 左侧灰条 + 文字转灰），暂停额外用琥珀色左边条区分；「立即执行」按钮在非启用态降级为默认按钮，避免蓝色主按钮破坏「没在跑」的观感。
+  - 状态判定抽成纯函数 `utils/taskStatus.ts::taskStatusKind`（优先级：执行中 > 暂停中 > 已停止 > 已启用），`TaskCard` 改用 `props.now` 计算，暂停到期会自动回到「已启用」。
+  - 新增 5 个单测（`tests/task-status.test.ts`）：停用优先、执行中优先、暂停区间内/未开始/已结束、无暂停。
+- 验证：`vue-tsc` 通过；前端 29 文件 **223 项测试**全绿；在隔离开发实例（3111/3112，`.tmp` 独立库）里造了启用/暂停/停用三种任务，中英两种语言截图确认灰化与标签；生产实例全程未动（`/api/health` 一直 200）。
+- 发布：先推 main 跑 CI #47262849945（<https://github.com/wenzo001/jitter/actions/runs/47262849945>）全绿，再打 tag。发布流水线 #47263534573（<https://github.com/wenzo001/jitter/actions/runs/47263534573>）一次全绿。
+- Release 非 draft、非 prerelease，发布时间 `2026-12-04T04:06:26Z`：<https://github.com/wenzo001/jitter/releases/tag/v2.1.32>；10 个资产（5 ZIP + 5 `.sha256`），Windows 包 3,786,702 字节，sidecar SHA-256 `a08dfa8c…c4d5` 与实际一致，ZIP 只含 `jitter.exe`。
 
 ### 6.0.21 v2.1.31 发布记录（URL 里不合规的字符全部编码）
 
