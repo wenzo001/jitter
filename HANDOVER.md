@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-12-04 · v2.1.32 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-12-04 · v2.1.33 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -14,7 +14,7 @@ Jitter 是一个常驻本机的定时 HTTP 请求工具：粘 curl → 定时间
 早期那条 Bun/TypeScript 后端（根目录 `src/`、`bun.lock`、`tsconfig.json`、`ecosystem.config.cjs`）已**彻底删除**，
 Dockerfile / CI / 发布流水线都走 Rust 主线。不要把它捡回来。
 
-**当前版本号：v2.1.32**，改动：任务卡加状态标签（已启用 / 执行中 / 暂停中 / 已停止），停用与暂停的任务整卡灰化 —— 复制出来的新任务默认停用，一眼就能看出来：<https://github.com/wenzo001/jitter/releases/tag/v2.1.32>。上一版 v2.1.31：<https://github.com/wenzo001/jitter/releases/tag/v2.1.31>；上一版 v2.1.30：<https://github.com/wenzo001/jitter/releases/tag/v2.1.30>；上一版 v2.1.29：<https://github.com/wenzo001/jitter/releases/tag/v2.1.29>；上一版 v2.1.28：<https://github.com/wenzo001/jitter/releases/tag/v2.1.28>；上一版 v2.1.27：<https://github.com/wenzo001/jitter/releases/tag/v2.1.27>；上一版 v2.1.26：<https://github.com/wenzo001/jitter/releases/tag/v2.1.26>；上一版 v2.1.25：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>；上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>。
+**当前版本号：v2.1.33**，改动：修试跑对话框把「仅工作日 / 仅休息日」误禁用的问题（漏传 `holidayReady`）：<https://github.com/wenzo001/jitter/releases/tag/v2.1.33>。上一版 v2.1.32：<https://github.com/wenzo001/jitter/releases/tag/v2.1.32>；上一版 v2.1.31：<https://github.com/wenzo001/jitter/releases/tag/v2.1.31>；上一版 v2.1.30：<https://github.com/wenzo001/jitter/releases/tag/v2.1.30>；上一版 v2.1.29：<https://github.com/wenzo001/jitter/releases/tag/v2.1.29>；上一版 v2.1.28：<https://github.com/wenzo001/jitter/releases/tag/v2.1.28>；上一版 v2.1.27：<https://github.com/wenzo001/jitter/releases/tag/v2.1.27>；上一版 v2.1.26：<https://github.com/wenzo001/jitter/releases/tag/v2.1.26>；上一版 v2.1.25：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>；上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>。
 发布走 `v*` 标签，标签打在哪一版 README 里就写哪一版。
 接手第一件事：跑一遍第五节的构建与测试，确认基线是绿的，再决定要不要提交。
 
@@ -396,6 +396,17 @@ cd D:/fwd/code/Jitter
 ---
 
 ## 六、本轮已经做完的事（可以直接接手）
+
+### 6.0.23 v2.1.33 发布记录（试跑对话框的节假日选项）
+
+- 提交：`71241ce`（fix(testbench)：补上节假日就绪状态）、`e3e9a34`（chore(release)：prepare v2.1.33）；annotated tag `v2.1.33`。
+- 现象：用户明明有当年节假日数据（顶栏显示「工作日」、设置里数据齐全），但「试跑 curl → 模拟执行条件 → 执行日期类型」里「仅工作日 / 仅休息日」被禁用，还提示「节假日数据未就绪」。
+- 根因：`ConditionFields` 用 `holidayReady` 决定是否禁用，`TaskForm` 传了这个 prop，**`TestBenchDialog` 漏传**（`undefined` → falsy → 永久禁用）。不是数据问题，是组件装配漏了一个 prop。
+- 修法：`TestBenchDialog` 补 `:holiday-ready="holidayReady"`，其中 `holidayReady = computed(() => app.holiday?.hasCurrentYear === true)` —— 与 `TaskForm` 完全同一份判断。
+- 测试：新增 `tests/testbench-holiday.test.ts`（挂载真实对话框 + 真实 `ConditionFields`，data ready 时无「未就绪」且单选可用；数据缺失时禁用并提示）。已确认**去掉 prop 后该用例会红**，避免写成永远通过的假测试。
+- 验证：`vue-tsc` 通过；前端 30 文件 **225 项测试**全绿；隔离开发实例（3113，独立 `.tmp` 库）里拉取节假日数据（`hasCurrentYear: true`）后实测：选项可点、选中「仅工作日」出现「依据中国法定节假日数据…」提示；生产实例全程未动。
+- 发布：CI #47323256833（<https://github.com/wenzo001/jitter/actions/runs/47323256833>）全绿；发布流水线 #47324190224（<https://github.com/wenzo001/jitter/actions/runs/47324190224>）一次全绿。
+- Release 非 draft、非 prerelease，发布时间 `2026-12-04T11:24:46Z`：<https://github.com/wenzo001/jitter/releases/tag/v2.1.33>；10 个资产，Windows 包 3,786,851 字节，sidecar SHA-256 `14252d1e…1959` 与实际一致，ZIP 只含 `jitter.exe`。
 
 ### 6.0.22 v2.1.32 发布记录（任务卡灰化 + 状态标签）
 
