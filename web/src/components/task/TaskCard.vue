@@ -15,6 +15,7 @@ import {
 } from '@/utils/format'
 import { formatSchedule, isCrossMidnight } from '@/utils/schedule'
 import { conditionSummary } from '@/utils/condition'
+import { taskStatusKind, type TaskStatusKind } from '@/utils/taskStatus'
 
 const props = defineProps<{
   task: Task
@@ -40,7 +41,44 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 
-const pause = computed(() => (props.task.status === 'active' ? pauseStateOf(props.task) : null))
+const pause = computed(() => (props.task.status === 'active' ? pauseStateOf(props.task, props.now) : null))
+
+/**
+ * 卡片要表达的状态：执行中 > 暂停中 > 已停止 > 已启用。
+ *
+ * 复制出来的新任务默认是 stopped（见 TaskForm 的 copyDraft 分支），
+ * 所以「停用」必须在卡面上非常显眼，否则用户会以为它已经在跑了。
+ */
+const statusKind = computed<TaskStatusKind>(() => taskStatusKind(props.task, props.now))
+
+/** 停用 / 暂停：整卡灰化。 */
+const inactive = computed(() => statusKind.value === 'stopped' || statusKind.value === 'paused')
+
+const statusTag = computed(() => {
+  const tags = {
+    running: {
+      color: 'processing',
+      text: t('task.statusRunning'),
+      title: t('task.statusRunningTitle'),
+    },
+    paused: {
+      color: 'warning',
+      text: t('task.statusPaused'),
+      title: t('task.statusPausedTitle'),
+    },
+    stopped: {
+      color: 'default',
+      text: t('task.statusStopped'),
+      title: t('task.statusStoppedTitle'),
+    },
+    active: {
+      color: 'success',
+      text: t('task.statusActive'),
+      title: t('task.statusActiveTitle'),
+    },
+  } as const
+  return tags[statusKind.value]
+})
 
 /**
  * 上一次执行：成功 / 失败 / 未满足成功条件。
@@ -191,7 +229,12 @@ function onDragStart(event: DragEvent) {
 <template>
   <article
     class="task-card"
-    :class="{ 'is-selected': selected }"
+    :class="{
+      'is-selected': selected,
+      'is-inactive': inactive,
+      'is-paused': statusKind === 'paused',
+      'is-stopped': statusKind === 'stopped',
+    }"
     tabindex="0"
     :aria-label="$t('task.cardAria', { name: task.name })"
     :aria-current="selected ? 'true' : undefined"
@@ -216,6 +259,9 @@ function onDragStart(event: DragEvent) {
           ⠿
         </button>
         <h3 class="task-name" :title="task.name">{{ task.name }}</h3>
+        <a-tag :color="statusTag.color" class="task-status" :title="statusTag.title">
+          {{ statusTag.text }}
+        </a-tag>
       </div>
 
       <div class="task-actions" @click.stop>
@@ -229,7 +275,7 @@ function onDragStart(event: DragEvent) {
         </a-button>
         <a-button
           v-else
-          type="primary"
+          :type="inactive ? 'default' : 'primary'"
           size="small"
           :loading="busy"
           :title="$t('task.runNowTitle')"

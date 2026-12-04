@@ -362,6 +362,56 @@ body {
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
+/* 停用 / 暂停：整卡灰化，一眼看出「它没在跑」。
+   复制出来的新任务默认就是停用状态，这条视觉必须够明显。 */
+.task-card.is-inactive {
+  background: #e6e9ee;
+  border-color: #d5dae2;
+  border-left: 4px solid #aeb6c4;
+}
+
+.task-card.is-inactive:hover {
+  border-color: #cfd6e0;
+  box-shadow: 0 1px 4px rgba(16, 24, 40, 0.05);
+}
+
+.task-card.is-inactive .task-name {
+  color: #5f6877;
+}
+
+.task-card.is-inactive .task-meta,
+.task-card.is-inactive .task-foot {
+  color: #7b8494;
+}
+
+.task-card.is-inactive .task-request {
+  color: #98a0ae;
+}
+
+.task-card.is-inactive .task-last {
+  background: #dde1e8;
+}
+
+/* 选中态在灰底上也要看得出来。 */
+.task-card.is-inactive.is-selected {
+  border-color: var(--accent);
+  background: #dfe4eb;
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* 暂停用琥珀色左边条，跟「已停止」区分开。 */
+.task-card.is-paused {
+  border-left: 3px solid #e6a23c;
+}
+
+.task-status {
+  flex: none;
+  margin: 0;
+  font-size: 11px;
+  line-height: 17px;
+  padding-inline: 5px;
+}
+
 .task-card.is-dragging {
   opacity: 0.45;
 }
