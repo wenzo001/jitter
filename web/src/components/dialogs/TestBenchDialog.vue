@@ -39,6 +39,14 @@ const error = ref('')
 const result = ref<TestBenchResult | null>(null)
 const history = ref<TestRunSummary[]>([])
 
+/**
+ * 节假日数据是否就绪：决定「仅工作日 / 仅休息日」能不能选。
+ *
+ * 这里必须和 TaskForm 用同一个判断（`app.holiday.hasCurrentYear`）：
+ * 少传这个 prop 会让试跑对话框把选项全禁掉，误报「数据未就绪」。
+ */
+const holidayReady = computed(() => app.holiday?.hasCurrentYear === true)
+
 const summaryText = computed(() => {
   const summary = result.value?.summary
   if (!summary) return ''
@@ -294,6 +302,7 @@ defineExpose({ openWith })
       v-model="conditions"
       :env-text="envText"
       :network-text="networkText"
+      :holiday-ready="holidayReady"
       style="margin-top: 10px"
     />
 
