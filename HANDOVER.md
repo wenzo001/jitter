@@ -85,6 +85,10 @@ web/                   前端（Vue 3 + TS + antdv-next + Vite + Pinia + vue-i18
     成功记录被几万个跳过记录挤到列表后面，翻页才能看到。
 13. **curl 参数表要对着官方全量维护**。curl 8.x 有 270+ 个长选项，
     漏一个就会让「粘一条 curl 就用不了」。改这个表时用本机 `curl.exe --help all` 对一遍。
+14. **🔴 不要替用户升级生产环境**（2026-12-04 用户明确要求）。生产实例是
+    `D:\下载\jitter\jitter.exe`，升级（替换 exe / 重启实例）一律**由用户自己操作**：
+    维护者只负责改代码、跑测试、构建、打 tag 发 Release，并写清楚升级方式。
+    只有用户当次明确说「你直接帮我装/重启」才可以动；验证请用隔离开发实例或单元测试。
 
 ---
 
@@ -869,7 +873,7 @@ Dockerfile 改成三阶段 Rust 主线；cargo 警告清零（`cargo check --wor
 
 1. **用户自己的实例的更新**：安装版带产品自带的检查升级机制，会自动升级
    （v2.1.18 发布后已自动升到 2.1.18，并重写了一次 `Jitter.cmd` 自启项——仍指向生产 exe，属预期行为）。
-   之后由用户自己点更新即可；**不要擅自重启 `D:\下载\jitter\jitter.exe`**。
+   之后由用户自己点更新即可；**不要擅自重启 `D:\下载\jitter\jitter.exe`**（见第三节第 14 条：生产升级一律由用户操作）。
 2. **未实跑验证的**：`docker build`（本机没有 docker 命令），Dockerfile 改动后没跑过。
 3. **本地 vite dev server 起不来**（`bun run dev` 后台无响应），本机调试只能走
    `bun run build` + `cargo build --release` + `scripts\dev-instance.ps1` 起的隔离实例，
