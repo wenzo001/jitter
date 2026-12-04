@@ -648,26 +648,56 @@ fn validate_url(raw: &str) -> Result<String, CurlParseError> {
     Ok(raw.to_string())
 }
 
-/// 执行前把 URL 规范化：非 ASCII 字符一律 percent-encode。
+/// 执行前把 URL 规范化：非 ASCII 与不符合 URI 规范的 ASCII 一律 percent-encode。
 ///
 /// 表单、任务配置与执行记录里保留中文原样（用户看到的就是他写的样子），
 /// 只有真正发出去的那一行请求是编码后的——HTTP 请求行必须是纯 ASCII。
 ///
+/// 需要编码的不只是中文：空格、`"`、`<`、`>`、`` ` ``、`{`、`}`、`|`、`^`、`\`
+/// 和控制字符同样不符合 RFC 3986，`http::Uri` 与部分网关/代理会直接拒绝，
+/// 这里统一编码掉（`[` `]` 保留给 IPv6 主机）。
+///
 /// 幂等：已经写好的 `%XX` 片段原样保留，不会二次编码；
-/// 全 ASCII 的 URL 原样返回（绝大多数情况零开销）。
+/// 本来就合规的 ASCII URL 原样返回（绝大多数情况零开销）。
 pub fn encode_url_for_request(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_ascii() {
+    if trimmed.chars().all(is_uri_char) {
         return trimmed.to_string();
     }
-    match Url::parse(trimmed) {
+    let encoded = match Url::parse(trimmed) {
         // url crate 会把 path / query / fragment 里的非 ASCII 编码掉，
         // 同时保留已经写好的 %XX 片段。
         Ok(url) => url.to_string(),
         // 解析不了（例如协议写错）时，至少把非 ASCII 字符编码掉，
         // 让请求有机会发出去，由服务端来判定对错。
         Err(_) => percent_encode_non_ascii(trimmed),
+    };
+    // url crate 只编码「非 ASCII + 少量分隔符」，`|` `{` `}` `^` 这些
+    // 在 query 里会被它原样留下；这里补一刀，保证出站请求行处处合法。
+    percent_encode_invalid_ascii(&encoded)
+}
+
+/// URI 里可以原样出现的字符：RFC 3986 的 unreserved + reserved 集，
+/// 加上 percent 号（已编码的 `%XX` 不能再动）。
+fn is_uri_char(ch: char) -> bool {
+    ch.is_ascii() && (ch.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(ch))
+}
+
+/// 把仍然留在 URI 里的非法 ASCII 编码掉；`%XX` 与合规字符原样保留（幂等）。
+fn percent_encode_invalid_ascii(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii() && !is_uri_char(ch) {
+            let mut buffer = [0u8; 4];
+            for byte in ch.encode_utf8(&mut buffer).as_bytes() {
+                out.push('%');
+                out.push_str(&format!("{byte:02X}"));
+            }
+            continue;
+        }
+        out.push(ch);
     }
+    out
 }
 
 /// 只把非 ASCII 字符 percent-encode，其余字节原样保留。
@@ -1828,5 +1858,31 @@ mod tests {
     fn unparsable_urls_still_get_their_chinese_encoded() {
         let encoded = encode_url_for_request("example.com/api?q=中文");
         assert_eq!(encoded, "example.com/api?q=%E4%B8%AD%E6%96%87");
+    }
+
+    /// ASCII 但不符合 URI 规范的字符也要编码：
+    /// 空格会让 `http::Uri` 解析失败（环境代理被静默跳过），`|` `{` `}` 会被网关拒绝。
+    #[test]
+    fn invalid_ascii_characters_are_encoded() {
+        assert_eq!(
+            encode_url_for_request("https://example.com/api?q=a b"),
+            "https://example.com/api?q=a%20b"
+        );
+        assert_eq!(
+            encode_url_for_request("https://example.com/api?q=a|b"),
+            "https://example.com/api?q=a%7Cb"
+        );
+        assert_eq!(
+            encode_url_for_request("https://example.com/api?q={x}"),
+            "https://example.com/api?q=%7Bx%7D"
+        );
+        // 幂等：编码后的结果再编一次不变。
+        let once = encode_url_for_request("https://example.com/api?q=a|b");
+        assert_eq!(encode_url_for_request(&once), once);
+        // 合规的 ASCII URL 仍然一个字节都不改。
+        assert_eq!(
+            encode_url_for_request("https://example.com/api?q=a+b&x=%20&y=~"),
+            "https://example.com/api?q=a+b&x=%20&y=~"
+        );
     }
 }
