@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-12-03 · v2.1.30 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-12-04 · v2.1.31 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -14,7 +14,7 @@ Jitter 是一个常驻本机的定时 HTTP 请求工具：粘 curl → 定时间
 早期那条 Bun/TypeScript 后端（根目录 `src/`、`bun.lock`、`tsconfig.json`、`ecosystem.config.cjs`）已**彻底删除**，
 Dockerfile / CI / 发布流水线都走 Rust 主线。不要把它捡回来。
 
-**当前版本号：v2.1.30**，两块改动：托盘与设置页的「开机自启」状态实时同步、托盘双击打开页面不再空等 800ms（没有已打开页面时立刻唤起浏览器，改用 `ShellExecuteW` 而不是 `cmd /c start`）：<https://github.com/wenzo001/jitter/releases/tag/v2.1.30>。上一版 v2.1.29：<https://github.com/wenzo001/jitter/releases/tag/v2.1.29>；上一版 v2.1.28：<https://github.com/wenzo001/jitter/releases/tag/v2.1.28>；上一版 v2.1.27：<https://github.com/wenzo001/jitter/releases/tag/v2.1.27>；上一版 v2.1.26：<https://github.com/wenzo001/jitter/releases/tag/v2.1.26>；上一版 v2.1.25：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>；上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>。
+**当前版本号：v2.1.31**，改动：URL 里所有不符合 RFC 3986 的字符（中文、空格、`|`、`{}`、`^` 等）在发送前统一 percent-encode，出站请求行保证纯 ASCII：<https://github.com/wenzo001/jitter/releases/tag/v2.1.31>。上一版 v2.1.30：<https://github.com/wenzo001/jitter/releases/tag/v2.1.30>；上一版 v2.1.29：<https://github.com/wenzo001/jitter/releases/tag/v2.1.29>；上一版 v2.1.28：<https://github.com/wenzo001/jitter/releases/tag/v2.1.28>；上一版 v2.1.27：<https://github.com/wenzo001/jitter/releases/tag/v2.1.27>；上一版 v2.1.26：<https://github.com/wenzo001/jitter/releases/tag/v2.1.26>；上一版 v2.1.25：<https://github.com/wenzo001/jitter/releases/tag/v2.1.25>；上一版 v2.1.24：<https://github.com/wenzo001/jitter/releases/tag/v2.1.24>。
 发布走 `v*` 标签，标签打在哪一版 README 里就写哪一版。
 接手第一件事：跑一遍第五节的构建与测试，确认基线是绿的，再决定要不要提交。
 
@@ -256,9 +256,12 @@ HTTP 请求行必须是纯 ASCII，而用户会在 query 里写中文（`?关键
 - 编码只发生在**执行那一刻**：`curl_parser::encode_url_for_request` → `executor::perform_request`
   是所有出站请求的唯一出口（主请求 / 通知 / 前置判断 / 测试台 / 试跑都走它）。
   任务表与 `logs.request_url` 存的是中文，表单、任务卡片、执行记录里显示的也是中文。
+- 要编的不只是中文：空格、`"`、`<`、`>`、`` ` ``、`{`、`}`、`|`、`^`、`\` 和控制字符
+  同样不符合 RFC 3986，`http::Uri` 与部分网关/代理会直接拒绝（v2.1.31 起一并编码；
+  `[` `]` 保留给 IPv6 主机）。
 - 编码**必须幂等**：已经是 `%E4%B8%AD` 的片段原样保留，不能二次编码
   （用户从浏览器地址栏复制的 URL 本来就是编码过的）。
-- 全 ASCII 的 URL 原样返回，不做任何额外解析。
+- 纯 ASCII **且每个字符都符合 RFC 3986** 的 URL 原样返回，不做任何额外解析。
 - 环境代理探测（`environment_has_proxy`）必须用**编码后**的 URL，
   否则探测口径和实际请求不一致。
 - 请求体与请求头里的中文**不编码**：body 按 UTF-8 原样发送；header 值允许 obs-text。
@@ -389,6 +392,30 @@ cd D:/fwd/code/Jitter
 ---
 
 ## 六、本轮已经做完的事（可以直接接手）
+
+### 6.0.21 v2.1.31 发布记录（URL 里不合规的字符全部编码）
+
+- 提交：`19fffa8`（fix(url)：编码 URL 里所有不符合 RFC 3986 的 ASCII 字符）、`7730990`（chore(release)：prepare v2.1.31）；annotated tag `v2.1.31`。
+- 起因：用户生产环境的打卡通知（上班 / 下班）连续失败。**排障结论：不是编码问题** ——
+  通知日志里 `response_status=412`，响应正文是 `{"isSuccess":false,"result":{"error":"title and body is necessary"}}`，
+  即 notifyme 服务端要求 `title` 与 `body` **同时存在**，而用户编辑 URL 时把 `body` 参数删掉了。
+  请求确实发出去了（能拿到 nginx + 业务 JSON 响应就说明请求行合法），编码链路没有故障。
+  处理：把 `body` 参数补回两条任务的 notify curl（`body=上班成功` / `body=下班成功`，与历史成功记录一致），
+  走 `PUT /api/tasks/:id` 更新并做了「保存前后全字段 diff」，除通知相关字段外无任何变化。
+- 但排障中发现编码确实有一个**真实的 ASCII 漏洞**：`encode_url_for_request` 原本对
+  「全 ASCII」的 URL 直接原样返回，于是空格、`|`、`{`、`}`、`^` 这些不符合 RFC 3986 的字符不会被编码。
+  后果：`http::Uri` 解析失败 → 环境代理被静默跳过（请求直连）；部分网关直接 400/拒绝。
+  修法：快速路径改成「每个字符都符合 RFC 3986 才原样返回」，`Url::parse` 之后再补一遍
+  `percent_encode_invalid_ascii`（幂等，`%XX` 与 `[` `]` 不动）。
+- 测试：新增 `invalid_ascii_characters_are_encoded`（空格 / `|` / `{}` / 幂等 / 合规 URL 零改动）；
+  既有 `chinese_query_is_encoded_only_at_request_time`、`url_encoding_is_idempotent`、
+  `unparsable_urls_still_get_their_chinese_encoded` 全部保持通过。
+- 发布：先推 main 跑 CI #47253327018（<https://github.com/wenzo001/jitter/actions/runs/47253327018>）确认前端 + Ubuntu + Windows Rust 门禁全绿，再打 tag。发布流水线 #47254589873（<https://github.com/wenzo001/jitter/actions/runs/47254589873>）一次全绿，五平台构建成功。
+- Release 非 draft、非 prerelease，发布时间 `2026-12-04T02:54:10Z`：<https://github.com/wenzo001/jitter/releases/tag/v2.1.31>；共 10 个资产（5 个 ZIP + 5 个 `.sha256`），Windows 包 3,785,404 字节。
+- 本机复验：Windows 包 sidecar SHA-256 与实际一致（`68faa9b5…d44b`），ZIP 成员只有 `jitter.exe`。
+- 本地验证：Rust 全工作区 568 项测试全绿；本机已安装 v2.1.31（PID 23404），开机自启保持开启。
+- 经验：**通知发失败先看 `logs` 的响应正文**（执行记录 → 详情 → 通知 → 响应正文），
+  412/400 这类业务错误在正文里写得比状态码清楚得多；不要一上来就怀疑编码。
 
 ### 6.0.20 v2.1.30 发布记录（托盘自启同步 + 双击秒开页面）
 
