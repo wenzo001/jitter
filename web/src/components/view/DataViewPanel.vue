@@ -23,10 +23,16 @@ import { formatTime } from '@/utils/format'
 import ViewBlock from './ViewBlock.vue'
 import ViewBadges from './ViewBadges.vue'
 
-const props = defineProps<{
-  taskId: string | null
-  taskName?: string
-}>()
+const props = withDefaults(
+  defineProps<{
+    taskId: string | null
+    taskName?: string
+    /** 任务处于启用且未暂停时才自动查询；停用/暂停的任务只能手动刷新或立即查询。 */
+    autoQuery?: boolean
+  }>(),
+  // 布尔 prop 不写默认值时 Vue 会当成 false，导致默认不自动查询。
+  { autoQuery: true },
+)
 
 const emit = defineEmits<{
   run: [taskId: string]
@@ -70,9 +76,13 @@ function silentReload(): void {
  *
  * 静默：不弹确认、不写全局状态行；失败保留旧数据，下一轮再试。
  */
-async function queryOnce(): Promise<void> {
+async function queryOnce(manual = false): Promise<void> {
   const id = props.taskId
   if (!id || querying.value) return
+  // 停用/暂停的任务不做自动查询（避免"明明暂停了却每 10 秒跑一次"）。
+  if (!manual && props.autoQuery === false) return
+  // 页面不可见时绝不发上游请求（用户明确要求：后台零请求）。
+  if (visibility.value !== 'visible') return
   if (id === lastQueryId && Date.now() - lastQueryAt < QUERY_DEDUPE_MS) return
   lastQueryId = id
   lastQueryAt = Date.now()
@@ -84,7 +94,10 @@ async function queryOnce(): Promise<void> {
   } finally {
     querying.value = false
   }
-  await store.load(id, { silent: true })
+  // 查询期间用户可能已经切到别的任务：不要用旧任务的结果覆盖当前看板。
+  if (props.taskId === id) {
+    await store.load(id, { silent: true })
+  }
 }
 
 const { pause, resume } = useIntervalFn(
@@ -140,8 +153,9 @@ const sampleText = computed(() => {
   return t('view.sampleAt', { time: formatTime(sample.executedAt) })
 })
 
+/** 「刷新」= 立即执行一次查询（不是只重读本地结果）。 */
 function refresh(): void {
-  if (props.taskId) void store.load(props.taskId)
+  if (props.taskId) void queryOnce(true)
 }
 
 function runNow(): void {
@@ -169,7 +183,7 @@ function runNow(): void {
           style="width: 108px"
           :title="$t('view.intervalTitle')"
         />
-        <a-button size="small" :loading="store.loading" @click="refresh">
+        <a-button size="small" :loading="querying || store.loading" @click="refresh">
           {{ $t('common.refresh') }}
         </a-button>
         <a-button size="small" type="primary" ghost :loading="false" @click="runNow">

@@ -16,7 +16,7 @@ import { useTasksStore } from '@/stores/tasks'
 import { conditionFromTask } from '@/types/form'
 import { curlOf } from '@/utils/curl'
 import { describeRunNotify } from '@/utils/run-result'
-import { formatDuration, formatRate } from '@/utils/format'
+import { formatDuration, formatRate, pauseStateOf } from '@/utils/format'
 import { setLocale, type Locale } from '@/i18n'
 import TaskList from '@/components/task/TaskList.vue'
 import TaskForm from '@/components/task/TaskForm.vue'
@@ -123,6 +123,12 @@ function onMoreClick(info: { key: string | number }): void {
   }
 }
 
+/** 选中的展示任务是否允许自动查询（停用 / 暂停中不自动跑，只能手动刷新）。 */
+const selectedTaskAutoQuery = computed(() => {
+  const task = tasks.selectedTask
+  if (!task) return false
+  return task.status === 'active' && !pauseStateOf(task, tasks.now)
+})
 const moreMenu = computed<MenuProps>(() => {
   // 语言项前面给当前语言打个勾：下拉里两项长得一样，不标记的话看不出当前是哪个。
   const check = (on: boolean) => (on ? '✓ ' : '')
@@ -641,6 +647,7 @@ onBeforeUnmount(() => {
                 v-if="tasks.selectedTask && tasks.selectedTask.view_enabled === 1"
                 :task-id="tasks.selectedId"
                 :task-name="tasks.selectedTask?.name"
+                :auto-query="selectedTaskAutoQuery"
                 @run="runViewTask"
                 @manage-templates="templatesOpen = true"
               />

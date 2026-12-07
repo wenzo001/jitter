@@ -15,6 +15,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { i18n } from '@/i18n'
 import type { TaskView } from '@/types/view'
 import DataViewPanel from '@/components/view/DataViewPanel.vue'
+import { useViewStore } from '@/stores/view'
 
 const { getTaskView, runTask } = vi.hoisted(() => ({
   getTaskView: vi.fn(),
@@ -65,9 +66,9 @@ function setVisibility(state: 'visible' | 'hidden'): void {
   document.dispatchEvent(new Event('visibilitychange'))
 }
 
-function mountPanel() {
+function mountPanel(extraProps: Record<string, unknown> = {}) {
   return mount(DataViewPanel, {
-    props: { taskId: 't1', taskName: '额度查询' },
+    props: { taskId: 't1', taskName: '额度查询', ...extraProps },
     global: { plugins: [i18n, createPinia()] },
   })
 }
@@ -110,6 +111,46 @@ describe('看板刷新策略', () => {
     await vi.advanceTimersByTimeAsync(20_000)
     await flushPromises()
     expect(runTask).toHaveBeenCalledTimes(4)
+    wrapper.unmount()
+  })
+
+  it('查询未返回时切走任务，不会用旧任务的结果覆盖看板', async () => {
+    // 第一个任务（t1）的查询先挂起，模拟"跑得慢"。
+    let resolveFirst!: (value: unknown) => void
+    const first = new Promise((resolve) => {
+      resolveFirst = resolve
+    })
+    runTask.mockReturnValueOnce(first)
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    // 切到另一个展示任务：它会发起自己的查询并加载自己的看板。
+    await wrapper.setProps({ taskId: 't2', taskName: '另一个任务' })
+    await flushPromises()
+    const store = useViewStore()
+    expect(store.taskId).toBe('t2')
+
+    // 旧任务的查询这时才返回：绝不能把 store 切回 t1。
+    resolveFirst({ ok: true, matched: true, skipped: false, status: 200 })
+    await flushPromises()
+    expect(store.taskId).toBe('t2')
+    expect(getTaskView.mock.calls.at(-1)?.[0]).toBe('t2')
+    wrapper.unmount()
+  })
+
+  it('停用 / 暂停中的任务不自动查询，手动点「刷新」才查', async () => {
+    const wrapper = mountPanel({ autoQuery: false })
+    await flushPromises()
+    expect(runTask).not.toHaveBeenCalled()
+
+    const refreshButton = wrapper
+      .findAll('button')
+      .find((button) => /刷\s*新/.test(button.text()))
+    expect(refreshButton).toBeTruthy()
+    await refreshButton!.trigger('click')
+    await flushPromises()
+    expect(runTask).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 

@@ -869,6 +869,13 @@ fn view_cache_put(key: String, value: Json) {
     guard.insert(key, ViewCacheEntry { at: Instant::now(), value });
 }
 
+/// 稳定内容哈希：给「内联模板快照」做缓存键，避免「长度相同但内容不同」串缓存。
+fn content_hash(text: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    format!("{:x}", hasher.finish())
+}
 fn render_opts() -> jitter_core::view::RenderOpts {
     let config = get_active_config();
     jitter_core::view::RenderOpts {
@@ -932,7 +939,7 @@ fn load_effective_template(task: &db::TaskRow) -> Result<EffectiveTemplate, Stri
                 id: None,
                 name: Some(name),
                 builtin: false,
-                token: format!("snapshot:{}", snapshot.len()),
+                token: format!("snapshot:{}", content_hash(snapshot)),
                 warnings,
             });
         }
@@ -978,8 +985,9 @@ fn view_card_of(task: &db::TaskRow) -> (Option<Json>, Option<String>) {
         Err(error) => return (None, Some(error.0)),
     };
     let key = format!(
-        "card:{}:{}:{}",
+        "card:{}:{}:{}:{}",
         task.id,
+        task.updated_at,
         latest.as_ref().map(|row| row.log_id).unwrap_or(0),
         effective.token
     );
