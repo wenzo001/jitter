@@ -869,6 +869,48 @@ fn view_cache_put(key: String, value: Json) {
     guard.insert(key, ViewCacheEntry { at: Instant::now(), value });
 }
 
+/// 看板渲染兜底：模板/数据再离谱也不允许 panic 冒到 HTTP 层。
+///
+/// 渲染是纯旁路，失败最多是「这块不显示」，绝不能把任务列表、看板接口
+/// 甚至整个进程搞挂（release 是 panic=unwind，但仍会变成连接错误）。
+fn guard_view<T>(fallback: T, render: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(render)) {
+        Ok(value) => value,
+        Err(_) => {
+            tracing::error!("看板渲染发生 panic，已降级为空结果（不影响任务执行）");
+            fallback
+        }
+    }
+}
+
+#[cfg(test)]
+mod guard_view_tests {
+    use super::guard_view;
+
+    #[test]
+    fn rendering_panic_is_swallowed() {
+        // 模板渲染是纯旁路：panic 只能降级，不能把接口/进程搞挂。
+        let value = guard_view(0, || panic!("模板渲染炸了"));
+        assert_eq!(value, 0);
+    }
+
+    #[test]
+    fn normal_rendering_passes_through() {
+        assert_eq!(guard_view(0, || 42), 42);
+    }
+}
+/// 渲染失败时的空看板：前端会安静地不显示任何块。
+fn empty_view_payload() -> Json {
+    json!({
+        "enabled": true,
+        "template": Json::Null,
+        "sample": Json::Null,
+        "card": [],
+        "blocks": [],
+        "warnings": [],
+        "stale": true,
+    })
+}
 /// 稳定内容哈希：给「内联模板快照」做缓存键，避免「长度相同但内容不同」串缓存。
 fn content_hash(text: &str) -> String {
     use std::hash::{Hash, Hasher};
@@ -976,6 +1018,11 @@ fn selected_card_fields(task: &db::TaskRow) -> Option<Vec<String>> {
 
 /// 只算任务卡徽标（列表用）。
 fn view_card_of(task: &db::TaskRow) -> (Option<Json>, Option<String>) {
+    // 渲染失败绝不能影响任务列表：panic 也只降级成「没有徽标」。
+    guard_view((None, None), || view_card_of_inner(task))
+}
+
+fn view_card_of_inner(task: &db::TaskRow) -> (Option<Json>, Option<String>) {
     let effective = match load_effective_template(task) {
         Ok(effective) => effective,
         Err(message) => return (None, Some(message)),
@@ -1103,6 +1150,7 @@ async fn get_task_view(
     Query(_params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     match db::blocking(move || {
+        guard_view(Ok(Some(empty_view_payload())), || {
         let Some(task) = db::get_task(&id)? else {
             return Ok(None);
         };
@@ -1134,6 +1182,7 @@ async fn get_task_view(
             }
         }
         Ok(Some(payload))
+        })
     })
     .await
     {
@@ -1154,6 +1203,7 @@ async fn preview_task_view(Path(id): Path<String>, AxumJson(body): AxumJson<Json
         .map(str::to_string);
     let log_id = body.get("logId").and_then(Json::as_i64);
     match db::blocking(move || {
+        guard_view(Ok(Some(Ok(empty_view_payload()))), || {
         let Some(task) = db::get_task(&id)? else {
             return Ok(None);
         };
@@ -1217,6 +1267,7 @@ async fn preview_task_view(Path(id): Path<String>, AxumJson(body): AxumJson<Json
             sample.as_ref(),
             false,
         ))))
+        })
     })
     .await
     {
@@ -1253,6 +1304,10 @@ fn template_row_json(row: &db::ViewTemplateRow, task_count: i64) -> Json {
 }
 
 fn templates_payload() -> Result<Json, db::DbError> {
+    guard_view(Ok(json!({ "templates": [] })), templates_payload_inner)
+}
+
+fn templates_payload_inner() -> Result<Json, db::DbError> {
     let rows = db::list_view_templates()?;
     let templates: Vec<Json> = rows
         .iter()

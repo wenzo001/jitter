@@ -18,9 +18,20 @@ const WIDTH = 100
 const HEIGHT = 28
 const PAD = 2
 
+/** 点数据做防御：类型不对/非有限值的点直接丢掉，绝不抛错。 */
+const points = computed(() =>
+  (Array.isArray(props.points) ? props.points : []).filter(
+    (point) =>
+      Boolean(point) &&
+      typeof point === 'object' &&
+      Number.isFinite(point.x) &&
+      Number.isFinite(point.y),
+  ),
+)
+
 const path = computed(() => {
-  if (props.points.length === 0) return ''
-  return props.points
+  if (points.value.length === 0) return ''
+  return points.value
     .map((point, index) => {
       const x = PAD + point.x * (WIDTH - PAD * 2)
       const y = HEIGHT - PAD - point.y * (HEIGHT - PAD * 2)
@@ -29,7 +40,7 @@ const path = computed(() => {
     .join(' ')
 })
 
-const lastPoint = computed(() => props.points[props.points.length - 1] ?? null)
+const lastPoint = computed(() => points.value[points.value.length - 1] ?? null)
 
 function formatValue(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—'

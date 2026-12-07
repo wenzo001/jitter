@@ -9,7 +9,55 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { getTaskView } from '@/api/view'
-import type { TaskView } from '@/types/view'
+import type { ResolvedBlock, ResolvedItem, TaskView } from '@/types/view'
+
+function asArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : []
+}
+
+/**
+ * 兜底归一化：接口返回（或库里的旧数据）再离谱，也不能让看板渲染抛错。
+ * 所有字段都收敛成安全类型；缺的数组给空数组，缺的对象给 undefined/null。
+ */
+export function normalizeTaskView(raw: unknown): TaskView {
+  const source =
+    raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : ({} as Record<string, unknown>)
+  const templateRaw = source.template
+  const template =
+    templateRaw && typeof templateRaw === 'object'
+      ? (() => {
+          const item = templateRaw as Record<string, unknown>
+          return {
+            id: typeof item.id === 'string' ? item.id : null,
+            name: typeof item.name === 'string' ? item.name : null,
+            builtin: item.builtin === true,
+          }
+        })()
+      : undefined
+  const sampleRaw = source.sample
+  const sample =
+    sampleRaw &&
+    typeof sampleRaw === 'object' &&
+    typeof (sampleRaw as Record<string, unknown>).logId === 'number'
+      ? (sampleRaw as TaskView['sample'])
+      : null
+  const card = asArray(source.card).filter(
+    (item): item is ResolvedItem => Boolean(item) && typeof item === 'object',
+  )
+  const blocks = asArray(source.blocks).filter(
+    (block): block is ResolvedBlock =>
+      Boolean(block) && typeof block === 'object' && typeof (block as ResolvedBlock).kind === 'string',
+  )
+  return {
+    enabled: source.enabled === true,
+    template,
+    sample,
+    card,
+    blocks,
+    warnings: asArray(source.warnings).filter((item): item is string => typeof item === 'string'),
+    stale: source.stale === true,
+  }
+}
 
 export const useViewStore = defineStore('view', () => {
   const taskId = ref<string | null>(null)
@@ -43,7 +91,7 @@ export const useViewStore = defineStore('view', () => {
     try {
       const data = await getTaskView(id)
       if (current !== sequence) return
-      view.value = data
+      view.value = normalizeTaskView(data)
       error.value = null
       updatedAt.value = Date.now()
     } catch (err) {

@@ -6,18 +6,42 @@
  * kpi / fields / table / status / trend / text 六种。
  */
 import { computed } from 'vue'
-import type { ResolvedBlock } from '@/types/view'
+import type { ResolvedBlock, ResolvedItem, TableCell, TrendPoint } from '@/types/view'
 import ViewSpark from './ViewSpark.vue'
 
 const props = defineProps<{ block: ResolvedBlock }>()
 
-const body = computed(() => props.block.body ?? {})
-const items = computed(() => body.value.items ?? [])
-const columns = computed(() => body.value.columns ?? [])
-const rows = computed(() => body.value.rows ?? [])
-const trendPoints = computed(() => body.value.points ?? [])
-const emptyText = computed(() => body.value.emptyText || '—')
-const textContent = computed(() => body.value.text ?? '')
+/** 一切字段都做防御：后端/旧数据给的类型不对时也不许抛错。 */
+function asArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : []
+}
+function isObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object'
+}
+
+const body = computed(() => (isObject(props.block?.body) ? props.block.body : {}))
+const items = computed(() =>
+  asArray(body.value.items).filter(isObject) as unknown as ResolvedItem[],
+)
+const columns = computed(() => asArray(body.value.columns).map((value) => String(value)))
+const rows = computed(() =>
+  asArray(body.value.rows).map((row) =>
+    asArray(row).map((cell) =>
+      isObject(cell)
+        ? (cell as unknown as TableCell)
+        : ({ text: cell === null || cell === undefined ? '' : String(cell) } as TableCell),
+    ),
+  ),
+)
+const trendPoints = computed(() =>
+  asArray(body.value.points).filter(
+    (point): point is TrendPoint =>
+      isObject(point) && Number.isFinite(point.x) && Number.isFinite(point.y),
+  ),
+)
+const emptyText = computed(() => (typeof body.value.emptyText === 'string' && body.value.emptyText) || '—')
+const textContent = computed(() => String(body.value.text ?? ''))
+const statusItem = computed(() => (isObject(body.value.item) ? (body.value.item as ResolvedItem) : null))
 
 function toneClass(tone?: string | null): string {
   return tone ? `tone-${tone}` : ''
@@ -80,9 +104,9 @@ function toneClass(tone?: string | null): string {
     </div>
 
     <!-- 单个状态徽标 -->
-    <div v-else-if="block.kind === 'status'" class="view-status" :class="toneClass(body.item?.tone)" :title="body.item?.full">
+    <div v-else-if="block.kind === 'status'" class="view-status" :class="toneClass(statusItem?.tone)" :title="statusItem?.full">
       <span v-if="body.label" class="view-status-label">{{ body.label }}</span>
-      <span class="view-status-value">{{ body.item?.text ?? '—' }}</span>
+      <span class="view-status-value">{{ statusItem?.text ?? '—' }}</span>
     </div>
 
     <!-- 趋势 -->

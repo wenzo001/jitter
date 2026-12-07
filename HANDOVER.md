@@ -420,6 +420,7 @@ cd D:/fwd/code/Jitter
   - 表格里**百分比单独成字段**（`percentText`，前端 13.5px 粗体主色），`used / limit` 降为次要小字；对比箭头也挂在百分比上；
   - 模板字段支持**副行** `subPath` / `subFormat` / `subPrefix`：每个窗口列下面直接显示自己的重置时间，不再单独占一列；
   - **静默降级**：字段取不到值→该格显示 `—`；表格没行/路径不是数组、趋势点不足 2 个、卡片徽标取不到值→**对应块直接不显示**；界面不再提示「缺少某数据 / 路径不存在 / 统计中」。只有响应体整体解析失败这类真正的错误才留提示。
+  - **三层兜底（模板永不影响主流程）**：①后端渲染包 `catch_unwind`（`guard_view`），panic 只降级成空看板并写 error 日志；②前端 `normalizeTaskView` 把所有字段收敛成安全类型，组件对 rows/items/points 再做防御；③`resolve_never_panics_on_hostile_data` 用脏数据×合法模板×极端时区做回归。
   - **内置模板只有 3 份通用的**（自动推断 / 键值列表 / 数据表格）；「璇玑额度」不内置，任务表单里「插入示例」一键填入 + 5 句话填写说明。内置模板内容改动时 bump `view::BUILTIN_TEMPLATE_REVISION`，启动会先清旧内置再写新的（自建不受影响）。
 - **手工验证**：起 `scripts/dev-instance.ps1` → 新建任务，URL 指向公司网关 `/v1/quota`（或本地 mock `http://127.0.0.1:3999/v1/quota`）→ 表单第 6 段开启「数据展示」、模板选「璇玑额度」→ 点「立即查询」→ 任务卡出现 `flash 1.81%` 徽标，右栏出现「模型 × 5h/本周/本月」表格。
 - **已知限制**：模板 `models` 里写死的模型名来自实测（`deepseek-flash` / `deepseek-v4-pro` / `glm-5.3-flash`）；公司改模型名时过滤会回退成「显示全部」并给 warning。

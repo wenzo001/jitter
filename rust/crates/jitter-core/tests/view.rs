@@ -609,3 +609,105 @@ fn status_block_is_hidden_when_path_missing() {
     assert!(view.blocks.is_empty());
     assert!(view.warnings.is_empty());
 }
+
+/// 硬要求：模板 + 脏数据怎么组合都不能 panic。
+///
+/// 这是「数据展示绝对不能报错」的底线测试：任何一条组合 panic 都算失败。
+#[test]
+fn resolve_never_panics_on_hostile_data() {
+    let templates = [
+        QUOTA_TEMPLATE,
+        r#"{"version":1,"auto":true}"#,
+        r#"{"version":1,"card":{"items":[{"label":"a","path":"$.a","format":"number"},{"label":"b","path":"a[0].b","format":"token","subPath":"a[0].c"}]},
+           "blocks":[{"type":"kpi","fields":[{"path":"$.a","format":"number"}]},
+                     {"type":"fields","auto":true},
+                     {"type":"fields","fields":[{"path":"$.x","format":"enum","enum":{"a":{"label":"A","tone":"ok"}}}]},
+                     {"type":"table","path":"$","autoColumns":true},
+                     {"type":"table","path":"$.list","columns":[{"label":"c","path":"a.b","format":"percent","compare":"prev_success","tones":[{"gte":90,"tone":"danger"}]}]},
+                     {"type":"status","path":"$.s","format":"bool"},
+                     {"type":"trend","path":"$.n","limit":3},
+                     {"type":"text","path":"$.t"},
+                     {"type":"text","content":"固定文案"}]}"#,
+        r#"{"version":1,"models":["nope"],"blocks":[{"type":"table","path":"$.list","columns":[{"label":"m","path":"m"},{"label":"w","path":"windows.5h","format":"used_of_limit"}]}]}"#,
+    ];
+    let bodies = [
+        "null",
+        "[]",
+        "\"just a string\"",
+        "123",
+        "true",
+        "{}",
+        "{\"models\":null}",
+        "{\"models\":[null]}",
+        "{\"models\":[{\"model\":123,\"windows\":null}]}",
+        "{\"models\":[{\"windows\":{\"5h\":{\"used\":\"abc\",\"limit\":-1}}}]}",
+        "{\"list\":[null, 1, \"x\", {}, []]}",
+        "{\"a\":{\"b\":{\"c\":[]}},\"s\":\"yes\",\"n\":\"not-a-number\",\"t\":null}",
+        "{\"a\":-0.0,\"list\":[{\"a\":1e308,\"b\":-1e308}]}",
+        "{\"模型\":\"中文键\",\"list\":[{\"a\":[1,2,3]}]}",
+        "{\"deep\":[[[[[[[[[[1]]]]]]]]]]}",
+        "不是 JSON",
+        "",
+    ];
+    let mut deep = String::from("{\"a\":");
+    for _ in 0..120 {
+        deep.push_str("{\"a\":");
+    }
+    deep.push('1');
+    for _ in 0..120 {
+        deep.push('}');
+    }
+    deep.push('}');
+    let bodies = [&bodies[..], &[deep.as_str()][..]].concat();
+
+    for raw in templates {
+        let (template, _) = match parse_template(raw) {
+            Ok(parsed) => parsed,
+            Err(_) => continue,
+        };
+        for body in &bodies {
+            for offset in [0i32, 8 * 60, -8 * 60, i32::MAX, i32::MIN] {
+                let opts = RenderOpts {
+                    offset_minutes: offset,
+                    now_ms: 1_797_000_000_000,
+                    body_limit_bytes: 100 * 1024,
+                    stale: false,
+                };
+                let sample = Sample {
+                    log_id: 1,
+                    executed_at: 1_797_000_000_000,
+                    status: Some(200),
+                    duration_ms: Some(1),
+                    body: Some((*body).to_string()),
+                };
+                let previous = Sample {
+                    log_id: 2,
+                    executed_at: 1_796_000_000_000,
+                    status: Some(200),
+                    duration_ms: Some(1),
+                    body: Some("{\"a\":1,\"list\":[{\"m\":\"x\"}]}".to_string()),
+                };
+                let trend = [(1_796_000_000_000, 1.0), (1_797_000_000_000, f64::MAX)];
+                // 只要不 panic、并且结果能序列化，就算通过。
+                let view = resolve(&template, Some(&sample), Some(&previous), &trend, &opts);
+                let _ = serde_json::to_value(&view).expect("看板结果必须可序列化");
+                let _ = resolve_card(&template, Some(&sample), &opts);
+            }
+        }
+    }
+}
+
+#[test]
+fn template_that_is_valid_but_renders_nothing_stays_silent() {
+    // 模板语法合法、但数据完全对不上：不显示任何块，也不留 warning。
+    let raw = r#"{"version":1,"card":{"items":[{"label":"x","path":"$.nope"}]},
+      "blocks":[{"type":"table","path":"$.nope","columns":[{"label":"a","path":"b"}]},
+                {"type":"kpi","fields":[{"path":"$.nope"}]},
+                {"type":"status","path":"$.nope"},
+                {"type":"text","path":"$.nope"}]}"#;
+    let (template, _) = parse_template(raw).expect("模板可解析");
+    let view = resolve(&template, Some(&sample(r#"{"a":1}"#)), None, &[], &opts());
+    assert!(view.blocks.is_empty());
+    assert!(view.card.is_empty());
+    assert!(view.warnings.is_empty(), "不该提示用户：{:?}", view.warnings);
+}

@@ -1394,7 +1394,9 @@ fn render_block(
     // 界面上不会出现「缺少某数据 / 路径不存在」这类提示。
     match block {
         Block::Kpi { title, fields } => {
-            let items = render_items(fields, root, ctx, RenderMode::Detail);
+            let mut items = render_items(fields, root, ctx, RenderMode::Detail);
+            // 取不到值的指标直接不显示，不提示。
+            items.retain(|item| !item.text.trim().is_empty() && item.text != "—");
             if items.is_empty() {
                 return None;
             }
@@ -1413,6 +1415,9 @@ fn render_block(
             } else {
                 render_items(fields, root, ctx, RenderMode::Detail)
             };
+            // 取不到值的键值对直接不显示，不提示。
+            let mut items = items;
+            items.retain(|item| !item.text.trim().is_empty() && item.text != "—");
             if items.is_empty() {
                 return None;
             }
@@ -1856,7 +1861,9 @@ fn parse_time(value: &Json, input: Option<&str>) -> Option<i64> {
 }
 
 fn offset_of(minutes: i32) -> FixedOffset {
-    FixedOffset::east_opt(minutes * 60).unwrap_or_else(|| FixedOffset::east_opt(0).expect("utc"))
+    // 时区偏移来自调用方/测试，极端值也不能让乘法溢出或构造失败。
+    let seconds = minutes.saturating_mul(60).clamp(-86_399, 86_399);
+    FixedOffset::east_opt(seconds).unwrap_or_else(|| FixedOffset::east_opt(0).expect("utc"))
 }
 
 fn to_local(ms: i64, minutes: i32) -> Option<DateTime<FixedOffset>> {
