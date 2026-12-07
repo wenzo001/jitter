@@ -16,6 +16,7 @@ import {
 import { formatSchedule, isCrossMidnight } from '@/utils/schedule'
 import { conditionSummary } from '@/utils/condition'
 import { taskStatusKind, type TaskStatusKind } from '@/utils/taskStatus'
+import ViewBadges from '@/components/view/ViewBadges.vue'
 
 const props = defineProps<{
   task: Task
@@ -281,7 +282,7 @@ function onDragStart(event: DragEvent) {
           :title="$t('task.runNowTitle')"
           @click="act('run')"
         >
-          {{ $t('task.runNow') }}
+          {{ task.view_enabled === 1 ? $t('view.runNow') : $t('task.runNow') }}
         </a-button>
         <a-button size="small" @click="act('edit')">{{ $t('task.edit') }}</a-button>
 
@@ -290,6 +291,9 @@ function onDragStart(event: DragEvent) {
         </a-dropdown>
       </div>
     </div>
+
+    <ViewBadges v-if="task.view_card && task.view_card.length > 0" :items="task.view_card" />
+    <ViewBadges v-else-if="task.view_card_error" :items="[]" :error="task.view_card_error" />
 
     <div
       class="task-last"

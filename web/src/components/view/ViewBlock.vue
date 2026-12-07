@@ -1,0 +1,257 @@
+<script setup lang="ts">
+/**
+ * 看板块的通用渲染器。
+ *
+ * 所有取值与格式化都在 Rust 侧完成，这里只按 `kind` 摆版面：
+ * kpi / fields / table / status / trend / text 六种。
+ */
+import { computed } from 'vue'
+import type { ResolvedBlock } from '@/types/view'
+import ViewSpark from './ViewSpark.vue'
+
+const props = defineProps<{ block: ResolvedBlock }>()
+
+const body = computed(() => props.block.body ?? {})
+const items = computed(() => body.value.items ?? [])
+const columns = computed(() => body.value.columns ?? [])
+const rows = computed(() => body.value.rows ?? [])
+const trendPoints = computed(() => body.value.points ?? [])
+const emptyText = computed(() => body.value.emptyText || '—')
+const textContent = computed(() => body.value.text ?? '')
+
+function toneClass(tone?: string | null): string {
+  return tone ? `tone-${tone}` : ''
+}
+</script>
+
+<template>
+  <section class="view-block">
+    <h4 v-if="block.title" class="view-block-title">{{ block.title }}</h4>
+
+    <!-- KPI：大号数字 -->
+    <div v-if="block.kind === 'kpi'" class="view-kpi">
+      <div v-for="item in items" :key="item.label" class="view-kpi-item" :class="toneClass(item.tone)" :title="item.full">
+        <span class="view-kpi-label">{{ item.label }}</span>
+        <span class="view-kpi-value">{{ item.text }}</span>
+      </div>
+    </div>
+
+    <!-- 键值表 -->
+    <div v-else-if="block.kind === 'fields'" class="view-fields">
+      <div v-for="item in items" :key="item.label" class="view-field-row" :class="toneClass(item.tone)">
+        <span class="view-field-label">{{ item.label }}</span>
+        <span class="view-field-value" :title="item.full">
+          <span class="cell-line">
+            <span v-if="item.percentText" class="cell-percent">{{ item.percentText }}</span>
+            <span class="cell-value">{{ item.text }}</span>
+          </span>
+          <span v-if="item.sub" class="cell-sub">{{ item.sub }}</span>
+        </span>
+      </div>
+      <div v-if="items.length === 0" class="view-empty">{{ emptyText }}</div>
+    </div>
+
+    <!-- 表格 -->
+    <div v-else-if="block.kind === 'table'" class="view-table-wrap">
+      <table v-if="rows.length > 0" class="view-table">
+        <thead>
+          <tr>
+            <th v-for="(column, index) in columns" :key="index">{{ column }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="(row, rowIndex) in rows" :key="rowIndex">
+            <td
+              v-for="(cell, cellIndex) in row"
+              :key="cellIndex"
+              :class="[{ 'has-sub': cell.sub }, toneClass(cell.tone)]"
+              :title="cell.full ?? undefined"
+            >
+              <div class="cell-line">
+                <span v-if="cell.percentText" class="cell-percent">{{ cell.percentText }}</span>
+                <span class="cell-value">{{ cell.text }}</span>
+              </div>
+              <div v-if="cell.sub" class="cell-sub">{{ cell.sub }}</div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <div v-else class="view-empty">{{ emptyText }}</div>
+    </div>
+
+    <!-- 单个状态徽标 -->
+    <div v-else-if="block.kind === 'status'" class="view-status" :class="toneClass(body.item?.tone)" :title="body.item?.full">
+      <span v-if="body.label" class="view-status-label">{{ body.label }}</span>
+      <span class="view-status-value">{{ body.item?.text ?? '—' }}</span>
+    </div>
+
+    <!-- 趋势 -->
+    <ViewSpark
+      v-else-if="block.kind === 'trend'"
+      :points="trendPoints"
+      :min="body.min ?? null"
+      :max="body.max ?? null"
+      :unit="body.unit ?? null"
+    />
+
+    <!-- 纯文本 -->
+    <p v-else-if="block.kind === 'text'" class="view-text">{{ textContent }}</p>
+  </section>
+</template>
+
+<style scoped>
+.view-block {
+  margin-top: 10px;
+}
+.view-block-title {
+  margin: 0 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.view-kpi {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.view-kpi-item {
+  display: flex;
+  flex-direction: column;
+  min-width: 96px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.view-kpi-label {
+  color: var(--muted);
+  font-size: 11px;
+}
+.view-kpi-value {
+  font-size: 20px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.view-fields {
+  display: flex;
+  flex-direction: column;
+}
+.view-field-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 0;
+  border-bottom: 1px dashed var(--border);
+  font-size: 12.5px;
+}
+.view-field-row:last-child {
+  border-bottom: none;
+}
+.view-field-label {
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+.view-field-value {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  word-break: break-all;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+}
+.view-table-wrap {
+  overflow-x: auto;
+}
+.view-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+.view-table th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--muted);
+  padding: 4px 8px;
+  white-space: nowrap;
+}
+.view-table td {
+  padding: 5px 8px;
+  border-top: 1px solid var(--border);
+  white-space: nowrap;
+  vertical-align: top;
+}
+/* 百分比比数值更醒目：粗体 + 主色；数值降为次要小字。 */
+.cell-line {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+}
+.cell-percent {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--accent, #2563eb);
+  font-variant-numeric: tabular-nums;
+}
+.cell-value {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.cell-sub {
+  margin-top: 1px;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+.view-status {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #f3f4f6;
+}
+.view-status-label {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.view-status-value {
+  font-size: 15px;
+  font-weight: 600;
+}
+.view-text {
+  margin: 0;
+  font-size: 12.5px;
+  white-space: pre-wrap;
+}
+.view-empty {
+  color: var(--muted);
+  font-size: 12.5px;
+  padding: 6px 0;
+}
+/* 色调：与后端 tones 的取值对应 */
+.tone-warn {
+  color: #b45309;
+}
+.tone-danger {
+  color: #b91c1c;
+  font-weight: 600;
+}
+.tone-ok {
+  color: #15803d;
+}
+.tone-muted {
+  color: var(--muted);
+}
+/* 百分比自己带颜色，优先级要盖过默认主色。 */
+.tone-warn .cell-percent {
+  color: #b45309;
+}
+.tone-danger .cell-percent {
+  color: #b91c1c;
+}
+.tone-ok .cell-percent {
+  color: #15803d;
+}
+</style>

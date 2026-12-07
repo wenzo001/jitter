@@ -21,6 +21,7 @@ pub mod system;
 pub mod testbench;
 pub mod types;
 pub mod updater;
+pub mod view;
 pub mod window;
 
 pub use condition::{evaluate_condition, validate_condition, ConditionContext, ConditionError};

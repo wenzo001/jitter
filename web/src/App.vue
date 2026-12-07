@@ -32,6 +32,9 @@ import CalendarDialog from '@/components/dialogs/CalendarDialog.vue'
 import DatabaseDialog from '@/components/dialogs/DatabaseDialog.vue'
 import DiagnosticsDialog from '@/components/dialogs/DiagnosticsDialog.vue'
 import RuntimeLogsDialog from '@/components/dialogs/RuntimeLogsDialog.vue'
+import DataViewPanel from '@/components/view/DataViewPanel.vue'
+import TemplateManagerDialog from '@/components/view/TemplateManagerDialog.vue'
+import { useViewStore } from '@/stores/view'
 import ErrorBoundary from '@/components/common/ErrorBoundary.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 
@@ -41,6 +44,7 @@ const app = useAppStore()
 const diagnostics = useDiagnosticsStore()
 const tasks = useTasksStore()
 const logs = useLogsStore()
+const viewStore = useViewStore()
 
 const taskFormRef = ref<InstanceType<typeof TaskForm> | null>(null)
 const testRef = ref<InstanceType<typeof TestBenchDialog> | null>(null)
@@ -56,6 +60,8 @@ const calendarOpen = ref(false)
 const databaseOpen = ref(false)
 const diagnosticsOpen = ref(false)
 const runtimeLogsOpen = ref(false)
+/** 模板管理器（看板右上角「管理模板」打开）。 */
+const templatesOpen = ref(false)
 
 const formOpen = ref(false)
 /** 弹窗标题由「新建 / 复制 / 编辑」和任务名拼出来，随语言实时变化。 */
@@ -283,8 +289,33 @@ async function onReorder(ids: string[]) {
   }
 }
 
+/** 模板保存/另存为后：刷新看板与任务列表（模板的任务引用数会变）。 */
+function onTemplateApplied(_templateId: string) {
+  if (tasks.selectedId) void viewStore.load(tasks.selectedId, { silent: true })
+  void tasks.load()
+}
+
+/** 任务保存成功：列表刷新 +（如果改的是选中的展示任务）看板跟着刷新。 */
+async function onTaskSaved() {
+  await refreshAll()
+  const selected = tasks.selectedTask
+  if (selected && selected.view_enabled === 1) {
+    await viewStore.load(selected.id, { silent: true })
+  }
+}
+
 async function onRun(task: Task) {
+  // 数据展示任务：点「立即查询」直接跑，不弹二次确认；跑完由 executeTask 静默刷新看板。
+  if (task.view_enabled === 1) {
+    await executeTask(task)
+    return
+  }
   runTarget.value = task
+}
+
+async function runViewTask(taskId: string) {
+  const task = tasks.tasks.find((item) => item.id === taskId)
+  if (task) await executeTask(task)
 }
 
 function askStop(task: Task) {
@@ -302,6 +333,10 @@ async function doRun() {
   const task = runTarget.value
   if (!task) return
   runTarget.value = null
+  await executeTask(task)
+}
+
+async function executeTask(task: Task) {
   busyId.value = task.id
   try {
     const data = await runTask(task.id)
@@ -318,6 +353,11 @@ async function doRun() {
     app.setStatus(parts.join(' · '), Boolean(data.error))
     await tasks.load()
     await refreshLogs(true)
+    // 只有「当前选中的任务」才把看板 store 切过去：点别的卡片的「立即查询」不能把
+    // 右栏看板换成那个任务的数据。
+    if (task.view_enabled === 1 && task.id === tasks.selectedId) {
+      await viewStore.load(task.id, { silent: true })
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     const timedOut = message.includes(BACKEND_MARKERS.timeout)
@@ -597,6 +637,13 @@ onBeforeUnmount(() => {
             </section>
 
             <section class="column">
+              <DataViewPanel
+                v-if="tasks.selectedTask && tasks.selectedTask.view_enabled === 1"
+                :task-id="tasks.selectedId"
+                :task-name="tasks.selectedTask?.name"
+                @run="runViewTask"
+                @manage-templates="templatesOpen = true"
+              />
               <LogsPanel @cleanup="openCleanupForTask" />
             </section>
           </div>
@@ -614,7 +661,7 @@ onBeforeUnmount(() => {
       force-render
       @cancel="taskFormRef?.requestClose()"
     >
-      <TaskForm ref="taskFormRef" @saved="refreshAll" @close="closeFormPanel" />
+      <TaskForm ref="taskFormRef" @saved="onTaskSaved" @close="closeFormPanel" />
       <template #footer>
         <div class="task-form-footer">
           <span class="task-form-footer-hint">{{ taskFormRef?.footerHint }}</span>
@@ -646,6 +693,12 @@ onBeforeUnmount(() => {
     <RuntimeLogsDialog v-model:open="runtimeLogsOpen" />
     <DiagnosticsDialog v-model:open="diagnosticsOpen" @open-logs="runtimeLogsOpen = true" />
     <SettingsDialog v-model:open="settingsOpen" @cleanup="openCleanupAll" />
+    <TemplateManagerDialog
+      v-model:open="templatesOpen"
+      :task-id="tasks.selectedId"
+      :last-log-id="tasks.selectedTask?.last_run?.id ?? null"
+      @applied="onTemplateApplied"
+    />
     <TestBenchDialog v-model:open="globalTestOpen" ref="testRef" @apply="applyGlobalTest" />
 
     <ConfirmDialog

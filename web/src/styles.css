@@ -1249,3 +1249,50 @@ body {
     gap: 6px;
   }
 }
+
+/* 数据展示（看板）：任务表单里的「模板 + 管理模板」一行。 */
+.view-template-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 数据看板：按内容高度显示，不参与和执行记录平分右栏高度；
+   内容过多时面板内部滚动，最多占右栏 62%。 */
+.column > .panel.data-view-panel {
+  flex: 0 1 auto;
+  max-height: 62%;
+}
+
+/* 数据展示：任务表单里的模板 JSON 文本框 / 导入行 / 填写说明 */
+.view-json-input {
+  font-family: 'JetBrains Mono Variable', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.view-json-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.view-help {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #f8f9fb;
+  color: var(--muted);
+  font-size: 12px;
+}
+.view-help-title {
+  font-weight: 600;
+  color: var(--text, #24272e);
+  margin-bottom: 4px;
+}
+.view-help ul {
+  margin: 0;
+  padding-left: 18px;
+  line-height: 1.75;
+}

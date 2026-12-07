@@ -206,6 +206,17 @@ CREATE TABLE IF NOT EXISTS content_sets (
 );
 
 CREATE INDEX IF NOT EXISTS idx_blob_chunks_chunk ON blob_chunks(chunk_hash);
+
+-- 数据展示模板库：任务通过 view_template_id 引用，保存时另存一份快照。
+CREATE TABLE IF NOT EXISTS view_templates (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  description TEXT,
+  builtin     INTEGER NOT NULL DEFAULT 0,
+  template    TEXT NOT NULL,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
 "#;
 
 // ---------------------------------------------------------------------------
@@ -267,6 +278,13 @@ pub struct TaskRow {
     pub expect_status: Option<i64>,
     pub expect_body: Option<String>,
     pub expect_expr: Option<String>,
+    /// 数据展示：开启后任务卡显示指标徽标、右栏显示看板。
+    pub view_enabled: i64,
+    pub view_template_id: Option<String>,
+    /// 引用模板的快照（模板被删时兜底）。
+    pub view_template: Option<String>,
+    /// 任务卡上显示哪几个指标（JSON 数组）。
+    pub view_card_fields: Option<String>,
 }
 
 fn map_task(row: &Row<'_>) -> rusqlite::Result<TaskRow> {
@@ -321,6 +339,10 @@ fn map_task(row: &Row<'_>) -> rusqlite::Result<TaskRow> {
         expect_status: row.get("expect_status")?,
         expect_body: row.get("expect_body")?,
         expect_expr: row.get("expect_expr")?,
+        view_enabled: row.get("view_enabled")?,
+        view_template_id: row.get("view_template_id")?,
+        view_template: row.get("view_template")?,
+        view_card_fields: row.get("view_card_fields")?,
     })
 }
 
@@ -475,6 +497,13 @@ pub struct NewTaskInput {
     pub precheck_day_type: Option<String>,
     /// Jitter 启动后自动执行一次（单任务配置，默认关闭）。
     pub run_on_startup: bool,
+    /// 数据展示：开启后任务卡显示指标徽标、右栏显示看板。
+    pub view_enabled: bool,
+    pub view_template_id: Option<String>,
+    /// 引用模板的快照（服务端在保存时按 id 查出写入，客户端不直接传）。
+    pub view_template: Option<String>,
+    /// 任务卡上显示哪几个指标（对应模板 card.items 的 label）。
+    pub view_card_fields: Option<Vec<String>>,
 }
 
 /// 创建/更新任务共用的列值计算（guard 开关的判定逻辑与 TS 版一致）。
@@ -991,6 +1020,16 @@ fn migrate(conn: &Connection, legacy: bool) -> Result<(), DbError> {
     // compacted=1 表示旧正文列已经清空（内容只存在于内容寻址结构里）。
     ensure_column(conn, "logs", "content_set_id", "INTEGER")?;
     ensure_column(conn, "logs", "compacted", "INTEGER NOT NULL DEFAULT 0")?;
+    // 数据展示（看板）：默认关闭，旧任务行为不变。
+    ensure_column(
+        conn,
+        "tasks",
+        "view_enabled",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(conn, "tasks", "view_template_id", "TEXT")?;
+    ensure_column(conn, "tasks", "view_template", "TEXT")?;
+    ensure_column(conn, "tasks", "view_card_fields", "TEXT")?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_logs_content_state ON logs(content_state, id);
          CREATE INDEX IF NOT EXISTS idx_logs_notify_parent ON logs(kind, parent_log_id, executed_at DESC, id DESC);
@@ -1075,6 +1114,8 @@ pub fn init_db(path: Option<&str>) -> Result<(), DbError> {
         let tx = conn.transaction()?;
         tx.execute_batch(SCHEMA)?;
         migrate(&tx, legacy)?;
+        // 内置展示模板：只补缺，不覆盖用户改动（INSERT OR IGNORE）。
+        seed_builtin_templates(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
     }
@@ -1149,10 +1190,12 @@ pub fn create_task(input: &NewTaskInput, id: &str, now: i64) -> Result<TaskRow, 
               precheck_body, precheck_options, precheck_expect_status, precheck_expr,
               precheck_weekdays, precheck_time_start, precheck_time_end,
               precheck_require_ac, precheck_require_network, precheck_ip_pattern, precheck_day_type,
-              expect_status, expect_body, expect_expr, log_retention_days, run_on_startup
+              expect_status, expect_body, expect_expr, log_retention_days, run_on_startup,
+              view_enabled, view_template_id, view_template, view_card_fields
             ) VALUES (
               ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,
-              ?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,?50
+              ?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,?50,
+              ?51,?52,?53,?54
             )",
             params![
                 id,
@@ -1207,6 +1250,13 @@ pub fn create_task(input: &NewTaskInput, id: &str, now: i64) -> Result<TaskRow, 
                 input.expect_expr,
                 columns.log_retention_days,
                 if input.run_on_startup { 1 } else { 0 },
+                if input.view_enabled { 1 } else { 0 },
+                input.view_template_id.clone(),
+                input.view_template.clone(),
+                input
+                    .view_card_fields
+                    .as_ref()
+                    .map(|fields| serde_json::to_string(fields).unwrap_or_else(|_| "[]".into())),
             ],
         )?;
         Ok(())
@@ -1239,8 +1289,10 @@ pub fn update_task_config(
               precheck_require_ac = ?34, precheck_require_network = ?35,
               precheck_ip_pattern = ?36, precheck_day_type = ?37,
               expect_status = ?38, expect_body = ?39, expect_expr = ?40,
-              log_retention_days = ?41, run_on_startup = ?42, updated_at = ?43
-             WHERE id = ?44",
+              log_retention_days = ?41, run_on_startup = ?42,
+              view_enabled = ?43, view_template_id = ?44, view_template = ?45, view_card_fields = ?46,
+              updated_at = ?47
+             WHERE id = ?48",
             params![
                 input.name,
                 input.curl_command,
@@ -1286,6 +1338,13 @@ pub fn update_task_config(
                 input.expect_expr,
                 columns.log_retention_days,
                 if input.run_on_startup { 1 } else { 0 },
+                if input.view_enabled { 1 } else { 0 },
+                input.view_template_id.clone(),
+                input.view_template.clone(),
+                input
+                    .view_card_fields
+                    .as_ref()
+                    .map(|fields| serde_json::to_string(fields).unwrap_or_else(|_| "[]".into())),
                 now,
                 id,
             ],
@@ -2159,12 +2218,25 @@ fn select_failed_rows(
 
 /// 旧列内容与迁移后读回的内容是否逐字相等。
 fn content_matches_legacy(legacy: &LogContent, resolved: &ResolvedLogContent) -> bool {
-    legacy.request_url == resolved.request_url
-        && legacy.request_method == resolved.request_method
-        && legacy.request_headers == resolved.request_headers
-        && legacy.request_body == resolved.request_body
-        && legacy.response_headers == resolved.response_headers
-        && legacy.response_body == resolved.response_body
+    // 只比较「旧列里确实有内容」的字段。
+    //
+    // V2 写入模式下旧列本来就是空的（正文只存在内容寻址结构里），此时旧列没有
+    // 任何东西可保护；如果还要求 NULL == Some(...)，这一行会被判成「不一致」并标记
+    // content_state=2，之后正文就再也读不出来了。旧列有值的字段仍然逐字比较。
+    legacy_field_matches(&legacy.request_url, &resolved.request_url)
+        && legacy_field_matches(&legacy.request_method, &resolved.request_method)
+        && legacy_field_matches(&legacy.request_headers, &resolved.request_headers)
+        && legacy_field_matches(&legacy.request_body, &resolved.request_body)
+        && legacy_field_matches(&legacy.response_headers, &resolved.response_headers)
+        && legacy_field_matches(&legacy.response_body, &resolved.response_body)
+}
+
+fn legacy_field_matches(legacy: &Option<String>, resolved: &Option<String>) -> bool {
+    match legacy {
+        // 旧列没有内容：没什么可保护的，算一致。
+        None => true,
+        Some(value) => resolved.as_deref() == Some(value.as_str()),
+    }
 }
 
 /// 一条日志在内容寻址结构里的内容。
@@ -2194,6 +2266,27 @@ fn load_log_content_with(
     conn: &Connection,
     log_id: i64,
     deep: bool,
+) -> Result<ResolvedLogContent, DbError> {
+    load_log_content_inner(conn, log_id, deep, true)
+}
+
+/// 宽松读取：信任标记读不到时，再做一次深度校验（逐字节重算哈希）。
+///
+/// 这是给历史上被误标成 `content_state = 2` 的行兜底的：压缩校验曾把
+/// V2 模式（旧列为空）的行判成「不一致」，标记失败；它们的正文其实完好，
+/// 深度校验能证明这一点。校验不过就返回 None，由调用方回退旧列。
+fn load_log_content_resilient(conn: &Connection, log_id: i64) -> Option<ResolvedLogContent> {
+    if let Ok(content) = load_log_content_with(conn, log_id, false) {
+        return Some(content);
+    }
+    load_log_content_inner(conn, log_id, true, false).ok()
+}
+
+fn load_log_content_inner(
+    conn: &Connection,
+    log_id: i64,
+    deep: bool,
+    require_ready: bool,
 ) -> Result<ResolvedLogContent, DbError> {
     let refs = conn
         .query_row(
@@ -2248,7 +2341,7 @@ fn load_log_content_with(
     else {
         return Err(DbError(format!("日志 {log_id} 不存在")));
     };
-    if state != 1 {
+    if require_ready && state != 1 {
         return Err(DbError(format!("日志 {log_id} 内容尚未就绪")));
     }
     let Some(set_id) = set_id else {
@@ -2879,7 +2972,7 @@ pub fn get_log(id: i64) -> Result<Option<LogRow>, DbError> {
         let mut row = result?;
         drop(rows);
         drop(statement);
-        if let Ok(resolved) = load_log_content(conn, id) {
+        if let Some(resolved) = load_log_content_resilient(conn, id) {
             apply_resolved_content(&mut row, resolved);
         }
         Ok(Some(row))
@@ -2908,6 +3001,300 @@ fn apply_resolved_content(row: &mut LogRow, resolved: ResolvedLogContent) {
     if resolved.response_body.is_some() || row.response_body.is_none() {
         row.response_body = resolved.response_body;
     }
+}
+
+// ---------------------------------------------------------------------------
+// 数据展示：响应样本与模板
+// ---------------------------------------------------------------------------
+
+/// 一次成功执行的响应样本（正文可能不可用：内容迁移未回填 / 204 无正文）。
+#[derive(Debug, Clone, Default)]
+pub struct ViewSampleRow {
+    pub log_id: i64,
+    pub executed_at: i64,
+    pub status: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub body: Option<String>,
+    pub body_error: Option<String>,
+}
+
+impl ViewSampleRow {
+    pub fn into_sample(self) -> crate::view::Sample {
+        crate::view::Sample {
+            log_id: self.log_id,
+            executed_at: self.executed_at,
+            status: self.status,
+            duration_ms: self.duration_ms,
+            body: self.body,
+        }
+    }
+}
+
+/// 旧列兜底：内容寻址结构读不出来时再看一眼 `logs.response_body`。
+fn legacy_response_body(conn: &Connection, id: i64) -> Option<String> {
+    conn.query_row(
+        "SELECT response_body FROM logs WHERE id = ?1",
+        params![id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+}
+
+/// 最近 N 次**判定成功**执行的响应样本（新的在前）。
+///
+/// 正文优先走内容寻址结构；读不出来就回退旧列；两边都没有的那条**跳过**，
+/// 继续往更早找——否则升级后第一次打开看板会看到一片空白。
+pub fn success_log_samples(task_id: &str, limit: i64) -> Result<Vec<ViewSampleRow>, DbError> {
+    let limit = limit.clamp(1, 60);
+    with_db(|conn, _| {
+        let candidates: Vec<(i64, i64, Option<i64>, Option<i64>)> = {
+            let mut statement = conn.prepare(
+                "SELECT id, executed_at, response_status, duration_ms
+                   FROM logs
+                  WHERE task_id = ?1 AND kind = 'task' AND matched = 1 AND error IS NULL
+                  ORDER BY executed_at DESC, id DESC
+                  LIMIT ?2",
+            )?;
+            let rows = statement.query_map(params![task_id, limit * 3], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        let mut out = Vec::new();
+        for (log_id, executed_at, status, duration_ms) in candidates {
+            let mut body_error = None;
+            let mut body = match load_log_content_resilient(conn, log_id) {
+                Some(content) => content.response_body,
+                None => {
+                    body_error = Some(format!("日志 {log_id} 的正文暂不可用"));
+                    None
+                }
+            };
+            if body.is_none() {
+                body = legacy_response_body(conn, log_id);
+            }
+            if body.is_none() {
+                continue;
+            }
+            out.push(ViewSampleRow {
+                log_id,
+                executed_at,
+                status,
+                duration_ms,
+                body,
+                body_error,
+            });
+            if out.len() as i64 >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// 指定日志的样本（模板编辑器预览用；不限成功与否）。
+pub fn view_sample_for_log(log_id: i64) -> Result<Option<ViewSampleRow>, DbError> {
+    with_db(|conn, _| {
+        let meta = conn
+            .query_row(
+                "SELECT id, task_id, executed_at, response_status, duration_ms FROM logs WHERE id = ?1",
+                params![log_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, _task_id, executed_at, status, duration_ms)) = meta else {
+            return Ok(None);
+        };
+        let mut body_error = None;
+        let mut body = match load_log_content_resilient(conn, id) {
+            Some(content) => content.response_body,
+            None => {
+                body_error = Some(format!("日志 {id} 的正文暂不可用"));
+                None
+            }
+        };
+        if body.is_none() {
+            body = legacy_response_body(conn, id);
+        }
+        Ok(Some(ViewSampleRow {
+            log_id: id,
+            executed_at,
+            status,
+            duration_ms,
+            body,
+            body_error,
+        }))
+    })
+}
+
+/// 模板库里的一行。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ViewTemplateRow {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    /// 1 = 内置（只读，改它要「另存为」）。
+    pub builtin: i64,
+    pub template: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+fn map_view_template(row: &Row<'_>) -> rusqlite::Result<ViewTemplateRow> {
+    Ok(ViewTemplateRow {
+        id: row.get("id")?,
+        name: row.get("name")?,
+        description: row.get("description")?,
+        builtin: row.get("builtin")?,
+        template: row.get("template")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+pub fn list_view_templates() -> Result<Vec<ViewTemplateRow>, DbError> {
+    with_db(|conn, _| {
+        let mut statement = conn.prepare(
+            "SELECT * FROM view_templates ORDER BY builtin DESC, updated_at DESC, name ASC",
+        )?;
+        let rows = statement.query_map([], map_view_template)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })
+}
+
+pub fn get_view_template(id: &str) -> Result<Option<ViewTemplateRow>, DbError> {
+    with_db(|conn, _| {
+        let mut statement = conn.prepare("SELECT * FROM view_templates WHERE id = ?1")?;
+        let mut rows = statement.query_map(params![id], map_view_template)?;
+        Ok(rows.next().transpose()?)
+    })
+}
+
+pub fn upsert_view_template(row: &ViewTemplateRow) -> Result<(), DbError> {
+    with_db(|conn, _| {
+        conn.execute(
+            "INSERT INTO view_templates (id, name, description, builtin, template, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               description = excluded.description,
+               template = excluded.template,
+               updated_at = excluded.updated_at",
+            params![
+                row.id,
+                row.name,
+                row.description,
+                row.builtin,
+                row.template,
+                row.created_at,
+                row.updated_at,
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+/// 删模板：内置的不许删（返回 false）。
+pub fn delete_view_template(id: &str) -> Result<bool, DbError> {
+    with_db(|conn, _| {
+        let changed = conn.execute(
+            "DELETE FROM view_templates WHERE id = ?1 AND builtin = 0",
+            params![id],
+        )?;
+        Ok(changed > 0)
+    })
+}
+
+pub fn count_tasks_using_template(id: &str) -> Result<i64, DbError> {
+    with_db(|conn, _| {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE view_template_id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    })
+}
+
+/// 引用某模板的任务名（删模板前的二次确认要列出来）。
+pub fn task_names_using_template(id: &str) -> Result<Vec<String>, DbError> {
+    with_db(|conn, _| {
+        let mut statement =
+            conn.prepare("SELECT name FROM tasks WHERE view_template_id = ?1 ORDER BY sort_order ASC")?;
+        let rows = statement.query_map(params![id], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })
+}
+
+/// 内置模板的「内容版本」存在 settings 里。
+///
+/// 版本不一致时：先清掉旧的内置模板（`builtin = 1`），再写入当前这一组通用模板。
+/// 自建模板（builtin = 0）永远保留。
+const BUILTIN_TEMPLATE_REVISION_SETTING: &str = "viewBuiltinTemplateRevision";
+
+fn seed_builtin_templates(conn: &Connection) -> Result<usize, DbError> {
+    let stored = setting_int(conn, BUILTIN_TEMPLATE_REVISION_SETTING).unwrap_or(0);
+    if stored == crate::view::BUILTIN_TEMPLATE_REVISION {
+        return Ok(0);
+    }
+    let removed = conn.execute("DELETE FROM view_templates WHERE builtin = 1", [])?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut inserted = 0usize;
+    for (id, name, template) in crate::view::builtin_templates() {
+        inserted += conn.execute(
+            "INSERT INTO view_templates (id, name, description, builtin, template, created_at, updated_at)
+             VALUES (?1, ?2, NULL, 1, ?3, ?4, ?4)",
+            params![id, name, template, now],
+        )?;
+    }
+    set_setting_in(
+        conn,
+        BUILTIN_TEMPLATE_REVISION_SETTING,
+        &crate::view::BUILTIN_TEMPLATE_REVISION.to_string(),
+    )?;
+    if removed > 0 {
+        tracing::info!("内置展示模板已刷新：清理 {removed} 个旧项，写入 {inserted} 个");
+    }
+    Ok(inserted)
+}
+
+/// 对外暴露的 seed（测试与「恢复内置模板」用）。
+pub fn seed_builtin_view_templates() -> Result<usize, DbError> {
+    with_db(|conn, _| seed_builtin_templates(conn))
+}
+
+/// 「恢复内置模板」：把某条内置模板重置回代码里的版本。
+pub fn reset_builtin_view_template(id: &str) -> Result<bool, DbError> {
+    with_db(|conn, _| {
+        let Some((_, name, template)) = crate::view::builtin_templates()
+            .into_iter()
+            .find(|(builtin_id, _, _)| *builtin_id == id)
+        else {
+            return Ok(false);
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        let changed = conn.execute(
+            "UPDATE view_templates SET name = ?2, template = ?3, updated_at = ?4
+              WHERE id = ?1 AND builtin = 1",
+            params![id, name, template, now],
+        )?;
+        Ok(changed > 0)
+    })
 }
 
 /// 「加载更早」的键集分页游标。

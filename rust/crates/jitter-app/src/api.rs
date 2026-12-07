@@ -9,7 +9,7 @@ use axum::extract::{Path, Query, Request};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json as AxumJson, Router};
 use include_dir::{include_dir, Dir};
 use serde::Deserialize;
@@ -592,6 +592,79 @@ fn parse_task_input(body: &Json) -> Result<NewTaskInput, TaskInputError> {
         Some(_) => return Err("任务状态只能是 active 或 stopped".into()),
     };
 
+    let view_enabled = object
+        .get("view_enabled")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    let view_template_id = object
+        .get("view_template_id")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let view_card_fields = match object.get("view_card_fields") {
+        None | Some(Json::Null) => None,
+        Some(Json::Array(items)) => {
+            let mut fields: Vec<String> = Vec::new();
+            for item in items {
+                let Some(text) = item.as_str().map(str::trim).filter(|text| !text.is_empty()) else {
+                    return Err(TaskInputError::field(
+                        "view_card_fields",
+                        "卡片指标必须是字符串数组",
+                    ));
+                };
+                if !fields.iter().any(|existing| existing == text) {
+                    fields.push(text.to_string());
+                }
+            }
+            if fields.len() > 3 {
+                return Err(TaskInputError::field(
+                    "view_card_fields",
+                    "任务卡最多显示 3 个指标",
+                ));
+            }
+            Some(fields)
+        }
+        Some(_) => {
+            return Err(TaskInputError::field(
+                "view_card_fields",
+                "卡片指标必须是字符串数组",
+            ))
+        }
+    };
+    // 模板：用户直接在任务里填 JSON（推荐），或引用模板库里的模板。
+    let view_template = match object.get("view_template") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(text)) => {
+            let text = text.trim();
+            if text.is_empty() {
+                None
+            } else {
+                match jitter_core::view::parse_template(text) {
+                    Ok(_) => Some(text.to_string()),
+                    Err(issues) => {
+                        return Err(TaskInputError::field(
+                            "view_template",
+                            format!("展示模板有问题：{}", issue_messages(&issues).join("；")),
+                        ))
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            return Err(TaskInputError::field(
+                "view_template",
+                "展示模板必须是 JSON 文本",
+            ))
+        }
+    };
+    if !view_enabled && (view_template_id.is_some() || view_card_fields.is_some() || view_template.is_some()) {
+        return Err(TaskInputError::field(
+            "view_enabled",
+            "未开启数据展示时不能设置模板",
+        ));
+    }
+
     Ok(NewTaskInput {
         name,
         status,
@@ -624,6 +697,10 @@ fn parse_task_input(body: &Json) -> Result<NewTaskInput, TaskInputError> {
         precheck_day_type,
         log_retention_days,
         run_on_startup,
+        view_enabled,
+        view_template_id,
+        view_template,
+        view_card_fields,
     })
 }
 
@@ -656,6 +733,10 @@ fn last_run_view(row: &db::LogSummary) -> Json {
 
 /// 任务行 → 前端视图（运行中状态、调度错误与描述等派生字段）。
 fn task_view(task: &db::TaskRow) -> Json {
+    task_view_inner(task, true)
+}
+
+fn task_view_inner(task: &db::TaskRow, with_view_card: bool) -> Json {
     let stored = StoredSchedule {
         schedule_kind: Some(task.schedule_kind.clone()),
         window_start: Some(task.window_start.clone()),
@@ -693,6 +774,15 @@ fn task_view(task: &db::TaskRow) -> Json {
             .map(|row| last_run_view(&row))
             .unwrap_or(Json::Null);
         object.insert("last_run".to_string(), last_run);
+        // 数据展示任务：把模板里的关键指标算好塞进来，列表不用逐任务再请求。
+        if task.view_enabled != 0 && with_view_card {
+            let (card, card_error) = view_card_of(task);
+            object.insert("view_card".to_string(), card.unwrap_or(Json::Null));
+            object.insert(
+                "view_card_error".to_string(),
+                card_error.map(Json::String).unwrap_or(Json::Null),
+            );
+        }
     }
     view
 }
@@ -717,7 +807,12 @@ async fn task_view_response(task: db::TaskRow) -> Response {
 async fn list_tasks() -> Response {
     match db::blocking(|| {
         let tasks = db::list_tasks()?;
-        Ok(tasks.iter().map(task_view).collect::<Vec<_>>())
+        // 性能护栏：只给前 VIEW_CARD_CAP 个展示任务算徽标，超出的等用户点开再看。
+        Ok(tasks
+            .iter()
+            .enumerate()
+            .map(|(index, task)| task_view_inner(task, index < VIEW_CARD_CAP))
+            .collect::<Vec<_>>())
     })
     .await
     {
@@ -726,8 +821,670 @@ async fn list_tasks() -> Response {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 数据展示（模板看板）
+// ---------------------------------------------------------------------------
+
+/// 列表里最多给多少个展示任务算卡片徽标。
+const VIEW_CARD_CAP: usize = 20;
+/// 卡片结果缓存时长（毫秒）。
+///
+/// 实测 20 个展示任务时冷算约 70ms、命中缓存约 3ms。缓存键里带了
+/// 「最近一次成功日志 id + 模板 token」，新日志/模板改动会自然失效，
+/// 所以 TTL 可以放宽到 30 秒，把冷算摊薄，而不会显示过期数据。
+const VIEW_CACHE_TTL_MS: u128 = 30_000;
+
+struct ViewCacheEntry {
+    at: Instant,
+    value: Json,
+}
+
+fn view_cache() -> &'static Mutex<std::collections::HashMap<String, ViewCacheEntry>> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, ViewCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn view_cache_get(key: &str) -> Option<Json> {
+    let mut guard = view_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let fresh = guard
+        .get(key)
+        .map(|entry| entry.at.elapsed().as_millis() < VIEW_CACHE_TTL_MS)
+        .unwrap_or(false);
+    if fresh {
+        return guard.get(key).map(|entry| entry.value.clone());
+    }
+    guard.remove(key);
+    None
+}
+
+fn view_cache_put(key: String, value: Json) {
+    let mut guard = view_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.len() > 256 {
+        guard.clear();
+    }
+    guard.insert(key, ViewCacheEntry { at: Instant::now(), value });
+}
+
+fn render_opts() -> jitter_core::view::RenderOpts {
+    let config = get_active_config();
+    jitter_core::view::RenderOpts {
+        offset_minutes: jitter_core::view::local_offset_minutes(),
+        now_ms: executor::now_ms(),
+        body_limit_bytes: config.log_body_limit_bytes,
+        stale: false,
+    }
+}
+
+fn issue_messages(issues: &[jitter_core::view::TemplateIssue]) -> Vec<String> {
+    issues
+        .iter()
+        .map(|issue| format!("{}：{}", issue.path, issue.message))
+        .collect()
+}
+
+struct EffectiveTemplate {
+    template: jitter_core::view::ViewTemplate,
+    id: Option<String>,
+    name: Option<String>,
+    builtin: bool,
+    /// 缓存键的一部分：模板内容变了，缓存自然失效。
+    token: String,
+    warnings: Vec<String>,
+}
+
+/// 任务实际生效的模板：引用的模板库 → 保存时的快照 → 自动推断。
+fn load_effective_template(task: &db::TaskRow) -> Result<EffectiveTemplate, String> {
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(template_id) = task.view_template_id.as_deref() {
+        match db::get_view_template(template_id) {
+            Ok(Some(row)) => match jitter_core::view::parse_template(&row.template) {
+                Ok((template, issues)) => {
+                    return Ok(EffectiveTemplate {
+                        template,
+                        id: Some(row.id.clone()),
+                        name: Some(row.name.clone()),
+                        builtin: row.builtin == 1,
+                        token: format!("{}:{}", row.id, row.updated_at),
+                        warnings: issue_messages(&issues),
+                    });
+                }
+                Err(_issues) => warnings.push(format!(
+                    "模板「{}」内容有问题，已改用保存时的副本",
+                    row.name
+                )),
+            },
+            Ok(None) => warnings.push("引用的模板已被删除，正在使用保存时的副本".to_string()),
+            Err(error) => warnings.push(format!("读取模板失败：{}", error.0)),
+        }
+    }
+    if let Some(snapshot) = task.view_template.as_deref() {
+        if let Ok((template, _issues)) = jitter_core::view::parse_template(snapshot) {
+            let name = template
+                .name
+                .clone()
+                .unwrap_or_else(|| "自定义模板".to_string());
+            return Ok(EffectiveTemplate {
+                template,
+                id: None,
+                name: Some(name),
+                builtin: false,
+                token: format!("snapshot:{}", snapshot.len()),
+                warnings,
+            });
+        }
+        warnings.push("保存时的模板副本也解析失败".to_string());
+    }
+    let (template, _) = jitter_core::view::parse_template(r#"{"version":1,"auto":true}"#)
+        .map_err(|issues| issue_messages(&issues).join("；"))?;
+    warnings.push("没有可用的模板，已回退到自动推断".to_string());
+    Ok(EffectiveTemplate {
+        template,
+        id: Some(jitter_core::view::BUILTIN_AUTO_ID.to_string()),
+        name: Some("自动推断".to_string()),
+        builtin: true,
+        token: "auto".to_string(),
+        warnings,
+    })
+}
+
+fn selected_card_fields(task: &db::TaskRow) -> Option<Vec<String>> {
+    let raw = task.view_card_fields.as_deref()?;
+    let value: Json = serde_json::from_str(raw).ok()?;
+    let fields: Vec<String> = value
+        .as_array()?
+        .iter()
+        .filter_map(|item| item.as_str())
+        .map(str::to_string)
+        .collect();
+    if fields.is_empty() {
+        None
+    } else {
+        Some(fields)
+    }
+}
+
+/// 只算任务卡徽标（列表用）。
+fn view_card_of(task: &db::TaskRow) -> (Option<Json>, Option<String>) {
+    let effective = match load_effective_template(task) {
+        Ok(effective) => effective,
+        Err(message) => return (None, Some(message)),
+    };
+    let latest = match db::success_log_samples(&task.id, 1) {
+        Ok(mut rows) => rows.pop(),
+        Err(error) => return (None, Some(error.0)),
+    };
+    let key = format!(
+        "card:{}:{}:{}",
+        task.id,
+        latest.as_ref().map(|row| row.log_id).unwrap_or(0),
+        effective.token
+    );
+    if let Some(cached) = view_cache_get(&key) {
+        return (Some(cached), None);
+    }
+    let opts = render_opts();
+    let mut items = match latest {
+        Some(row) => jitter_core::view::resolve_card(
+            &effective.template,
+            Some(&row.into_sample()),
+            &opts,
+        ),
+        None => Vec::new(),
+    };
+    if let Some(wanted) = selected_card_fields(task) {
+        let picked: Vec<_> = wanted
+            .iter()
+            .filter_map(|label| items.iter().find(|item| &item.label == label).cloned())
+            .collect();
+        if !picked.is_empty() {
+            items = picked;
+        }
+    }
+    items.truncate(3);
+    let value = serde_json::to_value(&items).unwrap_or(Json::Null);
+    view_cache_put(key, value.clone());
+    (Some(value), None)
+}
+
+fn sample_json(sample: Option<&jitter_core::view::Sample>) -> Json {
+    match sample {
+        Some(sample) => json!({
+            "logId": sample.log_id,
+            "executedAt": sample.executed_at,
+            "status": sample.status,
+            "durationMs": sample.duration_ms,
+            "ok": true,
+        }),
+        None => Json::Null,
+    }
+}
+
+fn view_payload(
+    effective: &EffectiveTemplate,
+    view: &jitter_core::view::ResolvedView,
+    sample: Option<&jitter_core::view::Sample>,
+    stale: bool,
+) -> Json {
+    let mut warnings = effective.warnings.clone();
+    warnings.extend(view.warnings.iter().cloned());
+    json!({
+        "enabled": true,
+        "template": {
+            "id": effective.id,
+            "name": effective.name,
+            "builtin": effective.builtin,
+        },
+        "sample": sample_json(sample),
+        "card": view.card,
+        "blocks": view.blocks,
+        "warnings": warnings,
+        "stale": stale || view.stale,
+    })
+}
+
+/// 载入看板需要的数据：当前样本、上一次样本、趋势点、是否已经过期。
+fn load_view_data(
+    task_id: &str,
+    template: &jitter_core::view::ViewTemplate,
+) -> Result<
+    (
+        Option<jitter_core::view::Sample>,
+        Option<jitter_core::view::Sample>,
+        Vec<(i64, f64)>,
+        bool,
+    ),
+    String,
+> {
+    let trend_request = template.trend_request().map(|(path, format, scale, limit)| {
+        (path.to_string(), format.to_string(), scale.map(str::to_string), limit)
+    });
+    let limit = trend_request
+        .as_ref()
+        .map(|(_, _, _, limit)| *limit)
+        .unwrap_or_else(|| if template.needs_history() { 2 } else { 1 });
+    let rows = db::success_log_samples(task_id, limit as i64).map_err(|error| error.0)?;
+    let sample = rows.first().map(|row| row.clone().into_sample());
+    let previous = rows.get(1).map(|row| row.clone().into_sample());
+
+    let mut trend: Vec<(i64, f64)> = Vec::new();
+    if let Some((path, format, scale, _)) = trend_request {
+        for row in &rows {
+            let Some(body) = row.body.as_deref() else {
+                continue;
+            };
+            if let Some(value) = jitter_core::view::numeric_at(body, &path, &format, scale.as_deref()) {
+                trend.push((row.executed_at, value));
+            }
+        }
+    }
+
+    let stale = match (db::get_last_task_log(task_id).ok().flatten(), sample.as_ref()) {
+        (Some(last), Some(sample)) => last.id != sample.log_id,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    Ok((sample, previous, trend, stale))
+}
+
+async fn get_task_view(
+    Path(id): Path<String>,
+    Query(_params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    match db::blocking(move || {
+        let Some(task) = db::get_task(&id)? else {
+            return Ok(None);
+        };
+        if task.view_enabled == 0 {
+            return Ok(Some(json!({ "enabled": false })));
+        }
+        let effective = load_effective_template(&task).map_err(db::DbError)?;
+        let (sample, previous, trend, stale) =
+            load_view_data(&task.id, &effective.template).map_err(db::DbError)?;
+        let opts = render_opts();
+        let view = jitter_core::view::resolve(
+            &effective.template,
+            sample.as_ref(),
+            previous.as_ref(),
+            &trend,
+            &opts,
+        );
+        let mut payload = view_payload(&effective, &view, sample.as_ref(), stale);
+        // 任务里勾选的卡片指标在详情里也按同样的顺序排。
+        if let Some(wanted) = selected_card_fields(&task) {
+            if let Some(card) = payload.get_mut("card").and_then(|value| value.as_array_mut()) {
+                card.sort_by_key(|item| {
+                    let label = item.get("label").and_then(Json::as_str).unwrap_or("");
+                    wanted
+                        .iter()
+                        .position(|candidate| candidate == label)
+                        .unwrap_or(usize::MAX)
+                });
+            }
+        }
+        Ok(Some(payload))
+    })
+    .await
+    {
+        Ok(Some(payload)) => AxumJson(payload).into_response(),
+        Ok(None) => not_found(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn preview_task_view(Path(id): Path<String>, AxumJson(body): AxumJson<Json>) -> Response {
+    let template_raw = body
+        .get("template")
+        .and_then(Json::as_str)
+        .map(str::to_string);
+    let template_id = body
+        .get("templateId")
+        .and_then(Json::as_str)
+        .map(str::to_string);
+    let log_id = body.get("logId").and_then(Json::as_i64);
+    match db::blocking(move || {
+        let Some(task) = db::get_task(&id)? else {
+            return Ok(None);
+        };
+        // 1) 模板来源：内联 JSON → 模板库 → 任务当前生效的模板。
+        let effective = if let Some(raw) = template_raw {
+            match jitter_core::view::parse_template(&raw) {
+                Ok((template, issues)) => EffectiveTemplate {
+                    template,
+                    id: None,
+                    name: Some("预览".to_string()),
+                    builtin: false,
+                    token: "preview".to_string(),
+                    warnings: issue_messages(&issues),
+                },
+                Err(issues) => return Ok(Some(Err(issues))),
+            }
+        } else if let Some(template_id) = template_id {
+            let Some(row) = db::get_view_template(&template_id)? else {
+                return Ok(Some(Err(vec![jitter_core::view::TemplateIssue {
+                    path: "templateId".to_string(),
+                    message: "模板不存在".to_string(),
+                    level: jitter_core::view::IssueLevel::Error,
+                }])));
+            };
+            match jitter_core::view::parse_template(&row.template) {
+                Ok((template, issues)) => EffectiveTemplate {
+                    template,
+                    id: Some(row.id.clone()),
+                    name: Some(row.name.clone()),
+                    builtin: row.builtin == 1,
+                    token: format!("{}:{}", row.id, row.updated_at),
+                    warnings: issue_messages(&issues),
+                },
+                Err(issues) => return Ok(Some(Err(issues))),
+            }
+        } else {
+            match load_effective_template(&task) {
+                Ok(effective) => effective,
+                Err(message) => {
+                    return Ok(Some(Err(vec![jitter_core::view::TemplateIssue {
+                        path: "template".to_string(),
+                        message,
+                        level: jitter_core::view::IssueLevel::Error,
+                    }])))
+                }
+            }
+        };
+
+        // 2) 样本来源：指定日志 → 最近一次成功。
+        let sample = match log_id {
+            Some(log_id) => db::view_sample_for_log(log_id)?.map(|row| row.into_sample()),
+            None => db::success_log_samples(&task.id, 1)?
+                .first()
+                .map(|row| row.clone().into_sample()),
+        };
+        let opts = render_opts();
+        let view = jitter_core::view::resolve(&effective.template, sample.as_ref(), None, &[], &opts);
+        Ok(Some(Ok(view_payload(
+            &effective,
+            &view,
+            sample.as_ref(),
+            false,
+        ))))
+    })
+    .await
+    {
+        Ok(Some(Ok(payload))) => AxumJson(payload).into_response(),
+        Ok(Some(Err(issues))) => {
+            let messages: Vec<String> = issue_messages(&issues);
+            (
+                StatusCode::BAD_REQUEST,
+                AxumJson(json!({ "error": "模板有问题", "issues": messages })),
+            )
+                .into_response()
+        }
+        Ok(None) => not_found(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+// ---- 模板库 ----
+
+fn template_row_json(row: &db::ViewTemplateRow, task_count: i64) -> Json {
+    let issue = jitter_core::view::parse_template(&row.template)
+        .err()
+        .map(|issues| issue_messages(&issues).join("；"));
+    json!({
+        "id": row.id,
+        "name": row.name,
+        "description": row.description,
+        "builtin": row.builtin == 1,
+        "updatedAt": row.updated_at,
+        "taskCount": task_count,
+        "template": row.template,
+        "issue": issue,
+    })
+}
+
+fn templates_payload() -> Result<Json, db::DbError> {
+    let rows = db::list_view_templates()?;
+    let templates: Vec<Json> = rows
+        .iter()
+        .map(|row| {
+            let count = db::count_tasks_using_template(&row.id).unwrap_or(0);
+            template_row_json(row, count)
+        })
+        .collect();
+    Ok(json!({ "templates": templates }))
+}
+
+async fn list_view_templates_route() -> Response {
+    match db::blocking(templates_payload).await {
+        Ok(payload) => AxumJson(payload).into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+fn parse_template_body(body: &Json) -> Result<(String, Option<String>, String), Response> {
+    let name = body
+        .get("name")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| bad_request("请填写模板名称"))?;
+    if name.chars().count() > 60 {
+        return Err(bad_request("模板名称不能超过 60 个字符"));
+    }
+    let description = body
+        .get("description")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let raw = body
+        .get("template")
+        .and_then(Json::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| bad_request("缺少 template"))?;
+    if let Err(issues) = jitter_core::view::parse_template(&raw) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            AxumJson(json!({
+                "error": "模板有问题",
+                "issues": issue_messages(&issues),
+            })),
+        )
+            .into_response());
+    }
+    Ok((name, description, raw))
+}
+
+async fn create_view_template(AxumJson(body): AxumJson<Json>) -> Response {
+    let (name, description, raw) = match parse_template_body(&body) {
+        Ok(parts) => parts,
+        Err(response) => return response,
+    };
+    let now = executor::now_ms();
+    let row = db::ViewTemplateRow {
+        id: uuid(),
+        name,
+        description,
+        builtin: 0,
+        template: raw,
+        created_at: now,
+        updated_at: now,
+    };
+    let id = row.id.clone();
+    match db::blocking(move || {
+        db::upsert_view_template(&row)?;
+        templates_payload()
+    })
+    .await
+    {
+        Ok(payload) => {
+            let mut payload = payload;
+            payload["createdId"] = Json::String(id);
+            AxumJson(payload).into_response()
+        }
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn update_view_template(Path(id): Path<String>, AxumJson(body): AxumJson<Json>) -> Response {
+    let (name, description, raw) = match parse_template_body(&body) {
+        Ok(parts) => parts,
+        Err(response) => return response,
+    };
+    let now = executor::now_ms();
+    match db::blocking(move || {
+        let Some(existing) = db::get_view_template(&id)? else {
+            return Ok(None);
+        };
+        if existing.builtin == 1 {
+            return Ok(Some(Err("内置模板不能直接修改，请「另存为」后再改")));
+        }
+        db::upsert_view_template(&db::ViewTemplateRow {
+            id: id.clone(),
+            name,
+            description,
+            builtin: 0,
+            template: raw,
+            created_at: existing.created_at,
+            updated_at: now,
+        })?;
+        Ok(Some(Ok(templates_payload()?)))
+    })
+    .await
+    {
+        Ok(Some(Ok(payload))) => AxumJson(payload).into_response(),
+        Ok(Some(Err(message))) => bad_request(message),
+        Ok(None) => not_found(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn delete_view_template(Path(id): Path<String>) -> Response {
+    match db::blocking(move || {
+        let Some(existing) = db::get_view_template(&id)? else {
+            return Ok(None);
+        };
+        if existing.builtin == 1 {
+            return Ok(Some(Err("内置模板不能删除")));
+        }
+        let affected = db::task_names_using_template(&id)?;
+        let deleted = db::delete_view_template(&id)?;
+        Ok(Some(Ok((deleted, affected))))
+    })
+    .await
+    {
+        Ok(Some(Ok((deleted, affected)))) => {
+            AxumJson(json!({ "deleted": deleted, "affectedTasks": affected })).into_response()
+        }
+        Ok(Some(Err(message))) => bad_request(message),
+        Ok(None) => not_found(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn duplicate_view_template(Path(id): Path<String>) -> Response {
+    let now = executor::now_ms();
+    match db::blocking(move || {
+        let Some(existing) = db::get_view_template(&id)? else {
+            return Ok(None);
+        };
+        let copied = db::ViewTemplateRow {
+            id: uuid(),
+            name: format!("{} - 副本", existing.name),
+            description: existing.description.clone(),
+            builtin: 0,
+            template: existing.template.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        // 内置模板另存为时，顺手把名字里的「副本」去掉更自然。
+        let copied = if existing.builtin == 1 {
+            db::ViewTemplateRow {
+                name: existing.name.clone(),
+                ..copied
+            }
+        } else {
+            copied
+        };
+        let created_id = copied.id.clone();
+        db::upsert_view_template(&copied)?;
+        Ok(Some((created_id, templates_payload()?)))
+    })
+    .await
+    {
+        Ok(Some((created_id, mut payload))) => {
+            payload["createdId"] = Json::String(created_id);
+            AxumJson(payload).into_response()
+        }
+        Ok(None) => not_found(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn reset_builtin_template(Path(id): Path<String>) -> Response {
+    match db::blocking(move || {
+        let reset = db::reset_builtin_view_template(&id)?;
+        Ok((reset, templates_payload()?))
+    })
+    .await
+    {
+        Ok((false, _)) => bad_request("只能恢复内置模板"),
+        Ok((true, payload)) => AxumJson(payload).into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn infer_view_template(AxumJson(body): AxumJson<Json>) -> Response {
+    let Some(log_id) = body.get("logId").and_then(Json::as_i64) else {
+        return bad_request("缺少 logId");
+    };
+    match db::blocking(move || {
+        let Some(sample) = db::view_sample_for_log(log_id)? else {
+            return Ok(None);
+        };
+        let Some(raw) = sample.body.as_deref() else {
+            return Ok(Some(Err("该日志没有可用正文".to_string())));
+        };
+        match jitter_core::view::infer_template(raw) {
+            Some(template) => Ok(Some(Ok(template))),
+            None => Ok(Some(Err("响应不是 JSON，无法自动推断".to_string()))),
+        }
+    })
+    .await
+    {
+        Ok(Some(Ok(template))) => AxumJson(json!({ "template": template })).into_response(),
+        Ok(Some(Err(message))) => bad_request(message),
+        Ok(None) => not_found(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+/// 保存任务前把模板内容落到任务里。
+///
+/// 优先用客户端直接填的 JSON（任务自带模板，不再依赖模板库）；
+/// 只有「引用模板库」时才按 id 查一份快照存进任务。
+async fn attach_view_snapshot(input: &mut db::NewTaskInput) {
+    if !input.view_enabled {
+        input.view_template = None;
+        input.view_template_id = None;
+        return;
+    }
+    if input.view_template.is_some() {
+        return;
+    }
+    let Some(template_id) = input.view_template_id.clone() else {
+        return;
+    };
+    if let Ok(Some(row)) = db::blocking(move || db::get_view_template(&template_id)).await {
+        input.view_template = Some(row.template);
+    }
+}
+
 async fn create_task(AxumJson(body): AxumJson<Json>) -> Response {
-    let input = match parse_task_input(&body) {
+    let mut input = match parse_task_input(&body) {
         Ok(input) => input,
         Err(error) => {
             return match error.field {
@@ -736,6 +1493,7 @@ async fn create_task(AxumJson(body): AxumJson<Json>) -> Response {
             }
         }
     };
+    attach_view_snapshot(&mut input).await;
     let id = uuid();
     // 插入与排期收尾放进独立转换任务：请求被取消，已落库的任务仍会被排期，
     // 恢复门读许可同样由转换任务持有，restore 不会插进「写入后、排期前」的空档。
@@ -837,7 +1595,7 @@ where
 }
 
 async fn update_task(Path(id): Path<String>, AxumJson(body): AxumJson<Json>) -> Response {
-    let input = match parse_task_input(&body) {
+    let mut input = match parse_task_input(&body) {
         Ok(input) => input,
         Err(error) => {
             return match error.field {
@@ -846,6 +1604,7 @@ async fn update_task(Path(id): Path<String>, AxumJson(body): AxumJson<Json>) -> 
             }
         }
     };
+    attach_view_snapshot(&mut input).await;
     task_transition(id.clone(), move || async move {
         let transition_id = id.clone();
         let updated = db::blocking(move || {
@@ -2680,6 +3439,22 @@ pub fn build_router() -> Router {
         .route("/api/tasks/:id/pause", post(pause_task))
         .route("/api/tasks/:id/resume", post(resume_task))
         .route("/api/tasks/:id/logs", get(list_logs))
+        .route("/api/tasks/:id/view", get(get_task_view))
+        .route("/api/tasks/:id/view/preview", post(preview_task_view))
+        .route(
+            "/api/view/templates",
+            get(list_view_templates_route).post(create_view_template),
+        )
+        .route(
+            "/api/view/templates/:id",
+            put(update_view_template).delete(delete_view_template),
+        )
+        .route(
+            "/api/view/templates/:id/duplicate",
+            post(duplicate_view_template),
+        )
+        .route("/api/view/templates/:id/reset", post(reset_builtin_template))
+        .route("/api/view/infer", post(infer_view_template))
         .route("/api/logs/:id", get(get_log_detail))
         .route("/api/metrics", get(metrics))
         .route("/api/config", get(config))

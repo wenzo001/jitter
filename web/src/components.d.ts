@@ -52,6 +52,7 @@ declare module 'vue' {
     ConditionFields: typeof import('./components/task/ConditionFields.vue')['default']
     ConfirmDialog: typeof import('./components/common/ConfirmDialog.vue')['default']
     DatabaseDialog: typeof import('./components/dialogs/DatabaseDialog.vue')['default']
+    DataViewPanel: typeof import('./components/view/DataViewPanel.vue')['default']
     DeleteTaskDialog: typeof import('./components/dialogs/DeleteTaskDialog.vue')['default']
     DiagnosticsDialog: typeof import('./components/dialogs/DiagnosticsDialog.vue')['default']
     ErrorBoundary: typeof import('./components/common/ErrorBoundary.vue')['default']
@@ -65,7 +66,11 @@ declare module 'vue' {
     TaskCard: typeof import('./components/task/TaskCard.vue')['default']
     TaskForm: typeof import('./components/task/TaskForm.vue')['default']
     TaskList: typeof import('./components/task/TaskList.vue')['default']
+    TemplateManagerDialog: typeof import('./components/view/TemplateManagerDialog.vue')['default']
     TestBenchDialog: typeof import('./components/dialogs/TestBenchDialog.vue')['default']
     TopClock: typeof import('./components/common/TopClock.vue')['default']
+    ViewBadges: typeof import('./components/view/ViewBadges.vue')['default']
+    ViewBlock: typeof import('./components/view/ViewBlock.vue')['default']
+    ViewSpark: typeof import('./components/view/ViewSpark.vue')['default']
   }
 }

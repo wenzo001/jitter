@@ -1391,3 +1391,99 @@ fn time_get_logs(count: usize) -> f64 {
     let per_call = start.elapsed().as_secs_f64() * 1000.0 / ids.len() as f64;
     per_call * count as f64
 }
+
+// ---------------------------------------------------------------------------
+// 11. 回归：V2 模式（旧列为空）的行不能被压缩校验误判成失败
+// ---------------------------------------------------------------------------
+
+/// V2 写入模式下旧列本来就是 NULL。压缩前的「新旧一致」校验如果要求
+/// `NULL == Some(...)`，会把每一行都判成不一致并标记 content_state=2，
+/// 之后正文就再也读不出来了（详情空白、看板无数据）。
+#[test]
+fn v2_rows_are_not_marked_failed_by_compaction() {
+    let _guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = temp_dir();
+    let path = format!("{dir}/v2-compact.db");
+    init_db(Some(&path)).expect("init");
+    content_dual_write_enable(true).expect("enable dual write");
+    create_task(&task_input("v2c"), "t1", 1000).expect("create");
+    insert_log(&log_input("t1", 100, "old-row")).expect("legacy row");
+    content_backfill_once().expect("backfill");
+    assert!(content_reconcile(Some(10)).expect("reconcile").ready);
+    content_reads_enable(true).expect("switch reads");
+    content_write_mode_set(ContentWriteMode::V2).expect("switch mode");
+
+    let id = insert_log(&log_input("t1", 200, "v2-row")).expect("v2 row");
+    let batch = content_compact_batch(Some(50)).expect("compact");
+    assert_eq!(batch.compacted, 2, "两行都应该被正常压缩：{batch:?}");
+    assert_eq!(batch.skipped, 0, "V2 行不该被判成不一致：{batch:?}");
+
+    let (state, compacted): (i64, i64) = with_connection(|conn| {
+        Ok(conn.query_row(
+            "SELECT content_state, compacted FROM logs WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    })
+    .expect("read row");
+    assert_eq!(state, 1, "V2 行必须保持「可解析」");
+    assert_eq!(compacted, 1, "旧列本来就是空的，压缩应直接推进");
+
+    let detail = get_log(id).expect("detail").expect("exists");
+    assert_eq!(
+        detail.response_body.as_deref(),
+        Some("v2-row"),
+        "压缩后详情正文必须还能读出来"
+    );
+
+    cleanup(&path);
+    close_db();
+}
+
+/// 已经被误标成 content_state=2 的历史行：正文其实完好，读取要能兜底恢复。
+#[test]
+fn rows_falsely_marked_failed_are_still_readable() {
+    let _guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = temp_dir();
+    let path = format!("{dir}/v2-recover.db");
+    init_db(Some(&path)).expect("init");
+    content_dual_write_enable(true).expect("enable dual write");
+    create_task(&task_input("v2r"), "t1", 1000).expect("create");
+    content_backfill_once().expect("backfill");
+    assert!(content_reconcile(Some(10)).expect("reconcile").ready);
+    content_reads_enable(true).expect("switch reads");
+    content_write_mode_set(ContentWriteMode::V2).expect("switch mode");
+
+    let mut input = log_input("t1", 200, "recover-me");
+    input.matched = Some(1);
+    input.response_status = Some(200);
+    let id = insert_log(&input).expect("v2 row");
+
+    // 复现历史误标：正文引用完好，只是状态被写成失败。
+    with_connection(|conn| {
+        conn.execute(
+            "UPDATE logs SET content_state = 2, content_error = '历史误标' WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    })
+    .expect("mark failed");
+
+    let detail = get_log(id).expect("detail").expect("exists");
+    assert_eq!(
+        detail.response_body.as_deref(),
+        Some("recover-me"),
+        "被误标的行也要能读回正文"
+    );
+
+    let samples = success_log_samples("t1", 5).expect("samples");
+    assert_eq!(samples.len(), 1, "看板取样本时不能漏掉这类行");
+    assert_eq!(samples[0].body.as_deref(), Some("recover-me"));
+
+    cleanup(&path);
+    close_db();
+}

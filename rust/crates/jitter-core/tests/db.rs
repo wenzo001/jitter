@@ -1506,3 +1506,204 @@ fn copied_tasks_can_be_created_stopped() {
     cleanup(&path);
     close_db();
 }
+
+// ---------------------------------------------------------------------------
+// 数据展示（看板）：任务字段、响应样本、模板库
+// ---------------------------------------------------------------------------
+
+#[test]
+fn view_fields_round_trip_and_old_tasks_default_to_off() {
+    let dir = temp_dir();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = format!("{dir}\\app.db");
+    let _ = fs::remove_file(&path);
+    init_db(Some(&path)).expect("init");
+
+    create_task(&task_input("plain"), "t1", 1000).expect("create plain");
+    let plain = get_task("t1").expect("read").expect("task");
+    assert_eq!(plain.view_enabled, 0);
+    assert!(plain.view_template_id.is_none());
+    assert!(plain.view_template.is_none());
+    assert!(plain.view_card_fields.is_none());
+
+    let mut input = task_input("board");
+    input.view_enabled = true;
+    input.view_template_id = Some("builtin_quota".into());
+    input.view_template = Some("{\"version\":1}".into());
+    input.view_card_fields = Some(vec!["flash".into(), "pro".into()]);
+    create_task(&input, "t2", 2000).expect("create board");
+    let board = get_task("t2").expect("read").expect("task");
+    assert_eq!(board.view_enabled, 1);
+    assert_eq!(board.view_template_id.as_deref(), Some("builtin_quota"));
+    assert_eq!(board.view_template.as_deref(), Some("{\"version\":1}"));
+    assert_eq!(board.view_card_fields.as_deref(), Some("[\"flash\",\"pro\"]"));
+
+    // 更新成关闭：三个字段一起回到初始值。
+    let mut reopen = task_input("board-off");
+    reopen.view_enabled = false;
+    update_task_config("t2", &reopen, 3000).expect("update");
+    let board = get_task("t2").expect("read").expect("task");
+    assert_eq!(board.view_enabled, 0);
+    assert!(board.view_template_id.is_none());
+
+    cleanup(&path);
+    close_db();
+}
+
+#[test]
+fn success_log_samples_only_include_success_and_sort_newest_first() {
+    let dir = temp_dir();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = format!("{dir}\\app.db");
+    let _ = fs::remove_file(&path);
+    init_db(Some(&path)).expect("init");
+    create_task(&task_input("sampler"), "t1", 1000).expect("create");
+
+    for (index, body) in ["{\"a\":1}", "{\"a\":2}", "{\"a\":3}"].iter().enumerate() {
+        insert_log(&NewLogInput {
+            task_id: "t1".into(),
+            executed_at: 1000 + index as i64 * 1000,
+            response_status: Some(200),
+            response_body: Some(body.to_string()),
+            matched: Some(1),
+            ..Default::default()
+        })
+        .expect("log");
+    }
+    // 判定失败的那条不能被当成样本。
+    insert_log(&NewLogInput {
+        task_id: "t1".into(),
+        executed_at: 9000,
+        response_status: Some(500),
+        response_body: Some("{\"a\":9}".to_string()),
+        matched: Some(0),
+        ..Default::default()
+    })
+    .expect("failed log");
+
+    let samples = success_log_samples("t1", 10).expect("samples");
+    assert_eq!(samples.len(), 3);
+    assert_eq!(samples[0].executed_at, 3000);
+    assert_eq!(samples[0].body.as_deref(), Some("{\"a\":3}"));
+    assert_eq!(samples[2].executed_at, 1000);
+
+    let limited = success_log_samples("t1", 2).expect("samples");
+    assert_eq!(limited.len(), 2);
+
+    cleanup(&path);
+    close_db();
+}
+
+#[test]
+fn generic_builtin_templates_are_seeded_and_user_templates_work() {
+    let dir = temp_dir();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = format!("{dir}\\app.db");
+    let _ = fs::remove_file(&path);
+    init_db(Some(&path)).expect("init");
+
+    // 只内置通用模板；具体接口的「璇玑额度」不内置，由用户自己填。
+    let templates = list_view_templates().expect("list");
+    assert_eq!(templates.len(), 3, "内置通用模板应为 3 个：{templates:?}");
+    assert!(templates.iter().all(|row| row.builtin == 1));
+    assert!(templates.iter().all(|row| !row.template.contains("models")));
+    assert!(get_view_template("builtin_quota").expect("get").is_none());
+
+    let custom = ViewTemplateRow {
+        id: "mine".into(),
+        name: "我的模板".into(),
+        description: None,
+        builtin: 0,
+        template: "{\"version\":1,\"auto\":true}".into(),
+        created_at: 1,
+        updated_at: 1,
+    };
+    upsert_view_template(&custom).expect("upsert");
+    assert!(get_view_template("mine").expect("get").is_some());
+
+    let mut input = task_input("board");
+    input.view_enabled = true;
+    input.view_template_id = Some("mine".into());
+    create_task(&input, "t1", 1000).expect("create");
+    assert_eq!(count_tasks_using_template("mine").expect("count"), 1);
+    assert_eq!(
+        task_names_using_template("mine").expect("names"),
+        vec!["board".to_string()]
+    );
+
+    assert!(delete_view_template("mine").expect("delete"));
+    assert!(get_view_template("mine").expect("get").is_none());
+    // 内置模板删不掉。
+    assert!(!delete_view_template("builtin_fields").expect("delete builtin"));
+
+    cleanup(&path);
+    close_db();
+}
+
+#[test]
+fn builtin_template_revision_refreshes_builtins_but_keeps_custom_ones() {
+    let dir = temp_dir();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = format!("{dir}\\app.db");
+    let _ = fs::remove_file(&path);
+    init_db(Some(&path)).expect("init");
+
+    // 模拟历史版本种下的内置模板（含已经不内置的「璇玑额度」）+ 一个自建模板。
+    upsert_view_template(&ViewTemplateRow {
+        id: "builtin_quota".into(),
+        name: "璇玑额度".into(),
+        description: None,
+        builtin: 1,
+        template: "{\"version\":1,\"auto\":true}".into(),
+        created_at: 1,
+        updated_at: 1,
+    })
+    .expect("seed old builtin");
+    upsert_view_template(&ViewTemplateRow {
+        id: "mine".into(),
+        name: "我的".into(),
+        description: None,
+        builtin: 0,
+        template: "{\"version\":1,\"auto\":true}".into(),
+        created_at: 1,
+        updated_at: 1,
+    })
+    .expect("upsert custom");
+    with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('viewBuiltinTemplateRevision', '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("roll revision");
+
+    // init_db 对同一个已打开的路径会复用连接，必须关掉再开会重新跑 seed。
+    close_db();
+    init_db(Some(&path)).expect("re-init");
+
+    assert!(
+        get_view_template("builtin_quota").expect("get").is_none(),
+        "历史内置模板应被清理"
+    );
+    let templates = list_view_templates().expect("list");
+    let builtins: Vec<&str> = templates
+        .iter()
+        .filter(|row| row.builtin == 1)
+        .map(|row| row.id.as_str())
+        .collect();
+    assert_eq!(builtins.len(), 3, "应刷新成当前这组通用内置模板：{builtins:?}");
+    assert!(get_view_template("mine").expect("get").is_some(), "自建模板必须保留");
+
+    cleanup(&path);
+    close_db();
+}

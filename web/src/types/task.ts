@@ -1,3 +1,5 @@
+import type { ResolvedItem } from './view'
+
 export type ScheduleKind = 'daily' | 'interval'
 export type TaskStatus = 'active' | 'stopped' | string
 
@@ -79,6 +81,15 @@ export interface Task {
   schedule_error: string | null
   /** 上一次执行（没有执行过时为 null）。 */
   last_run: TaskLastRun | null
+  /** 数据展示：1 = 开启（任务卡显示指标徽标、右栏显示看板）。 */
+  view_enabled: number
+  view_template_id: string | null
+  view_template: string | null
+  /** 任务卡上显示哪几个指标（JSON 数组字符串）。 */
+  view_card_fields: string | null
+  /** 后端算好的任务卡指标（仅列表接口返回；解析失败为 null）。 */
+  view_card?: ResolvedItem[] | null
+  view_card_error?: string | null
 }
 
 export interface TaskPayload {
@@ -119,6 +130,12 @@ export interface TaskPayload {
   status?: 'active' | 'stopped'
   precheck_expect_status?: number
   precheck_expr?: string
+  /** 数据展示（看板）。 */
+  view_enabled?: boolean
+  /** 任务自带的模板 JSON（用户自己填）。 */
+  view_template?: string
+  view_template_id?: string | null
+  view_card_fields?: string[]
 }
 
 export type LogKind = 'task' | 'notify' | 'missed' | 'skipped' | string

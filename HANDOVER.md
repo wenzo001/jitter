@@ -397,6 +397,37 @@ cd D:/fwd/code/Jitter
 
 ## 六、本轮已经做完的事（可以直接接手）
 
+### 6.0.24 v2.1.34 数据展示任务（声明式模板看板）
+
+- **定位**：任务多一个 `view_enabled` 开关。开启后，最近一次「判定成功」（`logs.matched = 1 AND error IS NULL`）的响应体会被一份**声明式 JSON 模板**渲染成：任务卡上的 1–3 个指标徽标 + 右栏顶部的看板。「立即查询」对这类任务**不弹二次确认**。
+- **核心文件**：
+  - `rust/crates/jitter-core/src/view.rs`：模板解析/校验、路径取值（`$.a.b`、`[0]`、`[*]`、`[key=value]`）、12 种格式化、6 种块（kpi/fields/table/status/trend/text）、`compare: prev_success`、趋势点、自动推断、4 个内置模板。
+  - `rust/crates/jitter-core/src/db.rs`：`view_templates` 表、`tasks` 新增 4 列（`view_enabled/view_template_id/view_template/view_card_fields`）、`success_log_samples`、模板 CRUD、内置模板 seed。
+  - `rust/crates/jitter-app/src/api.rs`：8 个新路由（看板/预览/模板 CRUD/另存为/恢复内置/自动推断）、`task_view` 注入 `view_card`。
+  - `web/src/components/view/**`、`web/src/api/view.ts`、`web/src/types/view.ts`、`web/src/stores/view.ts`。
+- **不能踩的约束**：
+  1. **正文一定走内容寻址**（`load_log_content`），不要 `SELECT response_body`——阶段 8/9 迁移后旧列可能是 NULL。读不出来时 `success_log_samples` 会自己回退旧列并跳过该条。
+  2. **样本只取 matched=1**；最近一次失败时看板显示上一次成功的数据并置 `stale`。
+  3. **百分比**：先算 `used/limit*100` 再 `{:.2}`，不要先 round 再 format（两次舍入会漂）。
+  4. **时区**：`start`/`reset_at` 是 UTC（带 Z）要转本地；`current_window.end` 是**已经格式化好的本地串**，再转一次就错 8 小时。
+  5. **性能护栏**：列表里只给前 20 个展示任务算徽标（`VIEW_CARD_CAP`），结果按 `task_id + 最近成功日志 id + 模板 token` 缓存 5 秒；看板每 10 秒拉一次。
+  6. **刷新语义**：页面不可见时**零请求**；切回前台/窗口聚焦静默刷新一次（5 秒去重）；静默刷新不显示骨架屏、不清空旧数据、失败只改小字。
+  7. **模板 JSON 直接写在任务里**（前端任务表单第 6 段，保存时随任务落库，不依赖模板库）；模板库只是「片段收藏」，可一键导入。内置模板**只放 3 份通用的**（自动推断 / 键值列表 / 数据表格）；「璇玑额度」这类具体接口模板不内置，由用户点「插入示例」自己加。`view::BUILTIN_TEMPLATE_REVISION` 管内置模板的刷新（自建模板永远保留）。
+- **验证**：`cargo test -p jitter-core --test view`（28 项，含真实 `/v1/quota` 夹具逐字断言）+ `cargo test -p jitter-core --test db`（41 项）+ `bun run test`（33 个文件 244 项）。
+- **界面细节（按用户反馈定的）**：
+  - 看板面板不吃 `flex:1`（`styles.css` 里 `.column > .panel.data-view-panel { flex: 0 1 auto; max-height: 62% }`），内容多时面板内部滚动，不再把「执行记录」挤到屏幕外；
+  - 面板正文有 16px 左右内边距；
+  - 表格里**百分比单独成字段**（`percentText`，前端 13.5px 粗体主色），`used / limit` 降为次要小字；对比箭头也挂在百分比上；
+  - 模板字段支持**副行** `subPath` / `subFormat` / `subPrefix`：每个窗口列下面直接显示自己的重置时间，不再单独占一列；
+  - **内置模板只有 3 份通用的**（自动推断 / 键值列表 / 数据表格）；「璇玑额度」不内置，任务表单里「插入示例」一键填入 + 5 句话填写说明。内置模板内容改动时 bump `view::BUILTIN_TEMPLATE_REVISION`，启动会先清旧内置再写新的（自建不受影响）。
+- **手工验证**：起 `scripts/dev-instance.ps1` → 新建任务，URL 指向公司网关 `/v1/quota`（或本地 mock `http://127.0.0.1:3999/v1/quota`）→ 表单第 6 段开启「数据展示」、模板选「璇玑额度」→ 点「立即查询」→ 任务卡出现 `flash 1.81%` 徽标，右栏出现「模型 × 5h/本周/本月」表格。
+- **已知限制**：模板 `models` 里写死的模型名来自实测（`deepseek-flash` / `deepseek-v4-pro` / `glm-5.3-flash`）；公司改模型名时过滤会回退成「显示全部」并给 warning。
+- **同轮修复的既有 bug（重要）**：V2 写入模式（正文只存内容寻址、旧列为 NULL）下，压缩前的「新旧一致」校验要求 `NULL == Some(...)`，于是每一行新日志都会被判成不一致、标记 `content_state = 2`，之后**详情正文与看板数据全部读不出来**。修法：
+  1. `content_matches_legacy` 只比较「旧列确实有内容」的字段（旧列为 NULL 视为无可保护、算一致）；
+  2. 新增 `load_log_content_resilient`：信任标记读不到时，做一次深度校验（逐字节重算哈希）再读，给历史上已被误标的行兜底；
+  3. `get_log` / `success_log_samples` / `view_sample_for_log` 都改走宽松读取，最后才回退旧列。
+  回归测试：`tests/content_storage.rs` 的 `v2_rows_are_not_marked_failed_by_compaction` 与 `rows_falsely_marked_failed_are_still_readable`。
+
 ### 6.0.23 v2.1.33 发布记录（试跑对话框的节假日选项）
 
 - 提交：`71241ce`（fix(testbench)：补上节假日就绪状态）、`e3e9a34`（chore(release)：prepare v2.1.33）；annotated tag `v2.1.33`。

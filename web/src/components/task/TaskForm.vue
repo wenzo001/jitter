@@ -18,6 +18,9 @@ import {
 import ConditionFields from './ConditionFields.vue'
 import TestBenchDialog from '@/components/dialogs/TestBenchDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import TemplateManagerDialog from '@/components/view/TemplateManagerDialog.vue'
+import { listViewTemplates } from '@/api/view'
+import type { ViewTemplateRow } from '@/types/view'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { TestBenchConfig } from '@/types/testbench'
@@ -43,7 +46,124 @@ const submitError = ref('')
 /** 当前表单是从已有任务「复制」来的草稿：提交时默认停用。 */
 const copyDraft = ref(false)
 
-const dirty = computed(() => JSON.stringify(model.value) !== baseline.value)
+/* ---------------- 数据展示（看板） ---------------- */
+
+const viewEnabled = ref(false)
+/** 任务自带的模板 JSON：用户自己填，不依赖模板库。 */
+const viewTemplateJson = ref('')
+const viewTemplates = ref<ViewTemplateRow[]>([])
+const viewTemplatesLoading = ref(false)
+const viewManagerOpen = ref(false)
+/** 编辑中的任务最近一次执行的日志 id（模板「自动推断」用）。 */
+const viewLastLogId = ref<number | null>(null)
+/** 「从模板库导入」的临时选中值（导入只是把 JSON 拷进文本框）。 */
+const viewImportId = ref<string | null>(null)
+
+/** 一键插入的示例模板：璇玑额度（含 deepseek-flash / v4-pro / glm-5.3-flash）。 */
+const VIEW_EXAMPLE = `{
+  "version": 1,
+  "name": "璇玑额度",
+  "models": ["deepseek-flash", "deepseek-v4-pro", "glm-5.3-flash"],
+  "card": {
+    "items": [
+      { "label": "flash", "path": "$.models[model=deepseek-flash].windows.5h", "format": "used_of_limit" },
+      { "label": "pro", "path": "$.models[model=deepseek-v4-pro].windows.5h", "format": "used_of_limit" },
+      { "label": "glm", "path": "$.models[model=glm-5.3-flash].windows.5h", "format": "used_of_limit" }
+    ]
+  },
+  "blocks": [
+    { "type": "status", "label": "当前窗口", "path": "$.current_window", "format": "window" },
+    {
+      "type": "table",
+      "title": "额度",
+      "path": "$.models",
+      "maxRows": 10,
+      "columns": [
+        { "label": "模型", "path": "model" },
+        { "label": "5 小时", "path": "windows.5h", "format": "used_of_limit", "compare": "prev_success",
+          "tones": [{ "gte": 80, "tone": "warn" }, { "gte": 100, "tone": "danger" }],
+          "subPath": "windows.5h.reset_at", "subFormat": "datetime", "subPrefix": "重置 " },
+        { "label": "本周", "path": "windows.week", "format": "used_of_limit",
+          "tones": [{ "gte": 80, "tone": "warn" }, { "gte": 100, "tone": "danger" }],
+          "subPath": "windows.week.reset_at", "subFormat": "datetime", "subPrefix": "重置 " },
+        { "label": "本月", "path": "windows.month", "format": "used_of_limit",
+          "tones": [{ "gte": 80, "tone": "warn" }, { "gte": 100, "tone": "danger" }],
+          "subPath": "windows.month.reset_at", "subFormat": "datetime", "subPrefix": "重置 " }
+      ]
+    },
+    { "type": "trend", "title": "flash 的 5h 用量", "format": "token", "limit": 10,
+      "path": "$.models[model=deepseek-flash].windows.5h.used" }
+  ]
+}`
+
+const viewImportOptions = computed(() =>
+  viewTemplates.value.map((row) => ({
+    value: row.id,
+    label: row.builtin ? t('view.form.builtinSuffix', { name: row.name }) : row.name,
+  })),
+)
+
+const viewSnapshot = computed(() =>
+  JSON.stringify({ enabled: viewEnabled.value, template: viewTemplateJson.value }),
+)
+const baselineView = ref(viewSnapshot.value)
+
+async function loadViewTemplates(force = false): Promise<void> {
+  if (!force && viewTemplates.value.length > 0) return
+  viewTemplatesLoading.value = true
+  try {
+    const data = await listViewTemplates()
+    viewTemplates.value = data.templates
+  } catch {
+    // 模板库只是「导入片段」的来源，加载失败不影响手填 JSON。
+  } finally {
+    viewTemplatesLoading.value = false
+  }
+}
+
+function applyViewFromTask(task: Task): void {
+  viewEnabled.value = task.view_enabled === 1
+  viewLastLogId.value = task.last_run?.id ?? null
+  viewTemplateJson.value = task.view_template ?? ''
+  viewImportId.value = null
+  baselineView.value = JSON.stringify({
+    enabled: viewEnabled.value,
+    template: viewTemplateJson.value,
+  })
+  if (viewEnabled.value) void loadViewTemplates()
+}
+
+/** 从模板库导入：只把 JSON 拷进文本框，任务里保存的是这段 JSON 本身。 */
+function importFromLibrary(value: unknown): void {
+  const id = value === null || value === undefined ? '' : String(value)
+  viewImportId.value = id === '' ? null : id
+  const row = viewTemplates.value.find((item) => item.id === id)
+  if (row) viewTemplateJson.value = row.template
+}
+
+function insertExample(): void {
+  viewTemplateJson.value = VIEW_EXAMPLE
+}
+
+function onViewTemplateApplied(): void {
+  void loadViewTemplates(true)
+}
+
+function resetViewForm(): void {
+  viewEnabled.value = false
+  viewTemplateJson.value = ''
+  viewImportId.value = null
+  viewLastLogId.value = null
+  baselineView.value = viewSnapshot.value
+}
+
+watch(viewEnabled, (on) => {
+  if (on) void loadViewTemplates()
+})
+
+const dirty = computed(
+  () => JSON.stringify(model.value) !== baseline.value || viewSnapshot.value !== baselineView.value,
+)
 
 /** 弹窗底部左侧的提示文案。 */
 const footerHint = computed(() => {
@@ -187,6 +307,7 @@ function loadTask(task: Task) {
     baseline.value = JSON.stringify(model.value)
     if (hasExpected(model.value)) expectOpen.value = ['expect']
     precheckOn.value = task.precheck_enabled === 1
+    applyViewFromTask(task)
     schedulePreview()
   }
   if (dirty.value) {
@@ -215,6 +336,8 @@ function loadDraft(task: Task) {
     copyDraft.value = true
     expectOpen.value = hasExpected(model.value) ? ['expect'] : []
     precheckOn.value = task.precheck_enabled === 1
+    // 复制任务时看板配置一起带过来（模板引用仍然有效）。
+    applyViewFromTask(task)
     // 复制来的内容就是这次的起点：不改动不算「有未保存的修改」。
     baseline.value = JSON.stringify(model.value)
     schedulePreview()
@@ -240,6 +363,7 @@ function resetForm(statusText?: string) {
   copyDraft.value = false
   expectOpen.value = []
   precheckOn.value = false
+  resetViewForm()
   applyDefaultWindow()
   baseline.value = JSON.stringify(model.value)
   if (statusText) app.setStatus(statusText)
@@ -448,6 +572,22 @@ function validate(): FormErrors {
     validateConditions(cond, result)
   }
 
+  if (viewEnabled.value) {
+    const raw = viewTemplateJson.value.trim()
+    if (!raw) {
+      result.viewTemplate = t('view.form.errTemplateEmpty')
+    } else {
+      try {
+        const parsed = JSON.parse(raw) as { version?: unknown }
+        if (parsed.version !== 1) result.viewTemplate = t('view.form.errTemplateVersion')
+      } catch (error) {
+        result.viewTemplate = t('view.form.errTemplateJson', {
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
+  }
+
   return result
 }
 
@@ -551,6 +691,10 @@ function buildPayload(): TaskPayload {
 
   // null = 跟随全局设置；0 = 永久保留。
   payload.log_retention_days = value.logRetentionDays
+
+  // 数据展示：模板 JSON 直接跟着任务保存（不再依赖模板库）。
+  payload.view_enabled = viewEnabled.value
+  if (viewEnabled.value) payload.view_template = viewTemplateJson.value.trim()
 
   if (value.expectStatus.trim()) payload.expect_status = Number(value.expectStatus.trim())
   if (value.expectBody !== '') payload.expect_body = value.expectBody
@@ -1089,9 +1233,74 @@ defineExpose({
           <p class="field-hint">{{ $t('taskForm.logRetentionHint') }}</p>
         </div>
       </section>
+
+      <!-- 6. 数据展示 -->
+      <section class="form-section">
+        <div class="section-head">
+          <span class="section-step">6</span>
+          <div>
+            <h3>{{ $t('view.form.section') }}</h3>
+            <p>{{ $t('view.form.sectionDesc') }}</p>
+          </div>
+        </div>
+
+        <div class="field">
+          <a-switch v-model:checked="viewEnabled" size="small" />
+          <span style="margin-left: 8px">{{ $t('view.form.enable') }}</span>
+          <p class="field-hint">{{ $t('view.form.enableHint') }}</p>
+        </div>
+
+        <template v-if="viewEnabled">
+          <div class="field">
+            <label class="field-label">{{ $t('view.form.templateJson') }}</label>
+            <a-textarea
+              v-model:value="viewTemplateJson"
+              :rows="12"
+              spellcheck="false"
+              class="view-json-input"
+              :placeholder="$t('view.form.templatePlaceholder')"
+              data-error-key="viewTemplate"
+            />
+            <div v-if="errors.viewTemplate" class="field-error">{{ errors.viewTemplate }}</div>
+            <div class="view-json-actions">
+              <a-button size="small" @click="insertExample">
+                {{ $t('view.form.insertExample') }}
+              </a-button>
+              <a-select
+                :value="viewImportId ?? undefined"
+                :options="viewImportOptions"
+                :loading="viewTemplatesLoading"
+                :placeholder="$t('view.form.importFromLibrary')"
+                style="width: 240px"
+                allow-clear
+                @update:value="importFromLibrary"
+              />
+              <a-button size="small" @click="viewManagerOpen = true">
+                {{ $t('view.form.manageTemplates') }}
+              </a-button>
+            </div>
+            <div class="view-help">
+              <div class="view-help-title">{{ $t('view.form.helpTitle') }}</div>
+              <ul>
+                <li>{{ $t('view.form.help1') }}</li>
+                <li>{{ $t('view.form.help2') }}</li>
+                <li>{{ $t('view.form.help3') }}</li>
+                <li>{{ $t('view.form.help4') }}</li>
+                <li>{{ $t('view.form.help5') }}</li>
+              </ul>
+            </div>
+          </div>
+        </template>
+      </section>
     </form>
 
     <TestBenchDialog ref="testRef" v-model:open="testOpen" @apply="applyTest" @saved-task="emit('saved', $event)" />
+    <TemplateManagerDialog
+      v-model:open="viewManagerOpen"
+      :task-id="editingId"
+      :last-log-id="viewLastLogId"
+      @applied="onViewTemplateApplied"
+    />
     <ConfirmDialog
       v-model:open="confirmOpen"
       :title="confirmTitle"
