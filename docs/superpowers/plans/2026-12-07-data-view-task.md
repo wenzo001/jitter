@@ -188,7 +188,7 @@ ensure_column(conn, "tasks", "view_card_fields", "TEXT")?;   // JSON 数组，�
 
 - **拒绝保存**（400，带中文定位）：JSON 语法错、`version != 1`、`blocks` 不是数组或为空、`type` 不在白名单、`path` 不是字符串、`columns` 不是数组、`card.items` 超 8 个、`trend.limit` 不在 2–60。
 - **忽略并 warning**：未知字段（向前兼容）、未知 format（按 `text` 渲染）、空 `label`。
-- **渲染期 warning**（不失败，该格显示 `—`）：路径缺失 / body 非 JSON / body 解析失败 / 正文不可用 / 正文疑似截断（长度 ≥ `logBodyLimitBytes` 的 95%）。
+- **渲染期静默降级（不提示用户）**：路径缺失 → 该格 `—`；表格没行/不是数组、趋势点不足 2 个、卡片徽标取不到 → 对应块/徽标直接不显示。只有「响应体不是 JSON / 正文不可用 / 疑似截断」这类整体性错误才保留提示。
 
 ---
 

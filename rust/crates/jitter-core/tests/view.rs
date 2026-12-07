@@ -237,11 +237,7 @@ fn models_filter_falls_back_to_all_rows_when_names_disappear() {
     let view = resolve(&template, Some(&sample(QUOTA_BODY)), None, &[], &opts());
     let table = &view.blocks[0];
     assert_eq!(table.body["rows"].as_array().map(Vec::len), Some(3));
-    assert!(
-        view.warnings.iter().any(|message| message.contains("未在响应中找到")),
-        "必须给出回退 warning: {:?}",
-        view.warnings
-    );
+
 }
 
 #[test]
@@ -301,7 +297,7 @@ fn compare_shows_new_instead_of_infinity_when_previous_is_zero() {
 }
 
 #[test]
-fn trend_warns_when_there_are_not_enough_points() {
+fn trend_block_is_hidden_when_there_are_not_enough_points() {
     let raw = r#"{"version":1,"blocks":[{"type":"trend","path":"$.used","limit":10}]}"#;
     let (template, _) = parse_template(raw).expect("模板可解析");
     let view = resolve(
@@ -311,9 +307,9 @@ fn trend_warns_when_there_are_not_enough_points() {
         &[(1, 42.0)],
         &opts(),
     );
-    assert_eq!(view.blocks[0].kind, "trend");
-    assert!(view.warnings.iter().any(|message| message.contains("统计中")));
-    assert_eq!(view.blocks[0].body["points"].as_array().map(Vec::len), Some(1));
+    // 数据点不够画线：整块不显示，也不给用户任何提示。
+    assert!(view.blocks.is_empty());
+    assert!(view.warnings.is_empty(), "不该提示用户：{:?}", view.warnings);
 }
 
 #[test]
@@ -566,4 +562,50 @@ fn parse_rejects_bad_sub_path() {
         "错误定位必须精确: {:?}",
         issues
     );
+}
+
+#[test]
+fn missing_data_degrades_silently() {
+    // 表格路径不是数组 → 整块不显示，没有提示。
+    let raw = r#"{"version":1,"blocks":[{"type":"table","path":"$.nope","columns":[{"label":"x","path":"a"}]}]}"#;
+    let (template, _) = parse_template(raw).expect("模板可解析");
+    let view = resolve(&template, Some(&sample(QUOTA_BODY)), None, &[], &opts());
+    assert!(view.blocks.is_empty());
+    assert!(view.warnings.is_empty(), "不该提示用户：{:?}", view.warnings);
+
+    // 表格有行但所有值都取不到 → 仍是表格（显示 —），不报错。
+    let raw = r#"{"version":1,"blocks":[{"type":"table","path":"$.models","columns":[{"label":"缺失","path":"nope.deep"}]}]}"#;
+    let (template, _) = parse_template(raw).expect("模板可解析");
+    let view = resolve(&template, Some(&sample(r#"{"models":[{}]}"#)), None, &[], &opts());
+    assert_eq!(cell(&view.blocks[0].body, 0, 0), "—");
+    assert!(view.warnings.is_empty());
+
+    // 空数组 → 表格整块不显示。
+    let raw = r#"{"version":1,"blocks":[{"type":"table","path":"$.models","columns":[{"label":"模型","path":"model"}]}]}"#;
+    let (template, _) = parse_template(raw).expect("模板可解析");
+    let view = resolve(&template, Some(&sample(r#"{"models":[]}"#)), None, &[], &opts());
+    assert!(view.blocks.is_empty());
+    assert!(view.warnings.is_empty());
+}
+
+#[test]
+fn missing_card_items_are_hidden_not_flagged() {
+    let raw = r#"{"version":1,"card":{"items":[
+        {"label":"有","path":"$.a","format":"number"},
+        {"label":"无","path":"$.missing","format":"number"}]},
+      "blocks":[{"type":"fields","fields":[{"label":"a","path":"$.a"}]}]}"#;
+    let (template, _) = parse_template(raw).expect("模板可解析");
+    let view = resolve(&template, Some(&sample(r#"{"a":1}"#)), None, &[], &opts());
+    assert_eq!(view.card.len(), 1, "取不到值的徽标直接不显示");
+    assert_eq!(view.card[0].label, "有");
+    assert!(view.warnings.is_empty());
+}
+
+#[test]
+fn status_block_is_hidden_when_path_missing() {
+    let raw = r#"{"version":1,"blocks":[{"type":"status","path":"$.nope","format":"text"}]}"#;
+    let (template, _) = parse_template(raw).expect("模板可解析");
+    let view = resolve(&template, Some(&sample(r#"{"a":1}"#)), None, &[], &opts());
+    assert!(view.blocks.is_empty());
+    assert!(view.warnings.is_empty());
 }

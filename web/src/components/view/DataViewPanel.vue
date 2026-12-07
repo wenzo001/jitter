@@ -145,8 +145,7 @@ onBeforeUnmount(() => {
   pause()
 })
 
-const warnings = computed(() => (view.value?.warnings ?? []).slice(0, 3))
-const hasMoreWarnings = computed(() => (view.value?.warnings?.length ?? 0) > 3)
+
 const sampleText = computed(() => {
   const sample = view.value?.sample
   if (!sample) return ''
@@ -215,16 +214,6 @@ function runNow(): void {
           :message="$t('view.staleHint')"
           class="view-alert"
         />
-        <a-alert
-          v-for="warning in warnings"
-          :key="warning"
-          type="warning"
-          :message="warning"
-          class="view-alert"
-        />
-        <div v-if="hasMoreWarnings" class="view-more-warnings">
-          {{ $t('view.moreWarnings', { count: (view.warnings.length - 3) }) }}
-        </div>
 
         <ViewBadges v-if="view.card.length > 0" :items="view.card" />
         <ViewBlock v-for="(block, index) in view.blocks" :key="index" :block="block" />
@@ -264,11 +253,7 @@ function runNow(): void {
   margin-top: 6px;
   font-size: 12px;
 }
-.view-more-warnings {
-  color: var(--muted);
-  font-size: 11.5px;
-  margin-top: 4px;
-}
+
 .view-empty {
   color: var(--muted);
   font-size: 12.5px;

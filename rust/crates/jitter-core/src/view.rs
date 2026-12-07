@@ -1006,6 +1006,8 @@ pub fn resolve(
     if let Some(root) = parsed.as_ref() {
         if let Some(card_spec) = &template.card {
             card = render_items(&card_spec.items, root, &mut ctx, RenderMode::Card);
+            // 取不到值的徽标直接不显示，不提示。
+            card.retain(|item| !item.text.trim().is_empty() && item.text != "—");
         }
         if template.auto {
             blocks.extend(auto_blocks(root, &mut ctx));
@@ -1041,7 +1043,12 @@ pub fn resolve_card(template: &ViewTemplate, sample: Option<&Sample>, opts: &Ren
         warnings: Vec::new(),
     };
     match &template.card {
-        Some(card) => render_items(&card.items, &root, &mut ctx, RenderMode::Card),
+        Some(card) => {
+            let mut items = render_items(&card.items, &root, &mut ctx, RenderMode::Card);
+            // 取不到值的徽标直接不显示，不提示（表格里仍有完整信息）。
+            items.retain(|item| !item.text.trim().is_empty() && item.text != "—");
+            items
+        }
         None => Vec::new(),
     }
 }
@@ -1059,18 +1066,9 @@ fn render_items(
 }
 
 fn render_item(spec: &FieldSpec, root: &Json, ctx: &mut RenderCtx<'_>, mode: RenderMode) -> ResolvedItem {
-    let value = match lookup(root, &spec.path) {
-        Ok(value) => value,
-        Err(message) => {
-            ctx.warnings.push(message);
-            None
-        }
-    };
+    // 取不到值就静默降级（显示 —），不打扰用户：不记"路径不存在"这类提示。
+    let value = lookup(root, &spec.path).ok().flatten();
     let mut rendered = render_value(spec, value, ctx.opts, mode);
-    if value.is_none() && spec.format != "window" {
-        ctx.warnings
-            .push(format!("{}：路径 {} 取不到值", spec.label, spec.path));
-    }
     let previous_root = ctx.previous;
     let previous_value = previous_root.and_then(|root| lookup(root, &spec.path).ok().flatten());
     apply_compare(spec, &mut rendered, previous_value);
@@ -1392,9 +1390,14 @@ fn render_block(
     trend: &[(i64, f64)],
     ctx: &mut RenderCtx<'_>,
 ) -> Option<ResolvedBlock> {
+    // 静默降级：字段取不到值、表格没有行、趋势点不够时，直接不返回这个块。
+    // 界面上不会出现「缺少某数据 / 路径不存在」这类提示。
     match block {
         Block::Kpi { title, fields } => {
             let items = render_items(fields, root, ctx, RenderMode::Detail);
+            if items.is_empty() {
+                return None;
+            }
             Some(ResolvedBlock {
                 kind: "kpi".to_string(),
                 title: title.clone(),
@@ -1410,6 +1413,9 @@ fn render_block(
             } else {
                 render_items(fields, root, ctx, RenderMode::Detail)
             };
+            if items.is_empty() {
+                return None;
+            }
             Some(ResolvedBlock {
                 kind: "fields".to_string(),
                 title: title.clone(),
@@ -1424,29 +1430,12 @@ fn render_block(
             max_rows,
             empty_text,
         } => {
-            let rows_value = match lookup(root, path) {
-                Ok(value) => value,
-                Err(message) => {
-                    ctx.warnings.push(message);
-                    None
-                }
-            };
+            let rows_value = lookup(root, path).ok().flatten();
             let Some(Json::Array(items)) = rows_value else {
-                ctx.warnings.push(format!("表格 {path} 不是数组"));
-                return Some(ResolvedBlock {
-                    kind: "table".to_string(),
-                    title: title.clone(),
-                    body: json!({
-                        "columns": [],
-                        "rows": [],
-                        "emptyText": empty_text.clone().unwrap_or_else(|| "没有数据".to_string()),
-                    }),
-                });
+                return None;
             };
-            let filtered = {
-                let models = ctx.models.clone();
-                filter_rows(items, &models, ctx)
-            };
+            let models = ctx.models.clone();
+            let filtered = filter_rows(items, &models);
             let effective: Vec<&Json> = if filtered.is_empty() && !items.is_empty() {
                 items.iter().collect()
             } else {
@@ -1460,6 +1449,9 @@ fn render_block(
             } else {
                 columns.clone()
             };
+            if specs.is_empty() {
+                return None;
+            }
             // 表格里的 compare：按行的 model 名去上一次响应里找同一行，再比同一列。
             let previous_rows: Vec<&Json> = {
                 let previous_root = ctx.previous;
@@ -1480,13 +1472,7 @@ fn render_block(
                 });
                 let mut cells = Vec::new();
                 for spec in &specs {
-                    let value = match lookup(item, &spec.path) {
-                        Ok(value) => value,
-                        Err(message) => {
-                            ctx.warnings.push(message);
-                            None
-                        }
-                    };
+                    let value = lookup(item, &spec.path).ok().flatten();
                     let mut rendered = render_value(spec, value, ctx.opts, RenderMode::Detail);
                     let previous_value =
                         previous_row.and_then(|row| lookup(row, &spec.path).ok().flatten());
@@ -1503,6 +1489,9 @@ fn render_block(
                 }
                 rows.push(Json::Array(cells));
             }
+            if rows.is_empty() {
+                return None;
+            }
             let column_labels: Vec<String> = specs.iter().map(|spec| spec.label.clone()).collect();
             Some(ResolvedBlock {
                 kind: "table".to_string(),
@@ -1516,6 +1505,9 @@ fn render_block(
         }
         Block::Status { title, label, field } => {
             let item = render_item(field, root, ctx, RenderMode::Detail);
+            if item.text.trim().is_empty() || item.text == "—" {
+                return None;
+            }
             Some(ResolvedBlock {
                 kind: "status".to_string(),
                 title: title.clone(),
@@ -1532,12 +1524,9 @@ fn render_block(
             if points.len() > *limit {
                 points = points.split_off(points.len() - *limit);
             }
+            // 数据点不够画线：整块不显示，也不提示"统计中"。
             if points.len() < 2 {
-                ctx.warnings.push(format!(
-                    "趋势「{}」统计中（{}/2）",
-                    title.clone().unwrap_or_else(|| field.label.clone()),
-                    points.len()
-                ));
+                return None;
             }
             let min = points.iter().map(|(_, value)| *value).fold(f64::INFINITY, f64::min);
             let max = points.iter().map(|(_, value)| *value).fold(f64::NEG_INFINITY, f64::max);
@@ -1574,10 +1563,13 @@ fn render_block(
                 (None, Some(path)) => match lookup(root, path) {
                     Ok(Some(Json::String(text))) => text.clone(),
                     Ok(Some(other)) => other.to_string(),
-                    _ => "—".to_string(),
+                    _ => String::new(),
                 },
                 _ => String::new(),
             };
+            if text.trim().is_empty() || text == "—" {
+                return None;
+            }
             Some(ResolvedBlock {
                 kind: "text".to_string(),
                 title: title.clone(),
@@ -1587,7 +1579,7 @@ fn render_block(
     }
 }
 
-fn filter_rows<'a>(items: &'a [Json], models: &[String], ctx: &mut RenderCtx<'_>) -> Vec<&'a Json> {
+fn filter_rows<'a>(items: &'a [Json], models: &[String]) -> Vec<&'a Json> {
     if models.is_empty() {
         return items.iter().collect();
     }
@@ -1601,14 +1593,11 @@ fn filter_rows<'a>(items: &'a [Json], models: &[String], ctx: &mut RenderCtx<'_>
         })
         .collect();
     if matched.is_empty() {
-        let wanted = models.join(" / ");
-        ctx.warnings
-            .push(format!("模板里的模型 {wanted} 未在响应中找到，已显示全部"));
+        // 模板里写的模型在响应里一个都没有：静默显示全部，不提示。
         return items.iter().collect();
     }
     matched
 }
-
 fn auto_fields(root: &Json, limit: usize) -> Vec<FieldSpec> {
     let Json::Object(map) = root else {
         return Vec::new();

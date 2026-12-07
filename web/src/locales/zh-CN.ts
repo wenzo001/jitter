@@ -876,7 +876,6 @@ const zhCN = {
     collapse: '收起',
     expand: '展开',
     manageTemplates: '管理模板',
-    moreWarnings: '另有 {count} 条提示未显示',
     form: {
       section: '数据展示',
       sectionDesc: '把响应 JSON 按模板渲染成任务卡指标和右栏看板；不开启就是普通定时任务。',

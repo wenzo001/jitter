@@ -910,7 +910,6 @@ const enUS: MessageSchema = {
     collapse: 'Collapse',
     expand: 'Expand',
     manageTemplates: 'Templates',
-    moreWarnings: '{count} more notices hidden',
     form: {
       section: 'Data view',
       sectionDesc:
