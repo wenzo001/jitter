@@ -872,7 +872,7 @@ const zhCN = {
     notEnabled: '这个任务没有开启数据展示',
     loading: '读取中…',
     everySeconds: '每 {seconds} 秒',
-    intervalTitle: '自动刷新间隔（页面不可见时完全停止）',
+    intervalTitle: '自动查询间隔（到点会真的查一次；页面不可见时完全停止）',
     collapse: '收起',
     expand: '展开',
     manageTemplates: '管理模板',

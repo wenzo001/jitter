@@ -1,13 +1,13 @@
 /**
- * 看板刷新策略的回归测试（用户明确要求确认的行为）：
+ * 看板刷新策略的回归测试（用户确认过的行为）：
  *
- * 1. 页面可见时：初始加载 1 次，之后按间隔轮询；
- * 2. 页面切到后台（hidden）：**一次请求都不发**（定时器暂停）；
- * 3. 切回前台（visible）：**只补一次**静默刷新；
- * 4. 静默刷新不置 loading（不出现骨架屏/不闪）。
+ * 1. 打开页面 / 选中任务：**立即执行一次查询**（runTask + 重读看板）；
+ * 2. 页面可见且选中：按右侧间隔（默认 10 秒）**反复执行查询**；
+ * 3. 页面切到后台：**一次都不执行**（定时器暂停）；
+ * 4. 切回前台：**补查一次**。
  *
- * 注意：这里只管「界面请求」。定时任务本身由 Rust 进程里的调度器按计划执行，
- * 跟浏览器开不开无关。
+ * 注意：这里只管界面驱动的查询。任务自己的定时执行由 Rust 调度器按计划进行，
+ * 与浏览器开不开无关。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
@@ -16,7 +16,10 @@ import { i18n } from '@/i18n'
 import type { TaskView } from '@/types/view'
 import DataViewPanel from '@/components/view/DataViewPanel.vue'
 
-const { getTaskView } = vi.hoisted(() => ({ getTaskView: vi.fn() }))
+const { getTaskView, runTask } = vi.hoisted(() => ({
+  getTaskView: vi.fn(),
+  runTask: vi.fn(),
+}))
 
 vi.mock('@/api/view', () => ({
   getTaskView: (...args: unknown[]) => getTaskView(...args),
@@ -28,6 +31,14 @@ vi.mock('@/api/view', () => ({
   duplicateViewTemplate: vi.fn(),
   resetViewTemplate: vi.fn(),
   inferViewTemplate: vi.fn(),
+}))
+
+vi.mock('@/api/tasks', () => ({
+  runTask: (...args: unknown[]) => runTask(...args),
+  listTasks: vi.fn(),
+  reorderTasks: vi.fn(),
+  listLogs: vi.fn(),
+  getLogDetail: vi.fn(),
 }))
 
 function viewFixture(): TaskView {
@@ -66,7 +77,9 @@ describe('看板刷新策略', () => {
     vi.useFakeTimers()
     setActivePinia(createPinia())
     getTaskView.mockReset()
+    runTask.mockReset()
     getTaskView.mockResolvedValue(viewFixture())
+    runTask.mockResolvedValue({ ok: true, matched: true, skipped: false, status: 200 })
     setVisibility('visible')
   })
 
@@ -74,43 +87,57 @@ describe('看板刷新策略', () => {
     vi.useRealTimers()
   })
 
-  it('可见时初始加载一次，之后按 10 秒轮询', async () => {
+  it('打开页面/选中任务时立即执行一次查询', async () => {
     const wrapper = mountPanel()
     await flushPromises()
-    expect(getTaskView).toHaveBeenCalledTimes(1)
-
-    await vi.advanceTimersByTimeAsync(10_000)
-    expect(getTaskView).toHaveBeenCalledTimes(2)
-
-    await vi.advanceTimersByTimeAsync(20_000)
-    expect(getTaskView).toHaveBeenCalledTimes(4)
+    expect(runTask).toHaveBeenCalledTimes(1)
+    expect(runTask).toHaveBeenCalledWith('t1')
+    // 查询完要重读看板（拿到新数字）。
+    expect(getTaskView).toHaveBeenCalled()
+    expect(wrapper.text()).toContain('1.81%')
     wrapper.unmount()
   })
 
-  it('切到后台后一次请求都不发', async () => {
+  it('可见时按 10 秒间隔反复执行查询', async () => {
     const wrapper = mountPanel()
     await flushPromises()
-    const before = getTaskView.mock.calls.length
+    expect(runTask).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(10_000)
+    await flushPromises()
+    expect(runTask).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(20_000)
+    await flushPromises()
+    expect(runTask).toHaveBeenCalledTimes(4)
+    wrapper.unmount()
+  })
+
+  it('切到后台后一次都不执行', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+    const before = runTask.mock.calls.length
 
     setVisibility('hidden')
     await flushPromises()
-    // 后台停留 5 分钟：一轮都不该发。
+    // 后台停留 5 分钟：一轮都不该跑。
     await vi.advanceTimersByTimeAsync(5 * 60_000)
-    expect(getTaskView.mock.calls.length).toBe(before)
+    await flushPromises()
+    expect(runTask.mock.calls.length).toBe(before)
     wrapper.unmount()
   })
 
-  it('切回前台只补一次静默刷新，且不进入 loading', async () => {
+  it('切回前台补查一次，且不清空旧数据', async () => {
     const wrapper = mountPanel()
     await flushPromises()
     setVisibility('hidden')
     await vi.advanceTimersByTimeAsync(60_000)
-    const before = getTaskView.mock.calls.length
+    const before = runTask.mock.calls.length
 
     setVisibility('visible')
     await flushPromises()
-    expect(getTaskView.mock.calls.length).toBe(before + 1)
-    // 静默刷新：没有骨架屏文案（loading 态才显示「读取中…」）。
+    expect(runTask.mock.calls.length).toBe(before + 1)
+    // 静默：没有进入 loading 态（否则会显示「读取中…」），旧数字一直在。
     expect(wrapper.text()).not.toContain('读取中')
     expect(wrapper.text()).toContain('1.81%')
     wrapper.unmount()

@@ -906,7 +906,7 @@ const enUS: MessageSchema = {
     notEnabled: 'This task does not have a data view',
     loading: 'Loading…',
     everySeconds: 'Every {seconds}s',
-    intervalTitle: 'Auto refresh interval (stops completely while the page is hidden)',
+    intervalTitle: 'Auto query interval (really runs a query each tick; stops completely while the page is hidden)',
     collapse: 'Collapse',
     expand: 'Expand',
     manageTemplates: 'Templates',
