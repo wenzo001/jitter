@@ -112,6 +112,8 @@ pub struct FieldSpec {
     pub sub_path: Option<String>,
     pub sub_format: String,
     pub sub_prefix: Option<String>,
+    /// 数字单位体系：`None` = 英文 K/M/B；`Some("zh")` = 中文 万/亿。
+    pub token_unit: Option<String>,
 }
 
 impl FieldSpec {
@@ -134,6 +136,7 @@ impl FieldSpec {
             sub_path: None,
             sub_format: "text".to_string(),
             sub_prefix: None,
+            token_unit: None,
         }
     }
 }
@@ -406,6 +409,11 @@ fn parse_field(value: &Json, path: &str, issues: &mut Vec<TemplateIssue>) -> Opt
             ));
         }
     }
+    spec.token_unit = object
+        .get("tokenUnit")
+        .and_then(Json::as_str)
+        .and_then(canonical_token_unit)
+        .map(str::to_string);
     spec.unit = text_of(object, "unit");
     spec.prefix = text_of(object, "prefix");
     spec.suffix = text_of(object, "suffix");
@@ -905,7 +913,7 @@ pub struct ResolvedItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub percent: Option<f64>,
     /// 已格式化好的百分比（`39.62%`），前端用粗体/主色醒目展示。
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "percentText", skip_serializing_if = "Option::is_none")]
     pub percent_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tone: Option<String>,
@@ -1135,7 +1143,11 @@ fn render_value(spec: &FieldSpec, value: Option<&Json>, opts: &RenderOpts, mode:
                     out.text = if mode == RenderMode::Card {
                         format!("{percent:.2}%")
                     } else {
-                        format!("{} / {}", token_text(used), token_text(limit))
+                        format!(
+                            "{} / {}",
+                            token_text_with(spec.token_unit.as_deref(), used),
+                            token_text_with(spec.token_unit.as_deref(), limit)
+                        )
                     };
                     if mode != RenderMode::Card {
                         out.percent_text = Some(format!("{percent:.2}%"));
@@ -1150,7 +1162,10 @@ fn render_value(spec: &FieldSpec, value: Option<&Json>, opts: &RenderOpts, mode:
                     out.text = if mode == RenderMode::Card {
                         "不限".to_string()
                     } else {
-                        format!("{} / 不限", token_text(used))
+                        format!(
+                            "{} / 不限",
+                            token_text_with(spec.token_unit.as_deref(), used)
+                        )
                     };
                     out.full = Some(format!("{} / 不限", int_text(used)));
                 }
@@ -1218,7 +1233,11 @@ fn render_value(spec: &FieldSpec, value: Option<&Json>, opts: &RenderOpts, mode:
         "token" => {
             if let Some(number) = as_number(value) {
                 out.number = Some(number);
-                out.text = format!("{}{}", spec.prefix.clone().unwrap_or_default(), token_text(number));
+                out.text = format!(
+                    "{}{}",
+                    spec.prefix.clone().unwrap_or_default(),
+                    token_text_with(spec.token_unit.as_deref(), number)
+                );
                 out.full = Some(int_text(number));
             }
         }
@@ -1747,6 +1766,59 @@ fn token_text(value: f64) -> String {
     format!("{text}{suffix}")
 }
 
+/// 把 `tokenUnit` 归一成内部枚举值；未知取值返回 None（沿用默认英文单位）。
+fn canonical_token_unit(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "zh" | "cn" | "auto" => Some("zh"),
+        "ge" | "个" => Some("ge"),
+        "qian" | "k" | "千" => Some("qian"),
+        "wan" | "万" => Some("wan"),
+        "qianwan" | "千万" => Some("qianwan"),
+        "yi" | "亿" => Some("yi"),
+        _ => None,
+    }
+}
+
+/// 按字段的 `tokenUnit` 选单位体系。
+///
+/// - 不写 / 未知值：英文 `K / M / B`（向后兼容）
+/// - `zh` / `cn`：自动中文化（≥1 亿用亿、≥1 万用万、更小用整数）
+/// - `ge`/`个`：原始整数（千分位，不缩写）
+/// - `qian`/`千`、`wan`/`万`、`qianwan`/`千万`、`yi`/`亿`：固定单位
+fn token_text_with(unit: Option<&str>, value: f64) -> String {
+    match unit {
+        Some("ge") => thousands(value, 0),
+        Some("qian") => unit_text(value, 1_000.0, "千"),
+        Some("wan") => unit_text(value, 10_000.0, "万"),
+        Some("qianwan") => unit_text(value, 10_000_000.0, "千万"),
+        Some("yi") => unit_text(value, 100_000_000.0, "亿"),
+        Some("zh") => token_text_zh(value),
+        _ => token_text(value),
+    }
+}
+
+/// 中文自动单位：≥1 亿 → `3.12亿`；≥1 万 → `7164万`；更小的数按整数千分位。
+fn token_text_zh(value: f64) -> String {
+    let abs = value.abs();
+    if abs >= 100_000_000.0 {
+        unit_text(value, 100_000_000.0, "亿")
+    } else if abs >= 10_000.0 {
+        unit_text(value, 10_000.0, "万")
+    } else {
+        thousands(value, 0)
+    }
+}
+
+/// 按固定单位缩写：保留 2 位小数、去掉尾随 0（中文单位不加千分位，按习惯写 `7164万`）。
+fn unit_text(value: f64, divisor: f64, suffix: &str) -> String {
+    if divisor <= 0.0 {
+        return thousands(value, 0);
+    }
+    let scaled = value / divisor;
+    let text = format!("{scaled:.2}");
+    let text = text.trim_end_matches('0').trim_end_matches('.').to_string();
+    format!("{text}{suffix}")
+}
 fn int_text(value: f64) -> String {
     thousands(value, 0)
 }

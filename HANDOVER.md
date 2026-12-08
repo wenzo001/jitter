@@ -418,7 +418,7 @@ cd D:/fwd/code/Jitter
   - 看板面板不吃 `flex:1`（`styles.css` 里 `.column > .panel.data-view-panel { flex: 0 1 auto; max-height: 62% }`），内容多时面板内部滚动，不再把「执行记录」挤到屏幕外；
   - 面板正文有 16px 左右内边距；
   - 表格里**百分比单独成字段**（`percentText`，前端 13.5px 粗体主色），`used / limit` 降为次要小字；对比箭头也挂在百分比上；
-  - 模板字段支持**副行** `subPath` / `subFormat` / `subPrefix`：每个窗口列下面直接显示自己的重置时间，不再单独占一列；
+  - 模板字段支持**副行** `subPath` / `subFormat` / `subPrefix`：每个窗口列下面直接显示自己的重置时间，不再单独占一列；\n  - 数字单位可选：字段加 `"tokenUnit"` 后 `token` / `used_of_limit` 按中文输出。取值：`zh`（自动 万/亿）、`ge`/`个`（原始整数）、`qian`/`千`、`wan`/`万`、`qianwan`/`千万`、`yi`/`亿`；不写仍是 K/M/B（向后兼容）。中文单位不加千分位（`7164万`、`3.12亿`）；`ge` 保留千分位。
   - **静默降级**：字段取不到值→该格显示 `—`；表格没行/路径不是数组、趋势点不足 2 个、卡片徽标取不到值→**对应块直接不显示**；界面不再提示「缺少某数据 / 路径不存在 / 统计中」。只有响应体整体解析失败这类真正的错误才留提示。
   - **三层兜底（模板永不影响主流程）**：①后端渲染包 `catch_unwind`（`guard_view`），panic 只降级成空看板并写 error 日志；②前端 `normalizeTaskView` 把所有字段收敛成安全类型，组件对 rows/items/points 再做防御；③`resolve_never_panics_on_hostile_data` 用脏数据×合法模板×极端时区做回归。
   - **内置模板只有 3 份通用的**（自动推断 / 键值列表 / 数据表格）；「璇玑额度」不内置，任务表单里「插入示例」一键填入 + 5 句话填写说明。内置模板内容改动时 bump `view::BUILTIN_TEMPLATE_REVISION`，启动会先清旧内置再写新的（自建不受影响）。

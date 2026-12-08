@@ -97,9 +97,9 @@ ensure_column(conn, "tasks", "view_card_fields", "TEXT")?;   // JSON 数组，�
 |---|---|---|---|
 | `text` | 任意 | 字符串 | 默认；对象/数组 → 紧凑 JSON |
 | `number` | 数字/数字字符串 | `1,234.50` | `precision`(默认0) / `unit` / `prefix` / `suffix`；字符串先剥千分位再解析 |
-| `token` | 数字 | `3.62M` / `1.96亿` | 中英各一套（en: K/M/B） |
+| `token` | 数字 | 默认英文 `3.62M`；加 `"tokenUnit": "zh"` 后为中文 `362万` / `3.12亿` | `tokenUnit`：`zh`=自动（≥1万用万、≥1亿用亿）、`ge`/`个`=原始整数、`qian`/`千`、`wan`/`万`、`qianwan`/`千万`、`yi`/`亿`=固定单位；不写沿用 K/M/B |
 | `percent` | 数字 | `1.81%` | `scale: "ratio"`(默认, 0.0181→1.81%) / `"percent"`(1.81→1.81%)；两位小数 |
-| `used_of_limit` | `{used,limit}` 对象 | **详情**：`percentText: "1.81%"` 单独成字段（前端粗体主色）+ 值 `3.62M / 200M`；**卡片**：只输出百分比 | `limit<=0` → `不限`；缺失 used → `—` |
+| `used_of_limit` | `{used,limit}` 对象 | **详情**：`percentText: "1.81%"` 单独成字段（前端粗体主色）+ 值 `3.62M / 200M`；**卡片**：只输出百分比。也吃 `tokenUnit`（`zh` → `362万 / 2亿`） | `limit<=0` → `不限`；缺失 used → `—` |
 | `datetime` | Unix 秒/毫秒/ISO8601 | `12-08 10:30` | `input` 可指定 `unix_s`/`unix_ms`/`iso`，默认按量级猜；用 `chrono::Local` |
 | `duration` | 毫秒 | `1 小时 2 分` | |
 | `bytes` | 数字 | `1.2 MB` | |

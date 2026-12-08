@@ -711,3 +711,92 @@ fn template_that_is_valid_but_renders_nothing_stays_silent() {
     assert!(view.card.is_empty());
     assert!(view.warnings.is_empty(), "不该提示用户：{:?}", view.warnings);
 }
+
+#[test]
+fn token_unit_zh_uses_wan_and_yi() {
+    let raw = r#"{"version":1,"blocks":[{"type":"fields","fields":[
+        {"label":"万","path":"$.a","format":"token","tokenUnit":"zh"},
+        {"label":"亿","path":"$.b","format":"token","tokenUnit":"zh"},
+        {"label":"整亿","path":"$.c","format":"token","tokenUnit":"zh"},
+        {"label":"二十亿","path":"$.d","format":"token","tokenUnit":"zh"},
+        {"label":"小额","path":"$.e","format":"token","tokenUnit":"zh"},
+        {"label":"英文默认","path":"$.a","format":"token"},
+        {"label":"组合","path":"$.f","format":"used_of_limit","tokenUnit":"zh"}]}]}"#;
+    let (template, _) = parse_template(raw).expect("模板可解析");
+    let body = r#"{"a":71640000,"b":311750000,"c":400000000,"d":2000000000,"e":3623,
+        "f":{"used":71640000,"limit":400000000}}"#;
+    let view = resolve(&template, Some(&sample(body)), None, &[], &opts());
+    let items = &view.blocks[0].body["items"];
+    assert_eq!(items[0]["text"], "7164万");
+    assert_eq!(items[1]["text"], "3.12亿");
+    assert_eq!(items[2]["text"], "4亿");
+    assert_eq!(items[3]["text"], "20亿");
+    assert_eq!(items[4]["text"], "3,623");
+    // 不写 tokenUnit 时保持英文单位，向后兼容。
+    assert_eq!(items[5]["text"], "71.64M");
+    // used_of_limit 也吃同一套单位。
+    assert_eq!(items[6]["text"], "7164万 / 4亿");
+    assert_eq!(items[6]["percentText"], "17.91%");
+    // 完整值仍然用千分位原始数字（悬停用）。
+    assert_eq!(items[0]["full"], "71,640,000");
+}
+
+#[test]
+fn token_unit_zh_handles_negative_and_zero() {
+    let raw = r#"{"version":1,"blocks":[{"type":"fields","fields":[
+        {"label":"零","path":"$.z","format":"token","tokenUnit":"zh"},
+        {"label":"负","path":"$.n","format":"token","tokenUnit":"zh"}]}]}"#;
+    let (template, _) = parse_template(raw).expect("模板可解析");
+    let view = resolve(
+        &template,
+        Some(&sample(r#"{"z":0,"n":-123456789}"#)),
+        None,
+        &[],
+        &opts(),
+    );
+    assert_eq!(view.blocks[0].body["items"][0]["text"], "0");
+    assert_eq!(view.blocks[0].body["items"][1]["text"], "-1.23亿");
+}
+
+#[test]
+fn token_unit_supports_explicit_chinese_units() {
+    let raw = r#"{"version":1,"blocks":[{"type":"fields","fields":[
+        {"label":"个","path":"$.v","format":"token","tokenUnit":"ge"},
+        {"label":"千","path":"$.v","format":"token","tokenUnit":"qian"},
+        {"label":"万","path":"$.v","format":"token","tokenUnit":"wan"},
+        {"label":"千万","path":"$.v","format":"token","tokenUnit":"qianwan"},
+        {"label":"亿","path":"$.v","format":"token","tokenUnit":"yi"},
+        {"label":"中文符号","path":"$.v","format":"token","tokenUnit":"亿"},
+        {"label":"自动","path":"$.v","format":"token","tokenUnit":"zh"}]}]}"#;
+    let (template, _) = parse_template(raw).expect("模板可解析");
+    let view = resolve(
+        &template,
+        Some(&sample(r#"{"v":71640000}"#)),
+        None,
+        &[],
+        &opts(),
+    );
+    let items = &view.blocks[0].body["items"];
+    assert_eq!(items[0]["text"], "71,640,000");
+    assert_eq!(items[1]["text"], "71640千");
+    assert_eq!(items[2]["text"], "7164万");
+    assert_eq!(items[3]["text"], "7.16千万");
+    assert_eq!(items[4]["text"], "0.72亿");
+    assert_eq!(items[5]["text"], "0.72亿");
+    assert_eq!(items[6]["text"], "7164万");
+}
+
+#[test]
+fn token_unit_unknown_value_falls_back_to_english() {
+    let raw = r#"{"version":1,"blocks":[{"type":"fields","fields":[
+        {"label":"x","path":"$.v","format":"token","tokenUnit":"随便写的"}]}]}"#;
+    let (template, _) = parse_template(raw).expect("模板可解析");
+    let view = resolve(
+        &template,
+        Some(&sample(r#"{"v":71640000}"#)),
+        None,
+        &[],
+        &opts(),
+    );
+    assert_eq!(view.blocks[0].body["items"][0]["text"], "71.64M");
+}
