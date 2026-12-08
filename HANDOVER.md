@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-12-08 · v2.1.42 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-12-08 · v2.1.43 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -309,6 +309,18 @@ Rust 侧的 `stdout.is_terminal()` 在 GUI 程序里也会返回 `false`（没 A
 修法：托盘走独立的进程内通道（`ActivationHub.system`），页面订阅数只统计 `events` 通道。
 新增「进程内组件要订阅页面 SSE」这类需求时，先想清楚会不会污染订阅计数。
 
+### 4.27 托盘双击不再做「是否已有页面」判断（v2.1.43，用户明确要求）
+
+托盘双击原来走「SSE 广播激活 + 800ms 内等页面 ack，没人接才回退默认浏览器」。
+用户开着多个浏览器/多个窗口时，这个判断经常找不到该 focus 的页面，
+表现就是**双击托盘图标没反应**。
+
+现在的行为（`tray.rs` 的 `tray_action_for` → `TrayAction::OpenBrowser`）：
+左键双击托盘图标 = 直接 `ShellExecuteW` 用系统默认浏览器打开 `http://127.0.0.1:<端口>`，
+**不做任何判断**，每次双击都开新标签页。鼠标映射的用意为「双击=打开界面」，不再隐含
+「复用已有标签」。`runtime::reveal_primary_window` 仍保留给「重复启动 exe」的交接路径
+（`handoff_to_existing_instance`）和托盘菜单的「打开界面」项使用。
+
 ---
 
 ## 五、构建与测试
@@ -323,7 +335,9 @@ cd rust && cargo check --workspace --all-targets --jobs 1
 cd rust && cargo build --release -p jitter-app --jobs 1
 ```
 
-Windows 本机编译务必 `set CARGO_PROFILE_DEV_DEBUG=0`，否则会 os error 1455。
+Windows 本机编译不用再手动设 `CARGO_PROFILE_DEV_DEBUG=0`：仓库 `rust/Cargo.toml` 已经写了
+`[profile.dev] debug = 0` / `[profile.test] debug = 0`（当初是为了避免 os error 1455，顺带让 CI 编译更快）。
+不要再把 debuginfo 改回来；临时要行号时可以 `CARGO_PROFILE_DEV_DEBUG=2 cargo test ...` 覆盖。
 
 **改动落点与对应测试**：
 
@@ -404,6 +418,16 @@ cd D:/fwd/code/Jitter
 ---
 
 ## 六、本轮已经做完的事（可以直接接手）
+
+### 6.0.25 v2.1.43 发布记录（托盘双击直接开浏览器）
+
+- 用户反馈：开着多个浏览器时，双击托盘图标有时没反应——原来的「SSE 激活 + 等页面 ack」
+  在多浏览器/多窗口下会 focus 到一个用户注意不到的标签，看起来像没响应。
+- 改为：左键双击托盘图标**直接**用系统默认浏览器打开 `http://127.0.0.1:<端口>`，
+  不做任何「是否已有页面」判断，每次双击开新标签页（`tray.rs`：`TrayAction::OpenBrowser`）。
+- 保留：托盘菜单「打开界面」、以及「重复启动 exe」的交接，仍走 `reveal_primary_window` 激活协议。
+- 测试：`tray::tests::left_double_click_opens_browser`；`cargo test -p jitter-app` 142 条全绿；
+  无 schema/数据变更。
 
 ### 6.0.24 v2.1.34 数据展示任务（声明式模板看板）
 
@@ -1132,4 +1156,5 @@ Linux x64 3,257,891 B、Linux arm64 3,229,429 B。
 - **README.md 面向用户**（怎么用、怎么排查、怎么升级），**本文面向维护者**（架构与约定）。
 - 改动命令、路径、字段名、环境变量、配置项时，两份文档都要核对。
 - 文档里不写「以后补」这类空洞句子；拿不准就去读代码。
+
 

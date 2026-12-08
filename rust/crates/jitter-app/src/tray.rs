@@ -1,8 +1,9 @@
 //! Windows 托盘：程序生成的 RGBA 占位图标 + 菜单。
 //!
 //! 菜单（右键）：打开界面 / 重启 / 开机自启（勾选）/ 退出。
-//! 左键行为：**只有双击**触发「激活已有界面」——先广播 runtime 激活事件让
-//! 页面自己 focus，约 800ms 内没有任何页面 ack 才回退 OS opener；
+//! 左键行为：**只有双击**触发「打开界面」——直接用系统默认浏览器打开
+//! `http://127.0.0.1:<端口>`，不判断是否已有页面在开着（多开浏览器/多标签页
+//! 下按「是否已有页面」去 focus 很容易找不到人，用户看到的就是双击没反应）。
 //! 单击不做任何事（`with_menu_on_left_click(false)` 也防止左键弹菜单）。
 //! muda 的菜单项是 Rc（不可跨线程），因此菜单事件与 Win32 消息统一在
 //! 托盘线程的一个循环里处理，不做跨线程转发。
@@ -25,15 +26,15 @@ pub enum TrayClick {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
-    /// 激活已有界面（SSE → 页面选举 → focus；无 ack 才 opener）。
-    Activate,
+    /// 直接用系统默认浏览器打开当前界面（不判断是否已有页面）。
+    OpenBrowser,
     Ignore,
 }
 
-/// 托盘动作映射：左键双击才激活；单击 / 右键一律忽略（右键交给系统菜单）。
+/// 托盘动作映射：左键双击才打开浏览器；单击 / 右键一律忽略（右键交给系统菜单）。
 pub fn tray_action_for(button: TrayButton, click: TrayClick) -> TrayAction {
     match (button, click) {
-        (TrayButton::Left, TrayClick::DoubleClickUp) => TrayAction::Activate,
+        (TrayButton::Left, TrayClick::DoubleClickUp) => TrayAction::OpenBrowser,
         _ => TrayAction::Ignore,
     }
 }
@@ -74,7 +75,7 @@ mod imp {
         let items: [&dyn IsMenuItem; 4] = [&open, &restart, &autostart, &exit];
         menu.append_items(&items)?;
         // 必须持有：TrayIcon 掉了托盘就消失。
-        // 左键显式不弹菜单：单击/双击只走激活语义。
+        // 左键显式不弹菜单：单击忽略，双击直接开浏览器。
         let _tray = TrayIconBuilder::new()
             .with_icon(icon)
             .with_tooltip("Jitter")
@@ -147,8 +148,8 @@ mod imp {
                     // 单击 / 按下 / 右键 / 拖动：一律不动作（右键由系统菜单处理）。
                     _ => TrayAction::Ignore,
                 };
-                if action == TrayAction::Activate {
-                    reveal_ui(port);
+                if action == TrayAction::OpenBrowser {
+                    open_browser(port);
                 }
             }
             unsafe { pump_messages_nonblocking() };
@@ -170,8 +171,8 @@ mod imp {
 
     static REVEAL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
-    /// 唤醒期间的防重入标记：线程退出或 panic 时自动复位，避免连续双击
-    /// 同时唤醒导致打开多个标签。
+    /// 唤醒期间的防重入标记：线程退出或 panic 时自动复位，避免连续点菜单
+    /// 同时唤醒导致打开多个标签（托盘双击不经过这里，按用户要求每次双击都开新页）。
     struct RevealGuard;
 
     impl Drop for RevealGuard {
@@ -359,10 +360,11 @@ mod tests {
     use super::{tray_action_for, TrayAction, TrayButton, TrayClick};
 
     #[test]
-    fn left_double_click_activates() {
+    fn left_double_click_opens_browser() {
+        // 双击托盘图标：直接用默认浏览器打开当前界面，不做「是否已有页面」判断。
         assert_eq!(
             tray_action_for(TrayButton::Left, TrayClick::DoubleClickUp),
-            TrayAction::Activate
+            TrayAction::OpenBrowser
         );
     }
 
