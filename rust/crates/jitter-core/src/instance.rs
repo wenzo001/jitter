@@ -32,7 +32,9 @@
 //! 升级后第一个生产实例会重新抢一次互斥体（此时没有旧实例在跑，无副作用）。
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 /// 默认实例名：生产实例。旧版行为以它为准。
 pub const DEFAULT_INSTANCE: &str = "prod";
@@ -233,6 +235,90 @@ fn env_or(env_key: &str, fallback: PathBuf) -> PathBuf {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 数据目录切换保护：记住上次成功启动用的数据库
+// ---------------------------------------------------------------------------
+//
+// 数据库默认路径 `data/app.db` 是相对「配置文件目录 → exe 所在目录」解析的
+// （见 config::base_dir_for）。这带来一个升级风险：用户把新版本解压到另一个
+// 目录再启动时，`data/` 会跟着新 exe 走，新目录下会新建一个空库，界面上就是
+// 「任务数据没了」——而旧数据其实还在旧目录里。
+//
+// 这里记录每次成功启动用的库路径；下次启动如果发现「当前库还不存在、但上次
+// 的库还在」，就沿用旧库，绝不静默换成一个空库。
+
+/// 上次运行使用的数据库路径记录。
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LastDbRecord {
+    schema: u8,
+    db_path: String,
+}
+
+/// 记录文件的 schema 版本。
+pub const LAST_DB_SCHEMA_VERSION: u8 = 1;
+/// 记录文件名（与 runtime 文件同目录，按实例隔离）。
+pub const LAST_DB_FILE_NAME: &str = "jitter.lastdb.json";
+
+/// 记录文件位置（生产实例在 `%APPDATA%\Jitter`，开发实例在 `...\Jitter-dev`）。
+pub fn last_db_file_path() -> PathBuf {
+    instance_config_dir().join(LAST_DB_FILE_NAME)
+}
+
+/// 从指定目录读上次使用的数据库路径（测试可指定临时目录）。
+pub fn read_last_db_path_in(dir: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(dir.join(LAST_DB_FILE_NAME)).ok()?;
+    let record: LastDbRecord = serde_json::from_str(&text).ok()?;
+    if record.schema != LAST_DB_SCHEMA_VERSION || record.db_path.trim().is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(record.db_path.trim()))
+}
+
+/// 读本实例上次成功启动使用的数据库路径。
+pub fn read_last_db_path() -> Option<PathBuf> {
+    read_last_db_path_in(&instance_config_dir())
+}
+
+/// 原子写入「本次成功启动使用的数据库」。
+pub fn remember_db_path_in(dir: &Path, db_path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let record = LastDbRecord {
+        schema: LAST_DB_SCHEMA_VERSION,
+        db_path: db_path.to_string_lossy().to_string(),
+    };
+    let text = serde_json::to_string(&record)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let target = dir.join(LAST_DB_FILE_NAME);
+    let temp = dir.join(format!("{LAST_DB_FILE_NAME}.tmp-{}", std::process::id()));
+    std::fs::write(&temp, text)?;
+    // Windows 的 std::fs::rename 走 MoveFileEx(REPLACE_EXISTING)，可直接覆盖旧记录。
+    std::fs::rename(&temp, &target)?;
+    Ok(())
+}
+
+/// 记录本实例本次成功启动使用的数据库。
+pub fn remember_db_path(db_path: &Path) -> std::io::Result<()> {
+    remember_db_path_in(&instance_config_dir(), db_path)
+}
+
+/// 数据目录切换保护（纯函数）。
+///
+/// 只有「当前解析出的库文件还不存在、而记录里上次用的库仍在」才返回旧路径：
+/// - 当前库已存在（哪怕是空库）→ 不切换，避免覆盖用户主动选择的新数据目录；
+/// - 上次的库已被删除/移走 → 不切换，没有可恢复的东西；
+/// - 记录与当前路径相同 → 不切换。
+pub fn recover_db_path(resolved: &Path, last: Option<&Path>) -> Option<PathBuf> {
+    if resolved.is_file() {
+        return None;
+    }
+    let last = last?;
+    if last == resolved || !last.is_file() {
+        return None;
+    }
+    Some(last.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +411,76 @@ mod tests {
             .is_some());
 
         std::fs::remove_dir_all(dir).expect("remove lock test dir");
+    }
+
+    /// 造一个临时的「配置目录 + data/app.db」，返回 (配置目录, 库文件)。
+    fn temp_state_and_db(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "jitter-lastdb-{}-{tag}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("state dir");
+        let db = dir.join("data").join("app.db");
+        std::fs::create_dir_all(db.parent().expect("data dir")).expect("data dir");
+        std::fs::write(&db, b"fake sqlite").expect("db file");
+        (dir, db)
+    }
+
+    #[test]
+    fn 记住并读回上次使用的数据库() {
+        let (dir, db) = temp_state_and_db("roundtrip");
+        assert_eq!(read_last_db_path_in(&dir), None, "首次没有记录");
+        remember_db_path_in(&dir, &db).expect("remember");
+        assert_eq!(read_last_db_path_in(&dir), Some(db.clone()));
+        // 再写一次（模拟每次启动刷新）仍然可覆盖。
+        let other = dir.join("data").join("other.db");
+        remember_db_path_in(&dir, &other).expect("overwrite");
+        assert_eq!(read_last_db_path_in(&dir), Some(other.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 记录文件损坏时不切换数据库() {
+        let (dir, db) = temp_state_and_db("corrupt");
+        std::fs::write(dir.join(LAST_DB_FILE_NAME), b"{not json").expect("corrupt write");
+        assert_eq!(read_last_db_path_in(&dir), None);
+        // 解析不出记录 → 不恢复；当前库已存在也永远不切换。
+        assert_eq!(recover_db_path(&db, read_last_db_path_in(&dir).as_deref()), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 当前库还不存在时沿用上次的库() {
+        // 升级把新版本放到了新目录：新目录下 data/app.db 不存在，旧库还在。
+        let (old_state, old_db) = temp_state_and_db("recover-old");
+        remember_db_path_in(&old_state, &old_db).expect("remember");
+        let new_db = old_state.join("new-install").join("data").join("app.db");
+        assert!(!new_db.is_file());
+        assert_eq!(
+            recover_db_path(&new_db, read_last_db_path_in(&old_state).as_deref()),
+            Some(old_db)
+        );
+    }
+
+    #[test]
+    fn 当前库已存在时不切换() {
+        let (dir, db) = temp_state_and_db("keep-current");
+        let current = dir.join("data").join("current.db");
+        std::fs::write(&current, b"current").expect("current db");
+        // 记录指向另一个存在的库，但当前库文件已存在 → 尊重当前路径。
+        assert_eq!(recover_db_path(&current, Some(&db)), None);
+    }
+
+    #[test]
+    fn 上次的库已不存在时不切换() {
+        let (dir, db) = temp_state_and_db("gone");
+        let missing = dir.join("data").join("gone.db");
+        assert_eq!(recover_db_path(&db, Some(&missing)), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

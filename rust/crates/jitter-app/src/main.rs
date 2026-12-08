@@ -41,7 +41,7 @@ fn apply_env_overrides(config: &mut jitter_core::config::AppConfig) {
             config.host = host;
         }
     }
-    if let Ok(value) = std::env::var("JITTER_DB_PATH") {
+    if let Ok(value) = std::env::var(jitter_core::config::DB_PATH_ENV) {
         let db_path = value.trim().to_string();
         if !db_path.is_empty() {
             config.db_path = db_path;
@@ -415,6 +415,33 @@ fn main() {
     config.db_path = jitter_core::config::resolve_db_path_absolute(&base_dir, &config.db_path)
         .to_string_lossy()
         .to_string();
+
+    // 数据目录切换保护：`data/app.db` 是相对 exe 目录解析的。升级时如果把新版本
+    // 解压到了另一个目录，新目录下会新建一个空库，用户看起来就是「任务数据没了」。
+    // 这里在上次成功启动的记录里找旧库：**当前库还不存在、旧库还在** 时沿用旧库。
+    // 显式指定了 `JITTER_DB_PATH`（运维/开发覆盖）时不干预。
+    let mut db_recovered_from: Option<String> = None;
+    let db_path_explicit = std::env::var(jitter_core::config::DB_PATH_ENV)
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false);
+    if !db_path_explicit {
+        let last = jitter_core::instance::read_last_db_path().or_else(|| {
+            match crate::runtime::read_runtime_file() {
+                crate::runtime::ParsedRuntime::V2(record) if !record.db_path.trim().is_empty() => {
+                    Some(std::path::PathBuf::from(record.db_path.trim()))
+                }
+                _ => None,
+            }
+        });
+        if let Some(recovered) = jitter_core::instance::recover_db_path(
+            std::path::Path::new(&config.db_path),
+            last.as_deref(),
+        ) {
+            db_recovered_from = Some(config.db_path.clone());
+            config.db_path = recovered.to_string_lossy().to_string();
+        }
+    }
+
     let log_dir = jitter_core::logging::log_dir(&config.db_path);
     init_tracing(&log_dir);
     install_panic_hook(&log_dir);
@@ -423,6 +450,15 @@ fn main() {
         tracing::info!("配置: {}", path.display());
     }
     tracing::info!("数据目录基准: {}", base_dir.display());
+    if let Some(previous) = db_recovered_from {
+        let message = format!(
+            "检测到历史数据库 {}；当前安装目录下还没有数据库，已自动沿用上次的库，避免升级后任务列表变空。原解析路径：{}",
+            config.db_path, previous
+        );
+        tracing::warn!("{message}");
+        crate::api::set_startup_error(&message);
+    }
+
     if let Some(error) = config_error {
         // 配置坏了不能让程序起不来，但必须让用户看见：健康检查会把它回报给界面，
         // 顶部会弹出「后台降级」横幅告诉他去修配置文件。
@@ -521,6 +557,13 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
     let init_path = db_path.clone();
     jitter_core::db::blocking(move || jitter_core::db::init_db(Some(&init_path))).await?;
     content_migration::enable_content_storage_writes().await?;
+    // 记录本次成功启动使用的库：下次启动如果发现当前目录是全新空库，
+    // 而这里记录的旧库还在，就会沿用它（数据目录切换保护）。
+    if let Err(error) =
+        jitter_core::instance::remember_db_path(std::path::Path::new(&db_path))
+    {
+        tracing::warn!("写入数据目录记录失败（不影响运行）：{error}");
+    }
     tracing::info!("数据库: {db_path}");
     tracing::info!(
         "运行日志: {}",
@@ -767,3 +810,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+

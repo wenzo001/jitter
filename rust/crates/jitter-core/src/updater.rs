@@ -980,11 +980,19 @@ where
 /// 拉起新版本。spawn 成功即表示系统已创建子进程；子进程会自行有界等待旧进程
 /// 释放单实例锁，父进程不能再等一个依赖抢锁才能产生的 ready 信号。
 fn spawn_successor(exe: &std::path::Path) -> Result<(), String> {
-    spawn_successor_using(exe, |command| spawn_detached(command).map(|_| ()))
+    // 交接时把当前数据库路径显式传给新进程：新进程即使因为工作目录/配置文件
+    // 探测结果不同，也不会换到另一个库（数据目录切换保护的第二道保险）。
+    let db_path = crate::config::get_active_config().db_path;
+    spawn_successor_using(
+        exe,
+        Some(db_path.as_str()),
+        |command| spawn_detached(command).map(|_| ()),
+    )
 }
 
 fn spawn_successor_using(
     exe: &std::path::Path,
+    db_path: Option<&str>,
     spawn: impl FnOnce(Command) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut command = Command::new(exe);
@@ -993,6 +1001,9 @@ fn spawn_successor_using(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    if let Some(db_path) = db_path.map(str::trim).filter(|path| !path.is_empty()) {
+        command.env(crate::config::DB_PATH_ENV, db_path);
+    }
     spawn(command)
 }
 
@@ -1389,7 +1400,7 @@ mod tests {
     #[test]
     fn successor_launch_does_not_wait_for_old_process_release() {
         let mut called = false;
-        spawn_successor_using(Path::new("unused-successor"), |command| {
+        spawn_successor_using(Path::new("unused-successor"), None, |command| {
             called = true;
             let expected: std::ffi::OsString = STARTUP_HANDOFF_MS.to_string().into();
             assert_eq!(
@@ -1407,6 +1418,40 @@ mod tests {
         })
         .expect("spawn success is sufficient");
         assert!(called);
+    }
+
+    #[test]
+    fn successor_launch_passes_the_current_database_path() {
+        // 升级交接必须把当前库路径显式传给新进程：即使新进程解析出的默认
+        // 数据目录不同（比如工作目录/配置文件探测差异），也不能换库。
+        spawn_successor_using(
+            Path::new("unused-successor"),
+            Some("D:\\data\\app.db"),
+            |command| {
+                assert_eq!(
+                    command
+                        .get_envs()
+                        .find(|(key, _)| *key == crate::config::DB_PATH_ENV),
+                    Some((
+                        std::ffi::OsStr::new(crate::config::DB_PATH_ENV),
+                        Some(std::ffi::OsStr::new("D:\\data\\app.db"))
+                    ))
+                );
+                Ok(())
+            },
+        )
+        .expect("spawn success is sufficient");
+        // 空路径不写环境变量，避免把未初始化的默认相对路径传给新进程。
+        spawn_successor_using(Path::new("unused-successor"), Some("   "), |command| {
+            assert_eq!(
+                command
+                    .get_envs()
+                    .find(|(key, _)| *key == crate::config::DB_PATH_ENV),
+                None
+            );
+            Ok(())
+        })
+        .expect("spawn success is sufficient");
     }
 
     #[test]

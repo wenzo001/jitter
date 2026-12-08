@@ -8,6 +8,10 @@ use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
+/// 环境变量：显式覆盖数据库路径（优先级高于配置文件）。
+/// 升级交接时也会用它把当前库路径传给新进程。
+pub const DB_PATH_ENV: &str = "JITTER_DB_PATH";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
