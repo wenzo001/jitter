@@ -1,0 +1,5 @@
+# 固定用 stable，避免本地/CI 因默认工具链漂移导致行为不一致。
+# CI 运行器镜像自带 Rust stable，因此这里不会触发额外下载（见 docs/ci-speedup.md）。
+[toolchain]
+channel = "stable"
+profile = "minimal"

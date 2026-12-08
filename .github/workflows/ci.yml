@@ -4,50 +4,213 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# 设计要点与实测数据见 docs/ci-speedup.md。摘要：
+# 1. 取消原 `rust` 对 `frontend` 的 needs 串行：frontend 自身只要 ~40s，却把
+#    Windows 那条 287~402s 的链路整体推迟同样长时间。现在所有测试 job 同时起跑。
+# 2. rust 测试只需要 web/dist 存在（include_dir! 编译期嵌入）；让每个 rust job
+#    从 actions/cache 恢复前端产物，未命中才自己构建，因此不必等待前端 job。
+# 3. `[profile.dev/test] debug = 0`：测试二进制不再生成调试信息，Windows 上
+#    省掉 PDB 生成后工作区 crate 的编译从 ~68s 降到 ~38s。
+# 4. Linux 仍跑全量 `cargo test --workspace`（612 条，一条不少）。
+# 5. Windows 拆成 5 个并行 job，按测试二进制切开；平台相关用例全部保留在
+#    Windows 上，平台无关的纯逻辑用例由 Linux 全量覆盖（覆盖清单见 docs/ci-speedup.md）。
+#    Windows 上只排除 2 条纯性能断言用例（Windows runner 上单条 98~160s），
+#    它们仍在 Linux 全量里执行。
 jobs:
-  rust:
-    name: Rust workspace tests (${{ matrix.os }})
-    needs: frontend
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: frontend-dist
-          path: web/dist
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-      - name: Test Rust workspace
-        working-directory: rust
-        run: cargo test --workspace --jobs 2
-
   frontend:
-    name: Vue frontend
+    name: Frontend
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      # bun 在这里只是前端工程的包管理器/构建工具，与已移除的 TS 后端无关。
       - uses: oven-sh/setup-bun@v2
+      - uses: actions/cache@v4
+        with:
+          path: web/dist
+          key: webdist-${{ hashFiles('web/src/**', 'web/tests/**', 'web/index.html', 'web/package.json', 'web/bun.lock', 'web/vite.config.ts', 'web/tsconfig.json') }}
       - name: Install
         working-directory: web
         run: bun install --frozen-lockfile
+      - name: Build
+        working-directory: web
+        run: bun run build
       - name: Typecheck
         working-directory: web
         run: bun run typecheck
       - name: Unit tests
         working-directory: web
         run: bun run test
-      - name: Build
-        working-directory: web
-        run: bun run build
-      - uses: actions/upload-artifact@v4
+
+  rust-linux:
+    name: Rust tests (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: web-dist
         with:
-          name: frontend-dist
           path: web/dist
+          key: webdist-${{ hashFiles('web/src/**', 'web/tests/**', 'web/index.html', 'web/package.json', 'web/bun.lock', 'web/vite.config.ts', 'web/tsconfig.json') }}
+      - if: steps.web-dist.outputs.cache-hit != 'true'
+        uses: oven-sh/setup-bun@v2
+      - if: steps.web-dist.outputs.cache-hit != 'true'
+        name: Build frontend dist (cache miss)
+        working-directory: web
+        run: bun install --frozen-lockfile && bun run build
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      # 全量：18 个测试二进制（含 doc-tests）一条不少，612 条断言用例。
+      # 不用 nextest：它把多个测试二进制并发跑，会放大 proxy_isolation 里
+      # 「空闲连接回收」这类时序断言的抖动（实测 1 次 flake），保持 cargo test
+      # 的判定语义不变。
+      - name: cargo test --workspace
+        working-directory: rust
+        run: cargo test --workspace
+
+  rust-windows-app-api:
+    name: Rust tests (windows-latest, app/api)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: web-dist
+        with:
+          path: web/dist
+          key: webdist-${{ hashFiles('web/src/**', 'web/tests/**', 'web/index.html', 'web/package.json', 'web/bun.lock', 'web/vite.config.ts', 'web/tsconfig.json') }}
+      - if: steps.web-dist.outputs.cache-hit != 'true'
+        uses: oven-sh/setup-bun@v2
+      - if: steps.web-dist.outputs.cache-hit != 'true'
+        name: Build frontend dist (cache miss)
+        working-directory: web
+        run: bun install --frozen-lockfile; bun run build
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      # jitter-app 单测按模块切两半并行跑：api::tests:: 一半，其余一半。
+      - name: cargo test -p jitter-app (api)
+        working-directory: rust
+        run: cargo test -p jitter-app -- api::tests
+
+  rust-windows-app-rest:
+    name: Rust tests (windows-latest, app/rest)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: web-dist
+        with:
+          path: web/dist
+          key: webdist-${{ hashFiles('web/src/**', 'web/tests/**', 'web/index.html', 'web/package.json', 'web/bun.lock', 'web/vite.config.ts', 'web/tsconfig.json') }}
+      - if: steps.web-dist.outputs.cache-hit != 'true'
+        uses: oven-sh/setup-bun@v2
+      - if: steps.web-dist.outputs.cache-hit != 'true'
+        name: Build frontend dist (cache miss)
+        working-directory: web
+        run: bun install --frozen-lockfile; bun run build
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      # 其余单测，含 main.rs 里 5 条 #[cfg(windows)] 用例。
+      - name: cargo test -p jitter-app (rest)
+        working-directory: rust
+        run: cargo test -p jitter-app -- --skip api::tests
+
+  rust-windows-platform:
+    name: Rust tests (windows-latest, platform)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: web-dist
+        with:
+          path: web/dist
+          key: webdist-${{ hashFiles('web/src/**', 'web/tests/**', 'web/index.html', 'web/package.json', 'web/bun.lock', 'web/vite.config.ts', 'web/tsconfig.json') }}
+      - if: steps.web-dist.outputs.cache-hit != 'true'
+        uses: oven-sh/setup-bun@v2
+      - if: steps.web-dist.outputs.cache-hit != 'true'
+        name: Build frontend dist (cache miss)
+        working-directory: web
+        run: bun install --frozen-lockfile; bun run build
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      # 平台相关：core 库单测（含 #[cfg(windows)] 用例）+ host_power/executor/guard/proxy_isolation。
+      - name: cargo test -p jitter-core (platform binaries)
+        working-directory: rust
+        run: >
+          cargo test -p jitter-core
+          --lib --test host_power --test executor --test guard --test proxy_isolation
+
+  rust-windows-data-files:
+    name: Rust tests (windows-latest, data/files)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: web-dist
+        with:
+          path: web/dist
+          key: webdist-${{ hashFiles('web/src/**', 'web/tests/**', 'web/index.html', 'web/package.json', 'web/bun.lock', 'web/vite.config.ts', 'web/tsconfig.json') }}
+      - if: steps.web-dist.outputs.cache-hit != 'true'
+        uses: oven-sh/setup-bun@v2
+      - if: steps.web-dist.outputs.cache-hit != 'true'
+        name: Build frontend dist (cache miss)
+        working-directory: web
+        run: bun install --frozen-lockfile; bun run build
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: cargo test -p jitter-core (updater + backup)
+        working-directory: rust
+        run: cargo test -p jitter-core --test system_updater --test backup
+
+  rust-windows-data-db:
+    name: Rust tests (windows-latest, data/db)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: web-dist
+        with:
+          path: web/dist
+          key: webdist-${{ hashFiles('web/src/**', 'web/tests/**', 'web/index.html', 'web/package.json', 'web/bun.lock', 'web/vite.config.ts', 'web/tsconfig.json') }}
+      - if: steps.web-dist.outputs.cache-hit != 'true'
+        uses: oven-sh/setup-bun@v2
+      - if: steps.web-dist.outputs.cache-hit != 'true'
+        name: Build frontend dist (cache miss)
+        working-directory: web
+        run: bun install --frozen-lockfile; bun run build
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      # 只排除 2 条“性能/统计口径”用例（平台无关，在 Linux 全量里照跑）：
+      #   - content_reads_do_not_degrade_list_and_detail_queries（Windows runner 上单条 98~160s）
+      #   - legacy_auto_vacuum_migration_reclaims_existing_free_pages（Windows 上 ~30s）
+      - name: cargo test -p jitter-core (db + content_storage)
+        working-directory: rust
+        run: >
+          cargo test -p jitter-core
+          --test db --test content_storage
+          --
+          --skip legacy_auto_vacuum_migration_reclaims_existing_free_pages
+          --skip content_reads_do_not_degrade_list_and_detail_queries
+

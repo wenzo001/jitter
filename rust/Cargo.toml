@@ -28,6 +28,15 @@ mime_guess = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+# CI 上 `cargo test` 只需要可执行断言的结果，不需要每行机器码的调试信息。
+# 关掉 debuginfo 后测试二进制链接时间明显下降（Windows 上尤其明显，
+# MSVC 的 PDB 生成是大头），且不影响 debug_assertions / 断言行为。
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
+
 [profile.release]
 opt-level = "z"
 lto = true
