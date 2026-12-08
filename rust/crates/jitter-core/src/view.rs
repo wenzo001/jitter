@@ -1797,13 +1797,19 @@ fn token_text_with(unit: Option<&str>, value: f64) -> String {
     }
 }
 
-/// 中文自动单位：≥1 亿 → `3.12亿`；≥1 万 → `7164万`；更小的数按整数千分位。
+/// 中文自动单位：按数量级依次用 亿 / 千万 / 万 / 千，再小就直接显示整数。
+///
+/// 例：`3.12亿`、`8.38千万`、`7164万`、`3.62千`、`123`。
 fn token_text_zh(value: f64) -> String {
     let abs = value.abs();
     if abs >= 100_000_000.0 {
         unit_text(value, 100_000_000.0, "亿")
+    } else if abs >= 10_000_000.0 {
+        unit_text(value, 10_000_000.0, "千万")
     } else if abs >= 10_000.0 {
         unit_text(value, 10_000.0, "万")
+    } else if abs >= 1_000.0 {
+        unit_text(value, 1_000.0, "千")
     } else {
         thousands(value, 0)
     }

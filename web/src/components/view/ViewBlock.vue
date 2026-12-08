@@ -65,8 +65,8 @@ function toneClass(tone?: string | null): string {
       <div v-for="item in items" :key="item.label" class="view-field-row" :class="toneClass(item.tone)">
         <span class="view-field-label">{{ item.label }}</span>
         <span class="view-field-value" :title="item.full">
-          <span class="cell-line">
-            <span v-if="item.percentText" class="cell-percent">{{ item.percentText }}</span>
+          <span class="cell-line" :title="item.full ?? undefined">
+            <span v-if="item.percentText" class="cell-percent" :title="item.full ?? undefined">{{ item.percentText }}</span>
             <span class="cell-value">{{ item.text }}</span>
           </span>
           <span v-if="item.sub" class="cell-sub">{{ item.sub }}</span>
@@ -91,8 +91,8 @@ function toneClass(tone?: string | null): string {
               :class="[{ 'has-sub': cell.sub }, toneClass(cell.tone)]"
               :title="cell.full ?? undefined"
             >
-              <div class="cell-line">
-                <span v-if="cell.percentText" class="cell-percent">{{ cell.percentText }}</span>
+              <div class="cell-line" :title="cell.full ?? undefined">
+                <span v-if="cell.percentText" class="cell-percent" :title="cell.full ?? undefined">{{ cell.percentText }}</span>
                 <span class="cell-value">{{ cell.text }}</span>
               </div>
               <div v-if="cell.sub" class="cell-sub">{{ cell.sub }}</div>

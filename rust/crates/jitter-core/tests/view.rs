@@ -727,15 +727,15 @@ fn token_unit_zh_uses_wan_and_yi() {
         "f":{"used":71640000,"limit":400000000}}"#;
     let view = resolve(&template, Some(&sample(body)), None, &[], &opts());
     let items = &view.blocks[0].body["items"];
-    assert_eq!(items[0]["text"], "7164万");
+    assert_eq!(items[0]["text"], "7.16千万");
     assert_eq!(items[1]["text"], "3.12亿");
     assert_eq!(items[2]["text"], "4亿");
     assert_eq!(items[3]["text"], "20亿");
-    assert_eq!(items[4]["text"], "3,623");
+    assert_eq!(items[4]["text"], "3.62千");
     // 不写 tokenUnit 时保持英文单位，向后兼容。
     assert_eq!(items[5]["text"], "71.64M");
     // used_of_limit 也吃同一套单位。
-    assert_eq!(items[6]["text"], "7164万 / 4亿");
+    assert_eq!(items[6]["text"], "7.16千万 / 4亿");
     assert_eq!(items[6]["percentText"], "17.91%");
     // 完整值仍然用千分位原始数字（悬停用）。
     assert_eq!(items[0]["full"], "71,640,000");
@@ -783,7 +783,7 @@ fn token_unit_supports_explicit_chinese_units() {
     assert_eq!(items[3]["text"], "7.16千万");
     assert_eq!(items[4]["text"], "0.72亿");
     assert_eq!(items[5]["text"], "0.72亿");
-    assert_eq!(items[6]["text"], "7164万");
+    assert_eq!(items[6]["text"], "7.16千万");
 }
 
 #[test]
