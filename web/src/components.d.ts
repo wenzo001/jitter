@@ -51,6 +51,7 @@ declare module 'vue' {
     ConditionBadge: typeof import('./components/task/ConditionBadge.vue')['default']
     ConditionFields: typeof import('./components/task/ConditionFields.vue')['default']
     ConfirmDialog: typeof import('./components/common/ConfirmDialog.vue')['default']
+    CopyButton: typeof import('./components/common/CopyButton.vue')['default']
     DatabaseDialog: typeof import('./components/dialogs/DatabaseDialog.vue')['default']
     DataViewPanel: typeof import('./components/view/DataViewPanel.vue')['default']
     DeleteTaskDialog: typeof import('./components/dialogs/DeleteTaskDialog.vue')['default']

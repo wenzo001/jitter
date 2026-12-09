@@ -5,6 +5,7 @@ import type { LogDetail, LogSummary } from '@/types/task'
 import { localizeBackendMessage } from '@/api/client'
 import { useLogsStore } from '@/stores/logs'
 import CodeBlock from '@/components/common/CodeBlock.vue'
+import CopyButton from '@/components/common/CopyButton.vue'
 
 const props = defineProps<{
   open: boolean
@@ -98,11 +99,17 @@ function notifySucceeded(notify: LogSummary): boolean {
       </div>
 
       <div v-if="summaryOf(detail)" class="detail-block">
-        <h4>{{ $t('logDetail.request') }}</h4>
+        <div class="block-head">
+          <h4>{{ $t('logDetail.request') }}</h4>
+          <CopyButton :text="summaryOf(detail)" />
+        </div>
         <pre>{{ summaryOf(detail) }}</pre>
       </div>
       <div v-if="detail.error" class="detail-block">
-        <h4>{{ $t('logDetail.error') }}</h4>
+        <div class="block-head">
+          <h4>{{ $t('logDetail.error') }}</h4>
+          <CopyButton :text="detail.error" />
+        </div>
         <pre style="color: var(--err)">{{ detail.error }}</pre>
       </div>
       <div v-if="detail.request_headers" class="detail-block">
@@ -136,11 +143,17 @@ function notifySucceeded(notify: LogSummary): boolean {
           <span class="notify-hint muted">{{ $t('logDetail.notifySectionHint') }}</span>
         </div>
         <div v-if="notifySummary(detail.notify)" class="detail-block">
-          <h4>{{ $t('logDetail.notifyRequest') }}</h4>
+          <div class="block-head">
+            <h4>{{ $t('logDetail.notifyRequest') }}</h4>
+            <CopyButton :text="notifySummary(detail.notify)" />
+          </div>
           <pre>{{ notifySummary(detail.notify) }}</pre>
         </div>
         <div v-if="detail.notify.error" class="detail-block">
-          <h4>{{ $t('logDetail.notifyError') }}</h4>
+          <div class="block-head">
+            <h4>{{ $t('logDetail.notifyError') }}</h4>
+            <CopyButton :text="detail.notify.error" />
+          </div>
           <pre style="color: var(--err)">{{ detail.notify.error }}</pre>
         </div>
         <div v-if="detail.notify.response_status !== null" class="detail-block">
@@ -157,6 +170,18 @@ function notifySucceeded(notify: LogSummary): boolean {
 </template>
 
 <style scoped>
+/* 小标题 + 右侧「复制」按钮排一行。 */
+.block-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.block-head h4 {
+  margin: 0;
+}
+
 /* 通知分区：跟上面的任务执行记录明确分开。 */
 .notify-section {
   margin-top: 18px;

@@ -17,6 +17,7 @@ const enUS: MessageSchema = {
     refresh: 'Refresh',
     retry: 'Retry',
     copy: 'Copy',
+    copyContent: 'Copy content',
     copied: 'Copied',
     gotIt: 'Got it',
     viewDetails: 'View details',
@@ -972,3 +973,4 @@ const enUS: MessageSchema = {
 }
 
 export default enUS
+

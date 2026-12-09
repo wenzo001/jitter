@@ -1,7 +1,7 @@
 /**
  * LogDetailDrawer 竞态回归：A→B 切换后，迟到的 A 响应不能覆盖 B。
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import type { LogDetail } from '@/types/task'
@@ -132,6 +132,102 @@ describe('LogDetailDrawer 请求代际保护', () => {
     const vm = wrapper.vm as any
     expect(vm.detail?.id).toBe(2)
     expect(vm.detail?.request_url).toBe('https://example.com/B')
+    wrapper.unmount()
+  })
+})
+/** 详情里的「一键复制」：请求头 / 响应头 / 请求体 / 响应体 / 请求行 / 错误。 */
+describe('LogDetailDrawer 一键复制', () => {
+  const writeText = vi.fn()
+
+  beforeEach(() => {
+    getLogDetail.mockReset()
+    setActivePinia(createPinia())
+    writeText.mockReset().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+  })
+
+  afterEach(() => {
+    Reflect.deleteProperty(navigator, 'clipboard')
+  })
+
+  function mountWith(detail: LogDetail) {
+    getLogDetail.mockResolvedValue({ log: detail })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    return mount(LogDetailDrawer, {
+      props: { open: true, logId: detail.id },
+      global: {
+        plugins: [i18n, pinia],
+        stubs: { 'a-drawer': { template: '<div><slot /></div>' } },
+      },
+    })
+  }
+
+  function blockOf(wrapper: ReturnType<typeof mount>, title: string) {
+    return wrapper
+      .findAll('.detail-block')
+      .find((block) => block.find('h4').exists() && block.find('h4').text() === title)
+  }
+
+  it('请求头 / 响应头 / 请求体 / 响应体都有一键复制，复制的内容与看到的一致', async () => {
+    const wrapper = mountWith({
+      ...detailOf(1, 'https://example.com/api'),
+      request_headers: 'accept: application/json\nx-trace: abc',
+      request_body: '{"q":1}',
+      response_headers: 'content-type: application/json',
+      response_body: '{"ok":true,"list":[1,2]}',
+    })
+    await flushPromises()
+
+    for (const title of ['请求头', '响应头', '请求体', '响应体']) {
+      const block = blockOf(wrapper, title)
+      expect(block, title).toBeTruthy()
+      expect(block!.find('.copy-button').exists(), title).toBe(true)
+    }
+
+    const headers = blockOf(wrapper, '请求头')!
+    await headers.find('.copy-button').trigger('click')
+    expect(writeText).toHaveBeenLastCalledWith('accept: application/json\nx-trace: abc')
+
+    const responseHeaders = blockOf(wrapper, '响应头')!
+    await responseHeaders.find('.copy-button').trigger('click')
+    expect(writeText).toHaveBeenLastCalledWith('content-type: application/json')
+
+    // 响应体复制的是排版后的 JSON（和界面上看到的一致）
+    const body = blockOf(wrapper, '响应体')!
+    await body.find('.copy-button').trigger('click')
+    expect(writeText).toHaveBeenLastCalledWith('{\n  "ok": true,\n  "list": [\n    1,\n    2\n  ]\n}')
+    wrapper.unmount()
+  })
+
+  it('请求行（方法 + URL）也能一键复制', async () => {
+    const wrapper = mountWith(detailOf(1, 'https://example.com/api?x=1'))
+    await flushPromises()
+    const request = blockOf(wrapper, '请求')!
+    expect(request.find('.copy-button').exists()).toBe(true)
+    await request.find('.copy-button').trigger('click')
+    expect(writeText).toHaveBeenLastCalledWith('GET https://example.com/api?x=1')
+    wrapper.unmount()
+  })
+
+  it('错误信息也能一键复制', async () => {
+    const wrapper = mountWith({ ...detailOf(1, 'https://example.com/api'), error: '连接被拒绝' })
+    await flushPromises()
+    const error = blockOf(wrapper, '错误')!
+    expect(error.find('.copy-button').exists()).toBe(true)
+    await error.find('.copy-button').trigger('click')
+    expect(writeText).toHaveBeenLastCalledWith('连接被拒绝')
+    wrapper.unmount()
+  })
+
+  it('没有请求头/响应体等空内容时不出现复制按钮', async () => {
+    const wrapper = mountWith(detailOf(1, 'https://example.com/api'))
+    await flushPromises()
+    // detailOf 默认 headers/body 全是 null：整页只剩「请求」行一个复制按钮。
+    expect(wrapper.findAll('.copy-button')).toHaveLength(1)
     wrapper.unmount()
   })
 })

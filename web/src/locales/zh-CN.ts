@@ -21,6 +21,7 @@ const zhCN = {
     refresh: '刷新',
     retry: '重试',
     copy: '复制',
+    copyContent: '复制内容',
     copied: '已复制',
     gotIt: '知道了',
     viewDetails: '查看详情',
@@ -934,3 +935,4 @@ const zhCN = {
 }
 
 export default zhCN
+

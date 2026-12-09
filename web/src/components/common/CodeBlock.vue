@@ -23,6 +23,7 @@ import sql from 'highlight.js/lib/languages/sql'
 import xml from 'highlight.js/lib/languages/xml'
 import yaml from 'highlight.js/lib/languages/yaml'
 import { prettyJson } from '@/utils/format'
+import CopyButton from '@/components/common/CopyButton.vue'
 import 'highlight.js/styles/github.css'
 
 hljs.registerLanguage('bash', bash)
@@ -36,14 +37,19 @@ hljs.registerLanguage('sql', sql)
 hljs.registerLanguage('xml', xml)
 hljs.registerLanguage('yaml', yaml)
 
-const props = defineProps<{
-  /** 原始文本。 */
-  text: string | null | undefined
-  /** 语言提示（如 'bash'）；给了就优先按它高亮。 */
-  language?: string | null
-  /** 文本为空时显示的内容。 */
-  empty?: string
-}>()
+const props = withDefaults(
+  defineProps<{
+    /** 原始文本。 */
+    text: string | null | undefined
+    /** 语言提示（如 'bash'）；给了就优先按它高亮。 */
+    language?: string | null
+    /** 文本为空时显示的内容。 */
+    empty?: string
+    /** 是否显示「一键复制」按钮（复制的是展示出来的文本，JSON 为排版后的）。 */
+    copyable?: boolean
+  }>(),
+  { copyable: true },
+)
 
 /** 语言名 → highlight.js 的语言 id。 */
 const LANG_ALIAS: Record<string, string> = {
@@ -153,19 +159,51 @@ function escapeHtml(value: string): string {
 </script>
 
 <template>
-  <pre v-if="hasContent" class="code-block"><code v-html="rendered.html" /></pre>
+  <div v-if="hasContent" class="code-shell">
+    <div class="code-head">
+      <span v-if="rendered.language !== 'plaintext'" class="code-lang">
+        {{ rendered.language }}
+      </span>
+      <CopyButton v-if="props.copyable" :text="rendered.text" />
+    </div>
+    <pre class="code-block"><code v-html="rendered.html" /></pre>
+  </div>
   <p v-else class="code-empty muted">{{ props.empty ?? '' }}</p>
 </template>
 
 <style scoped>
+.code-shell {
+  border: 1px solid #e6e9ef;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 26px;
+  padding: 1px 8px 1px 10px;
+  background: #eff2f6;
+  border-bottom: 1px solid #e6e9ef;
+}
+
+.code-lang {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  text-transform: uppercase;
+  user-select: none;
+}
+
 .code-block {
   margin: 0;
   max-height: 460px;
   overflow: auto;
   padding: 10px 12px;
-  border-radius: 8px;
   background: #f6f8fa;
-  border: 1px solid #e6e9ef;
   font-family: var(--mono);
   font-size: 12px;
   line-height: 1.65;

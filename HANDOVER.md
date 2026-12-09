@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-12-08 · v2.1.43 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-12-09 · v2.1.44 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -418,6 +418,19 @@ cd D:/fwd/code/Jitter
 ---
 
 ## 六、本轮已经做完的事（可以直接接手）
+
+### 6.0.26 v2.1.44 发布记录（执行详情一键复制）
+
+- 新增 `components/common/CopyButton.vue`：优先 `navigator.clipboard.writeText`，
+  失败降级 `document.execCommand('copy')`，复制后 1.5s 内显示「已复制」。
+- `CodeBlock.vue` 增加可选头部条（语言标签 + 复制按钮），默认 `copyable`，复制的是
+  展示出来的文本（JSON 为排版后的）；空内容不渲染按钮。日志详情里的请求头/请求体/
+  响应头/响应体、试跑对话框的响应体都因此获得一键复制。
+- `LogDetailDrawer.vue` 的请求行（方法 + URL）、错误信息、通知请求/错误也加了复制按钮。
+- i18n：`common.copy` / `common.copied` / 新增 `common.copyContent`（中英双语）。
+- 测试：`tests/code-block.test.ts` +5、`tests/log-detail-drawer.test.ts` +4（共 264 条全绿）；
+  另用 Playwright 实机验证：请求头 / 响应头 / 响应体（排版后 JSON）/ 请求行复制内容与
+  界面一致、按钮显示「已复制」、无页面异常。无 schema / 后端改动。
 
 ### 6.0.25 v2.1.43 发布记录（托盘双击直接开浏览器）
 
@@ -1156,5 +1169,6 @@ Linux x64 3,257,891 B、Linux arm64 3,229,429 B。
 - **README.md 面向用户**（怎么用、怎么排查、怎么升级），**本文面向维护者**（架构与约定）。
 - 改动命令、路径、字段名、环境变量、配置项时，两份文档都要核对。
 - 文档里不写「以后补」这类空洞句子；拿不准就去读代码。
+
 
 
