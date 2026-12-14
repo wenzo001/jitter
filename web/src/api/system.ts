@@ -55,6 +55,11 @@ export function quitApp(): Promise<{ ok: boolean }> {
   return request('/api/quit', { method: 'POST' })
 }
 
+/** 重启：服务端先拉起新进程再退出，页面需要自己轮询 /api/health 等它就绪。 */
+export function restartApp(): Promise<{ ok: boolean; pid?: number }> {
+  return request('/api/restart', { method: 'POST', timeoutMs: 10_000 })
+}
+
 export function health(): Promise<{ ok: boolean; now: number }> {
   return request('/api/health', { timeoutMs: 3_000 })
 }

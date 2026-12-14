@@ -6,10 +6,11 @@ import type { MenuProps } from 'antdv-next'
 import zhCN from 'antdv-next/locale/zh_CN'
 import enUS from 'antdv-next/locale/en_US'
 import { getTask, resumeTask, runTask, startTask, stopTask } from '@/api/tasks'
-import { BACKEND_MARKERS } from '@/api/client'
+import { BACKEND_MARKERS, setUnauthorizedHandler } from '@/api/client'
 import type { Task } from '@/types/task'
 import type { TestBenchConfig } from '@/types/testbench'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
 import { useDiagnosticsStore } from '@/stores/diagnostics'
 import { useLogsStore } from '@/stores/logs'
 import { useTasksStore } from '@/stores/tasks'
@@ -37,10 +38,14 @@ import TemplateManagerDialog from '@/components/view/TemplateManagerDialog.vue'
 import { useViewStore } from '@/stores/view'
 import ErrorBoundary from '@/components/common/ErrorBoundary.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import LoginGate from '@/components/auth/LoginGate.vue'
 
 const { t, locale } = useI18n()
 
 const app = useAppStore()
+const auth = useAuthStore()
+// 会话失效（Cookie 过期 / 换了 IP / 被踢）时由接口层通知这里回登录页。
+setUnauthorizedHandler(() => auth.onUnauthorized())
 const diagnostics = useDiagnosticsStore()
 const tasks = useTasksStore()
 const logs = useLogsStore()
@@ -487,7 +492,8 @@ watch(visibility, (state) => {
   void app.loadHoliday()
 })
 
-onMounted(async () => {
+/** 首屏数据加载：只有过了登录门才执行（未登录时一个业务请求都不发）。 */
+async function bootstrap(): Promise<void> {
   await app.loadConfig()
   try {
     await tasks.load()
@@ -504,7 +510,28 @@ onMounted(async () => {
     resumeMetrics()
   }
   diagnostics.startHealthPolling()
+}
+
+onMounted(async () => {
+  // 先问一次「有没有开访问密码、这个浏览器登录了没有」；
+  // 门没开就什么都不加载：未登录的人拿不到任何业务数据，界面也不会闪一下再跳走。
+  await auth.load()
+  if (auth.gateOpen) return
+  await bootstrap()
 })
+
+// 会话在使用中途失效（过期 / 换 IP / 被踢）：登录门会盖上，这里顺手停掉轮询，
+// 免得后台继续对着 401 空转。登录成功后由 LoginGate 的 @authenticated 重新 bootstrap。
+watch(
+  () => auth.gateOpen,
+  (open) => {
+    if (!open) return
+    pauseTick()
+    pausePoll()
+    pauseMetrics()
+    diagnostics.stopHealthPolling()
+  },
+)
 
 onBeforeUnmount(() => {
   // 卸载即清场：三个定时器 + health 轮询（含可见性监听）全部停掉，不留悬垂回调。
@@ -512,12 +539,15 @@ onBeforeUnmount(() => {
   pausePoll()
   pauseMetrics()
   diagnostics.stopHealthPolling()
+  setUnauthorizedHandler(null)
 })
 </script>
 
 <template>
   <a-config-provider :locale="antLocale" :theme="theme">
-    <div class="app-shell">
+    <!-- 开了访问密码且当前浏览器没登录：只渲染登录页，不渲染主界面。 -->
+    <LoginGate v-if="auth.gateOpen" @authenticated="bootstrap" />
+    <div v-else class="app-shell">
       <header class="app-topbar">
         <div class="topbar-inner">
           <div class="brand">

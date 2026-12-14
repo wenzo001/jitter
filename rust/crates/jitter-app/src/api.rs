@@ -5,8 +5,8 @@
 use crate::scheduler;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, Request};
-use axum::http::{header, StatusCode};
+use axum::extract::{ConnectInfo, Path, Query, Request};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -2459,9 +2459,28 @@ async fn system_holiday_month(
 }
 
 /// 数据库里的全部表（只读浏览用）。
+/// 数据库浏览器里隐藏的表。
+///
+/// 为什么：`auth_credential.hash` 是密码哈希、`auth_sessions.token_hash` 是会话哈希。
+/// 它们本身不可逆，但没有任何理由让界面把它们读出来——用户要的是「数据库里扫不出来」，
+/// 那么应用自己的浏览功能也不该显示。会话在「设置 → 访问密码」里有脱敏列表。
+const HIDDEN_DATABASE_TABLES: [&str; 2] = ["auth_credential", "auth_sessions"];
+
+fn is_hidden_table(table: &str) -> bool {
+    HIDDEN_DATABASE_TABLES
+        .iter()
+        .any(|hidden| hidden.eq_ignore_ascii_case(table.trim()))
+}
+
 async fn database_tables() -> Response {
     match db::blocking(|| db::list_database_tables()).await {
-        Ok(tables) => AxumJson(json!({ "tables": tables })).into_response(),
+        Ok(tables) => {
+            let visible: Vec<_> = tables
+                .into_iter()
+                .filter(|table| !is_hidden_table(&table.name))
+                .collect();
+            AxumJson(json!({ "tables": visible })).into_response()
+        }
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
     }
 }
@@ -2477,6 +2496,9 @@ async fn database_rows(
     else {
         return bad_request("缺少 table 参数");
     };
+    if is_hidden_table(table) {
+        return error_response(StatusCode::NOT_FOUND, "表不存在".to_string());
+    }
     let table = table.to_string();
     let limit = params
         .get("limit")
@@ -2809,15 +2831,23 @@ async fn test_run_detail(Path(id): Path<String>) -> Response {
 }
 
 /// 健康检查：顺带回报运行时长、路径与最近一次错误，界面据此提示用户。
-async fn health() -> Response {
+async fn health(peer: Option<ConnectInfo<std::net::SocketAddr>>, headers: HeaderMap) -> Response {
     // 「数据库能不能读」必须真的在数据库上探一次，读不动就报 503。
     let db_ok = db::blocking(|| Ok(db::list_tasks().is_ok()))
         .await
         .unwrap_or(false);
-    health_response(db_ok)
+    // 这个接口在登录前也要能访问（探活、登录页显示在线状态），
+    // 所以它挂着「未登录时只回最小信息」的裁剪逻辑，见 health_response。
+    let authenticated = crate::auth::request_authenticated(peer, &headers).await;
+    health_response(db_ok, authenticated)
 }
 
-fn health_response(db_ok: bool) -> Response {
+/// `authenticated = false` 时只回「服务还活着」的最小信息。
+///
+/// 为什么裁剪：`dbPath` / `logDir` / `lastError` 是本机路径与内部错误，
+/// 没必要给一个还没通过访问密码的人看。`preventSleep` 留下——前端靠它显示防休眠状态，
+/// 且不含任何路径。
+fn health_response(db_ok: bool, authenticated: bool) -> Response {
     let config = get_active_config();
     let last_error = last_error_slot()
         .lock()
@@ -2828,25 +2858,25 @@ fn health_response(db_ok: bool) -> Response {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (
-        status,
-        AxumJson(json!({
-            "ok": db_ok,
-            "now": executor::now_ms(),
-            "version": jitter_core::VERSION,
-            "uptimeMs": started_at().elapsed().as_millis() as u64,
-            "dbOk": db_ok,
-            "dbPath": config.db_path,
-            "logDir": jitter_core::logging::log_dir(&config.db_path).to_string_lossy().to_string(),
-            "lastError": match last_error {
-                Some((at, message)) => json!({ "at": at, "message": message }),
-                None => Json::Null,
-            },
-            // 防休眠真实读数：health 轮询顺带回报 active/degraded。
-            "preventSleep": prevent_sleep_status_json(),
-        })),
-    )
-        .into_response()
+    let mut payload = json!({
+        "ok": db_ok,
+        "now": executor::now_ms(),
+        "version": jitter_core::VERSION,
+        "uptimeMs": started_at().elapsed().as_millis() as u64,
+        "dbOk": db_ok,
+        // 防休眠真实读数：health 轮询顺带回报 active/degraded。
+        "preventSleep": prevent_sleep_status_json(),
+    });
+    if authenticated {
+        payload["dbPath"] = json!(config.db_path);
+        payload["logDir"] =
+            json!(jitter_core::logging::log_dir(&config.db_path).to_string_lossy().to_string());
+        payload["lastError"] = match last_error {
+            Some((at, message)) => json!({ "at": at, "message": message }),
+            None => Json::Null,
+        };
+    }
+    (status, AxumJson(payload)).into_response()
 }
 
 /// 运行日志文件列表（界面「运行日志」面板用）。
@@ -2984,9 +3014,31 @@ async fn set_autostart_handler(AxumJson(body): AxumJson<AutostartBody>) -> Respo
 }
 
 /// 退出：托盘菜单与设置页共用。
+///
+/// 取消退出令牌会走同一条优雅关停路径（先停止接新请求、等在途请求结束）。
 async fn quit() -> Response {
     crate::quit_token().cancel();
     AxumJson(json!({ "ok": true })).into_response()
+}
+
+/// 重启：先拉起替代进程（它会等端口与单实例锁），再退出自己。
+///
+/// 为什么不直接 `exec` 自己：新进程需要等旧进程释放端口与单实例锁，
+/// 这段「交接」在启动侧已经有成熟实现（`JITTER_STARTUP_HANDOFF_MS`），复用即可。
+async fn restart() -> Response {
+    match crate::service::spawn_replacement() {
+        Ok(pid) => {
+            tracing::info!("收到页面重启请求，已拉起新进程 pid {pid}");
+            let cancelled = crate::quit_token().clone();
+            // 先让响应发出去，再关停（否则页面拿不到 200，只能看到连接被断开）。
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                cancelled.cancel();
+            });
+            AxumJson(json!({ "ok": true, "pid": pid })).into_response()
+        }
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3097,6 +3149,17 @@ async fn restart_service_after_restore(db_path: &str) -> Result<(), String> {
         .await
         .map_err(|error| format!("调度重新启动失败：{error:#}"))?;
     crate::content_migration::notify_content_storage_migration();
+    // 恢复会把整个库换掉：密码、会话、authMode 全都跟着换了。
+    // 不失效缓存的话，运行中的进程会继续用旧模式判断——
+    // 旧模式是 enabled 而新库没有密码 → 所有人都登不进去；
+    // 旧模式是 disabled 而新库有密码 → 鉴权形同虚设，直到重启为止。
+    jitter_core::auth::invalidate_mode_cache();
+    let _ = db::blocking(|| {
+        // 顺手预热新库的模式，避免第一个请求替我们查库。
+        jitter_core::auth::cached_mode();
+        Ok(())
+    })
+    .await;
     Ok(())
 }
 
@@ -3382,7 +3445,44 @@ fn split_host_port(value: &str) -> Option<(&str, Option<u16>)> {
     }
 }
 
-fn host_is_allowed(host_header: &str, bound_host: &str, actual_port: u16) -> bool {
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// 是否是合法的 DNS 主机名（RFC 1123 标签规则）。
+///
+/// 绑定 `0.0.0.0` 时要放行内网域名（`http://jitter.corp.local:8080`），
+/// 但又不能放行任意字符串——Host 头是请求方可控的，乱收等于默认信任所有人。
+fn is_dns_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+/// Host 头是否可接受。
+///
+/// 规则（按优先级）：
+/// 1. 端口必须与实际监听端口一致（这一条永远生效，DNS rebinding 的强度不降）；
+/// 2. 配了 `allowedHosts` 就只认名单里的主机名，外加回环地址（本机排查用）；
+/// 3. 绑定回环地址时只认回环主机名（与旧版行为一致）；
+/// 4. 绑定通配地址（`0.0.0.0` / `::`）时放行任意具体 IP 与合法主机名——
+///    这是服务器部署的常态，内网里用 IP 或用域名访问都要能开；
+/// 5. 绑定具体地址时只认该地址。
+fn host_is_allowed(
+    host_header: &str,
+    bound_host: &str,
+    actual_port: u16,
+    allowed_hosts: &[String],
+) -> bool {
     let Some((host, port)) = split_host_port(host_header) else {
         return false;
     };
@@ -3397,14 +3497,20 @@ fn host_is_allowed(host_header: &str, bound_host: &str, actual_port: u16) -> boo
         .trim_matches('[')
         .trim_matches(']')
         .to_ascii_lowercase();
-    let loopback = matches!(bound.as_str(), "localhost" | "127.0.0.1" | "::1");
-    if loopback {
-        return matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1");
+    if !allowed_hosts.is_empty() {
+        return is_loopback_host(&host)
+            || allowed_hosts
+                .iter()
+                .any(|allowed| allowed.trim().eq_ignore_ascii_case(&host));
+    }
+    if is_loopback_host(&bound) {
+        return is_loopback_host(&host);
     }
     if matches!(bound.as_str(), "0.0.0.0" | "::") {
-        return host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| !ip.is_unspecified());
+        return match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => !ip.is_unspecified(),
+            Err(_) => is_dns_hostname(&host),
+        };
     }
     host == bound
 }
@@ -3470,7 +3576,7 @@ async fn local_boundary_middleware(request: Request, next: Next) -> Response {
     else {
         return (StatusCode::FORBIDDEN, "缺少 Host 请求头").into_response();
     };
-    if !host_is_allowed(host, &config.host, port) {
+    if !host_is_allowed(host, &config.host, port, &config.allowed_hosts) {
         return (StatusCode::FORBIDDEN, "Host 与本机监听地址不匹配").into_response();
     }
     if let Some(origin) = request
@@ -3540,6 +3646,7 @@ pub fn build_router() -> Router {
         .route("/api/database/rows", get(database_rows))
         .route("/api/system/autostart", post(set_autostart_handler))
         .route("/api/quit", post(quit))
+        .route("/api/restart", post(restart))
         .route("/api/backup/list", get(backup_list))
         .route("/api/backup", post(backup_create))
         .route("/api/backup/download", get(backup_download))
@@ -3550,8 +3657,12 @@ pub fn build_router() -> Router {
         .route("/api/update/progress", get(update_progress))
         .route("/api/update/apply", post(update_apply))
         .merge(crate::runtime::runtime_router())
+        .merge(crate::auth::auth_router())
         // 备份导入可能携带大文件（数据库快照）。
         .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024))
+        // 访问密码：必须在 `merge` 之后挂，否则运行时路由会绕过鉴权。
+        // 顺序：local_boundary（最外层，最便宜）→ 鉴权 → 路由。
+        .layer(middleware::from_fn(crate::auth::require_session))
         .layer(middleware::from_fn(local_boundary_middleware))
 }
 
@@ -3656,7 +3767,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn health_reports_prevent_sleep_status() {
         jitter_core::host::set_prevent_sleep(false);
-        let response = health_response(true);
+        let response = health_response(true, true);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("body");
@@ -4805,6 +4916,75 @@ pub(crate) mod tests {
         ACTUAL_PORT.store(previous_port, Ordering::Relaxed);
     }
 
+    /// 恢复备份会把整个库换掉，密码模式缓存必须跟着刷新。
+    ///
+    /// 不刷新会有两个方向的真实事故：
+    /// - 旧模式 enabled、新库没有密码 → 所有人（含管理员）被挡在登录页且无法登录；
+    /// - 旧模式 disabled、新库有密码 → 鉴权直接失效，直到有人重启进程才发现。
+    #[tokio::test]
+    async fn restoring_a_backup_refreshes_the_access_password_mode_cache() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let previous_config = get_active_config();
+        let dir = std::env::temp_dir().join(format!("jitter-auth-restore-{}", uuid()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db_path = dir.join("app.db");
+        let db_text = db_path.to_string_lossy().to_string();
+        let mut config = previous_config.clone();
+        config.host = "127.0.0.1".to_string();
+        config.db_path = db_text.clone();
+        config.bind_session_to_ip = false;
+        jitter_core::config::set_active_config(config);
+        db::init_db(Some(&db_text)).expect("init db");
+        jitter_core::auth::invalidate_mode_cache();
+
+        // 1) 先做一份「没有访问密码」的备份（相当于旧版本留下的备份）。
+        let backup = jitter_core::backup::create_backup(
+            &db_path,
+            jitter_core::executor::now_ms(),
+        )
+        .expect("create backup");
+
+        // 2) 当前库开启访问密码，让缓存进入 enabled。
+        jitter_core::auth::set_password("abcd1234").expect("set password");
+        jitter_core::auth::invalidate_mode_cache();
+        assert_eq!(
+            jitter_core::auth::cached_mode(),
+            jitter_core::auth::AuthMode::Enabled
+        );
+
+        // 3) 恢复那份没有密码的备份。
+        db::close_db();
+        let backup_path =
+            jitter_core::backup::validate_restore_backup(&db_path, &backup.name).expect("validate");
+        jitter_core::backup::swap_database_with_version(&db_path, &backup_path, db::SCHEMA_VERSION)
+            .expect("swap db");
+        restart_service_after_restore(&db_text).await.expect("restart");
+
+        // 4) 缓存必须回到 disabled，且库确实没有密码了（否则要么锁死要么放行）。
+        assert_eq!(
+            jitter_core::auth::cached_mode(),
+            jitter_core::auth::AuthMode::Disabled,
+            "恢复后必须按新库的模式判断"
+        );
+        assert_eq!(db::auth_credential_hash().expect("hash"), None);
+
+        scheduler::stop().await;
+        db::close_db();
+        jitter_core::auth::invalidate_mode_cache();
+        jitter_core::config::set_active_config(previous_config);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn database_browser_hides_the_auth_tables() {
+        // 密码哈希与会话哈希不该被界面读出来（用户要的是「库里扫不出来」）。
+        assert!(is_hidden_table("auth_credential"));
+        assert!(is_hidden_table(" auth_sessions "));
+        assert!(is_hidden_table("AUTH_CREDENTIAL"));
+        assert!(!is_hidden_table("tasks"));
+        assert!(!is_hidden_table("settings"));
+    }
+
     #[tokio::test]
     async fn manual_run_distinguishes_missing_tasks_from_busy_tasks() {
         let _serial = TEST_CONFIG_LOCK.lock().await;
@@ -5495,10 +5675,27 @@ pub(crate) mod tests {
 
     #[test]
     fn browser_boundary_rejects_foreign_hosts_and_origins() {
-        assert!(host_is_allowed("127.0.0.1:3000", "127.0.0.1", 3000));
-        assert!(host_is_allowed("localhost:3000", "127.0.0.1", 3000));
-        assert!(!host_is_allowed("evil.example:3000", "127.0.0.1", 3000));
-        assert!(!host_is_allowed("127.0.0.1:4000", "127.0.0.1", 3000));
+        let none: &[String] = &[];
+        assert!(host_is_allowed("127.0.0.1:3000", "127.0.0.1", 3000, none));
+        assert!(host_is_allowed("localhost:3000", "127.0.0.1", 3000, none));
+        assert!(!host_is_allowed("evil.example:3000", "127.0.0.1", 3000, none));
+        assert!(!host_is_allowed("127.0.0.1:4000", "127.0.0.1", 3000, none));
+
+        // 绑定通配地址（服务器部署）时：内网 IP 和内网域名都要能访问，
+        // 但端口仍然必须精确匹配，且非法主机名不能放行。
+        let none: &[String] = &[];
+        assert!(host_is_allowed("10.1.2.3:8080", "0.0.0.0", 8080, none));
+        assert!(host_is_allowed("jitter.corp.local:8080", "0.0.0.0", 8080, none));
+        assert!(host_is_allowed("jitter:8080", "0.0.0.0", 8080, none));
+        assert!(!host_is_allowed("jitter.corp.local:9090", "0.0.0.0", 8080, none));
+        assert!(!host_is_allowed("0.0.0.0:8080", "0.0.0.0", 8080, none));
+        assert!(!host_is_allowed("bad_name*:8080", "0.0.0.0", 8080, none));
+
+        // 配了白名单就只认白名单（回环始终可用，便于本机排查）。
+        let allow = vec!["jitter.corp.local".to_string()];
+        assert!(host_is_allowed("jitter.corp.local:8080", "0.0.0.0", 8080, &allow));
+        assert!(host_is_allowed("127.0.0.1:8080", "0.0.0.0", 8080, &allow));
+        assert!(!host_is_allowed("other.corp.local:8080", "0.0.0.0", 8080, &allow));
 
         assert!(origin_is_allowed("http://127.0.0.1:3000", "127.0.0.1:3000"));
         assert!(origin_is_allowed("http://localhost:3000", "localhost:3000"));
@@ -5509,9 +5706,9 @@ pub(crate) mod tests {
 
     #[test]
     fn health_is_not_ok_when_the_database_is_unreadable() {
-        assert_eq!(health_response(true).status(), StatusCode::OK);
+        assert_eq!(health_response(true, true).status(), StatusCode::OK);
         assert_eq!(
-            health_response(false).status(),
+            health_response(false, true).status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
     }

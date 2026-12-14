@@ -29,7 +29,15 @@ export function preventSleepStatusKey(status?: PreventSleepStatus | null): strin
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { BackupEntry, HolidayDay, HolidayYearMeta, Settings, UpdateInfo, UpdateProgress } from '@/types/system'
-import { getSettings, updateSettings, quitApp, setAutostart } from '@/api/system'
+import { getSettings, updateSettings, quitApp, restartApp, setAutostart } from '@/api/system'
+import {
+  changePassword,
+  deleteSession,
+  disablePassword,
+  enablePassword,
+  listSessions,
+  type AuthSessionInfo,
+} from '@/api/auth'
 import { BACKEND_MARKERS } from '@/api/client'
 import {
   applyUpdate as applyUpdateApi,
@@ -45,6 +53,7 @@ import {
 import { useAppStore } from '@/stores/app'
 import { useTasksStore } from '@/stores/tasks'
 import { useLogsStore } from '@/stores/logs'
+import { useAuthStore } from '@/stores/auth'
 import { formatBytes, formatTime } from '@/utils/format'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 
@@ -60,6 +69,7 @@ const { t } = useI18n()
 const app = useAppStore()
 const tasks = useTasksStore()
 const logs = useLogsStore()
+const auth = useAuthStore()
 
 const tab = ref('general')
 const settings = ref<Settings | null>(null)
@@ -73,6 +83,23 @@ const sleepStatus = computed<PreventSleepStatus | null>(
 )
 const sleepStatusKey = computed(() => preventSleepStatusKey(sleepStatus.value))
 const autostartBusy = ref(false)
+
+// —— 访问密码 ——
+const authBusy = ref(false)
+const authError = ref('')
+/** 已登录时改密码：需要旧密码。 */
+const authCurrent = ref('')
+/** 开启 / 修改用的新密码（两个输入框，防手滑）。 */
+const authPassword = ref('')
+const authPassword2 = ref('')
+const authSessions = ref<AuthSessionInfo[]>([])
+const authSessionsBusy = ref(false)
+
+const authModeText = computed(() => (auth.enabled ? t('settings.authEnabledState') : t('settings.authDisabledState')))
+const authUpdatedText = computed(() => {
+  const at = auth.passwordUpdatedAt
+  return at ? t('settings.authUpdatedAt', { time: formatTime(at) }) : ''
+})
 
 const backups = ref<BackupEntry[]>([])
 const backupDir = ref('')
@@ -96,6 +123,8 @@ const confirmContent = ref('')
 const confirmOkText = ref(t('common.ok'))
 const confirmDanger = ref(true)
 const confirmBusy = ref(false)
+/// 重启中：按钮进入 loading，直到页面重新连上（或超时）。
+const restartBusy = ref(false)
 let confirmAction: (() => Promise<void>) | null = null
 
 const retentionOptions = computed(() =>
@@ -136,7 +165,13 @@ watch(
     updateBusy.value = false
     holidayErrors.value = []
     tab.value = 'general'
-    await Promise.all([app.loadSystem(), app.loadHoliday(), loadSettings(), loadBackups()])
+    await Promise.all([
+      app.loadSystem(),
+      app.loadHoliday(),
+      loadSettings(),
+      loadBackups(),
+      loadAuthState(),
+    ])
   },
 )
 
@@ -563,6 +598,136 @@ function askQuit() {
   })
 }
 
+// ---------------------------------------------------------------------------
+// 访问密码
+// ---------------------------------------------------------------------------
+
+async function loadAuthState(): Promise<void> {
+  authError.value = ''
+  await auth.load()
+  authSessions.value = []
+  if (auth.enabled) await refreshAuthSessions()
+}
+
+async function refreshAuthSessions(): Promise<void> {
+  authSessionsBusy.value = true
+  try {
+    authSessions.value = (await listSessions()).sessions
+  } catch (error) {
+    // 会话列表失败不该挡住别的设置项：错误只在密码区里显示。
+    authError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    authSessionsBusy.value = false
+  }
+}
+
+/** 开启密码保护（未开启时），或已登录时改密码（需要旧密码）。 */
+async function submitAuthPassword(): Promise<void> {
+  authError.value = ''
+  const password = authPassword.value
+  if (password !== authPassword2.value) {
+    authError.value = t('settings.authMismatch')
+    return
+  }
+  if (password.length < 8) {
+    authError.value = t('settings.authTooShort')
+    return
+  }
+  if (auth.enabled && !authCurrent.value) {
+    authError.value = t('settings.authCurrentRequired')
+    return
+  }
+  authBusy.value = true
+  try {
+    if (auth.enabled) {
+      await changePassword(authCurrent.value, password)
+    } else {
+      await enablePassword(password)
+    }
+    authCurrent.value = ''
+    authPassword.value = ''
+    authPassword2.value = ''
+    await loadAuthState()
+    app.setStatus(t('settings.authSaved'))
+  } catch (error) {
+    authError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    authBusy.value = false
+  }
+}
+
+function openDisableAuth(): void {
+  if (!authCurrent.value) {
+    authError.value = t('settings.authCurrentRequired')
+    return
+  }
+  ask(
+    t('settings.authDisableTitle'),
+    t('settings.authDisableContent'),
+    t('settings.authDisable'),
+    true,
+    async () => {
+      authError.value = ''
+      authBusy.value = true
+      try {
+        await disablePassword(authCurrent.value)
+        authCurrent.value = ''
+        await loadAuthState()
+        app.setStatus(t('settings.authDisabledToast'))
+      } catch (error) {
+        authError.value = error instanceof Error ? error.message : String(error)
+      } finally {
+        authBusy.value = false
+      }
+    },
+  )
+}
+
+async function doLogout(): Promise<void> {
+  await auth.logout()
+  emit('update:open', false)
+}
+
+async function kickAuthSession(id: string): Promise<void> {
+  authError.value = ''
+  try {
+    await deleteSession(id)
+    await refreshAuthSessions()
+  } catch (error) {
+    authError.value = error instanceof Error ? error.message : String(error)
+  }
+}
+
+/// 重启：拉起新进程，等它就绪后刷新页面。
+///
+/// 页面在旧进程退出时会短暂断连，因此这里不依赖原请求的结果，
+/// 而是轮询 `/api/health` 直到新实例应答（最多 30 秒）。
+function askRestart(): void {
+  ask(t('settings.restartConfirm'), t('settings.restartConfirmHint'), t('settings.restartAction'), false, async () => {
+    restartBusy.value = true
+    try {
+      await restartApp()
+    } catch {
+      // 旧进程可能在响应前就关停了，忽略；靠下面的轮询判断结果。
+    }
+    const deadline = Date.now() + 30_000
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => window.setTimeout(resolve, 800))
+      try {
+        const response = await fetch('/api/health', { cache: 'no-store' })
+        if (response.ok) {
+          window.location.reload()
+          return
+        }
+      } catch {
+        // 还没起来，继续等。
+      }
+    }
+    restartBusy.value = false
+    app.setStatus(t('settings.restartTimeout'), true)
+  })
+}
+
 function openCleanup() {
   emit('cleanup')
   emit('update:open', false)
@@ -739,6 +904,100 @@ function openCleanup() {
         </div>
       </a-tab-pane>
 
+      <a-tab-pane key="auth" :tab="$t('settings.tabAuth')">
+        <div class="settings-section">
+          <div class="settings-line">
+            <div>
+              <div class="settings-title" style="margin: 0">{{ $t('settings.authTitle') }}</div>
+              <div class="muted" style="font-size: 12px">{{ authModeText }}</div>
+              <div v-if="authUpdatedText" class="muted" style="font-size: 12px">
+                {{ authUpdatedText }}
+              </div>
+            </div>
+            <a-tag :color="auth.enabled ? 'green' : 'default'">
+              {{ auth.enabled ? $t('settings.authOn') : $t('settings.authOff') }}
+            </a-tag>
+          </div>
+          <p class="field-hint">
+            {{ auth.enabled ? $t('settings.authOnHint') : $t('settings.authOffHint') }}
+          </p>
+
+          <a-input-password
+            v-if="auth.enabled"
+            v-model:value="authCurrent"
+            :placeholder="$t('settings.authCurrentPlaceholder')"
+            autocomplete="current-password"
+            style="margin-bottom: 8px"
+          />
+          <a-input-password
+            v-model:value="authPassword"
+            :placeholder="
+              auth.enabled ? $t('settings.authNewPlaceholder') : $t('settings.authSetPlaceholder')
+            "
+            autocomplete="new-password"
+            style="margin-bottom: 8px"
+          />
+          <a-input-password
+            v-model:value="authPassword2"
+            :placeholder="$t('settings.authConfirmPlaceholder')"
+            autocomplete="new-password"
+            @press-enter="submitAuthPassword"
+          />
+
+          <div v-if="authError" class="field-hint warn" style="margin-top: 8px">{{ authError }}</div>
+
+          <div style="display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap">
+            <a-button type="primary" size="small" :loading="authBusy" @click="submitAuthPassword">
+              {{ auth.enabled ? $t('settings.authChange') : $t('settings.authEnable') }}
+            </a-button>
+            <a-button v-if="auth.enabled" size="small" @click="doLogout">
+              {{ $t('settings.authLogout') }}
+            </a-button>
+            <a-button
+              v-if="auth.enabled"
+              danger
+              size="small"
+              :loading="authBusy"
+              @click="openDisableAuth"
+            >
+              {{ $t('settings.authDisable') }}
+            </a-button>
+          </div>
+          <p class="field-hint">{{ $t('settings.authForgetHint') }}</p>
+        </div>
+
+        <div v-if="auth.enabled" class="settings-section">
+          <div class="settings-title">{{ $t('settings.authSessions') }}</div>
+          <p class="field-hint" style="margin-top: 0">{{ $t('settings.authSessionsHint') }}</p>
+          <div v-if="!authSessions.length" class="muted" style="font-size: 12.5px; padding: 4px 0">
+            {{ $t('settings.authSessionsEmpty') }}
+          </div>
+          <div v-for="entry in authSessions" :key="entry.id" class="settings-line auth-session-row">
+            <div>
+              <div class="settings-title" style="margin: 0; font-size: 13px">
+                {{ entry.ip || $t('settings.authSessionUnknownIp') }}
+                <a-tag v-if="entry.current" color="blue" style="margin-left: 6px">
+                  {{ $t('settings.authSessionCurrent') }}
+                </a-tag>
+              </div>
+              <div class="muted" style="font-size: 12px">
+                {{ $t('settings.authSessionSeen', { time: formatTime(entry.lastSeenAt) }) }}
+                ·
+                {{ $t('settings.authSessionExpires', { time: formatTime(entry.expiresAt) }) }}
+              </div>
+            </div>
+            <a-button
+              size="small"
+              :disabled="entry.current"
+              :loading="authSessionsBusy"
+              @click="kickAuthSession(entry.id)"
+            >
+              {{ $t('settings.authSessionKick') }}
+            </a-button>
+          </div>
+        </div>
+      </a-tab-pane>
+
       <a-tab-pane key="backup" :tab="$t('settings.tabBackup')">
         <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px">
           <a-button type="primary" size="small" :loading="backupBusy" @click="createSnapshot">
@@ -838,7 +1097,14 @@ function openCleanup() {
           show-icon
           :message="$t('settings.quitWarning')"
         />
-        <div style="display: flex; justify-content: flex-end; margin-top: 16px">
+        <div class="settings-section" style="margin-top: 16px">
+          <div class="settings-title" style="margin: 0">{{ $t('settings.restartTitle') }}</div>
+          <p class="field-hint" style="margin-top: 4px">{{ $t('settings.restartHint') }}</p>
+        </div>
+        <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px">
+          <a-button :loading="restartBusy" :disabled="restartBusy" @click="askRestart">
+            {{ restartBusy ? $t('settings.restarting') : $t('settings.restartAction') }}
+          </a-button>
           <a-button danger @click="askQuit">{{ $t('settings.quitTitle') }}</a-button>
         </div>
       </a-tab-pane>

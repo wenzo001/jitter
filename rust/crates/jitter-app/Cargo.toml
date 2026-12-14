@@ -33,6 +33,10 @@ winresource = "0.1"
 name = "jitter"
 path = "src/main.rs"
 
+# 服务管理（macOS / Linux）：setsid 脱离终端会话、kill(pid, 0) 判断进程是否还在。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # 托盘（Windows）：tray-icon + muda 需要本线程跑 Win32 消息循环；
 # macOS/Linux 上无原生事件循环可用，先以纯服务形态发布。
 # muda 必须与 tray-icon 依赖的版本一致（否则 trait 冲突）。

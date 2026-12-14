@@ -5,10 +5,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod api;
+mod auth;
 mod content_migration;
 mod probe_cli;
 mod runtime;
 mod scheduler;
+mod service;
 mod tray;
 
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -26,6 +28,73 @@ static QUIT: OnceLock<CancellationToken> = OnceLock::new();
 
 pub fn quit_token() -> &'static CancellationToken {
     QUIT.get_or_init(CancellationToken::new)
+}
+
+/// 命令行参数（服务器部署用）。
+///
+/// 优先级：命令行 > 环境变量 > 配置文件 > 内置默认值。
+/// 为什么服务器上要命令行：systemd 的 `ExecStart` 里一眼能看见端口，
+/// 比「去翻某个配置文件里的 port 字段」少一个会出错的环节。
+#[derive(Debug, Default, Clone)]
+struct CliOptions {
+    port: Option<u16>,
+    host: Option<String>,
+}
+
+/// 取参数值：支持 `--port 8080` 与 `--port=8080` 两种写法。
+fn take_cli_value(
+    args: &[String],
+    index: &mut usize,
+    inline: Option<&str>,
+    name: &str,
+) -> Result<String, String> {
+    if let Some(value) = inline {
+        return Ok(value.to_string());
+    }
+    *index += 1;
+    args.get(*index)
+        .cloned()
+        .ok_or_else(|| format!("{name} 后面缺少数值"))
+}
+
+/// 解析 `--port <u16>` / `--host <addr>`；两种写法都认（`--port 8080`、`--port=8080`）。
+///
+/// 非法值直接报错退出，不静默回落：服务器上「我明明写了 --port 8080」比
+/// 「悄悄跑在 3000」重要得多。
+fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
+    let mut options = CliOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg, None),
+        };
+        match name {
+            "--port" | "-p" => {
+                let raw = take_cli_value(args, &mut index, inline, "--port")?;
+                let port = raw
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| format!("端口必须是 1–65535 之间的整数，收到：{raw}"))?;
+                if port == 0 {
+                    return Err("端口不能是 0".to_string());
+                }
+                options.port = Some(port);
+            }
+            "--host" | "-H" => {
+                let raw = take_cli_value(args, &mut index, inline, "--host")?;
+                let host = raw.trim().to_string();
+                if host.is_empty() {
+                    return Err("--host 不能为空".to_string());
+                }
+                options.host = Some(host);
+            }
+            other => return Err(format!("未知参数：{other}")),
+        }
+        index += 1;
+    }
+    Ok(options)
 }
 
 /// 环境变量覆盖配置（PORT / HOST / JITTER_DB_PATH），优先级高于配置文件。
@@ -46,6 +115,18 @@ fn apply_env_overrides(config: &mut jitter_core::config::AppConfig) {
         if !db_path.is_empty() {
             config.db_path = db_path;
         }
+    }
+}
+
+/// 命令行覆盖（最高优先级）。
+fn apply_cli_overrides(config: &mut jitter_core::config::AppConfig, options: &CliOptions) {
+    if let Some(port) = options.port {
+        config.port = port;
+        // 显式指定端口时不再自动顺延：服务器上「端口被占就换一个」是最难排查的故障。
+        config.auto_increment_port = false;
+    }
+    if let Some(host) = options.host.as_ref() {
+        config.host = host.clone();
     }
 }
 
@@ -384,6 +465,142 @@ fn read_config_file(path: &std::path::Path) -> (jitter_core::config::AppConfig, 
     }
 }
 
+/// `jitter auth reset [--db <路径>]`：清掉访问密码与全部登录会话，回到开放访问。
+///
+/// 为什么提供这个子命令：忘记密码时删整个数据库等于把任务、日志、看板一起扔掉。
+/// 这里只删 `auth_credential` 与 `auth_sessions` 两张表的内容，其它数据原样保留。
+///
+/// 安全性：能执行它的人已经拿到了服务器 shell（也就是已经能直接改数据库），
+/// 所以它不构成新的后门，只是把「正确的做法」变成一条不会误删数据的命令。
+fn run_auth_command(args: &[String], config: &jitter_core::config::AppConfig) -> i32 {
+    let mut db_path = config.db_path.clone();
+    let mut index = 0;
+    let mut action: Option<&str> = None;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg, None),
+        };
+        match name {
+            "--db" => match take_cli_value(args, &mut index, inline, "--db") {
+                Ok(value) if !value.trim().is_empty() => db_path = value.trim().to_string(),
+                Ok(_) => {
+                    eprintln!("--db 不能为空");
+                    return 2;
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    return 2;
+                }
+            },
+            "-h" | "--help" => {
+                print_auth_usage();
+                return 0;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("未知参数：{other}");
+                print_auth_usage();
+                return 2;
+            }
+            other => action = Some(other),
+        }
+        index += 1;
+    }
+    if let Some(action) = action {
+        if action != "reset" {
+            eprintln!("未知子命令：auth {action}");
+            print_auth_usage();
+            return 2;
+        }
+    }
+
+    if let Err(error) = jitter_core::db::init_db(Some(&db_path)) {
+        eprintln!("打开数据库失败（{db_path}）：{error}");
+        return 1;
+    }
+    if let Err(error) = jitter_core::db::clear_auth() {
+        eprintln!("重置访问密码失败：{error}");
+        return 1;
+    }
+    jitter_core::auth::invalidate_mode_cache();
+    println!("已重置访问密码：{db_path}");
+    println!("现在网页不需要密码即可访问；任务、日志、看板数据都没有改动。");
+    println!("如果服务正在运行，请重启它（systemctl restart jitter）——运行中的进程会缓存密码模式。");
+    println!("以后想重新开启：在网页「设置 → 访问密码」里设置一个。");
+    0
+}
+
+fn print_auth_usage() {
+    eprintln!("用法：jitter auth reset [--db <数据库路径>]");
+    eprintln!("  清掉访问密码与全部登录会话，其它数据不动。");
+    eprintln!("  不写 --db 时使用当前配置解析出来的数据库路径。");
+}
+
+/// 等「该退出」的信号。
+///
+/// 三条路收敛到同一条优雅关停：SIGINT（Ctrl+C）、SIGTERM（`systemctl stop`、
+/// `docker stop`、`kill`）、以及页面 / 托盘 / 本地控制发起的退出令牌。
+///
+/// 为什么必须处理 SIGTERM：systemd 停止服务默认就是发 SIGTERM，
+/// 不接的话进程会被直接干掉——数据库有 WAL 不会坏，但调度收尾、
+/// 运行时文件清理、在途请求的落库都不会跑。
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => tracing::info!("收到 Ctrl+C，正在停止 Jitter..."),
+                    _ = terminate.recv() => tracing::info!("收到 SIGTERM，正在停止 Jitter..."),
+                    _ = quit_token().cancelled() => tracing::info!("正在停止 Jitter..."),
+                }
+            }
+            Err(error) => {
+                tracing::warn!("无法监听 SIGTERM（{error}），systemd 停止时可能不会优雅退出");
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = quit_token().cancelled() => tracing::info!("正在停止 Jitter..."),
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = quit_token().cancelled() => tracing::info!("正在停止 Jitter..."),
+        }
+    }
+}
+
+/// 每天清理一次过期登录会话。
+///
+/// 会话只在登录时创建、30 天后过期；进程常驻时如果不清理，这张表会一直涨。
+/// 用 `quit_token` 收尾，避免关停时留下悬空任务。
+fn spawn_session_cleanup(cancel: CancellationToken) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
+        // 第一次 tick 立刻完成，这里跳过（启动时已经清过一次）。
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = ticker.tick() => {
+                    // 同步 SQLite 调用放进阻塞池，别堵住 worker。
+                    let purged = jitter_core::db::blocking(|| Ok(jitter_core::auth::purge_expired()))
+                        .await
+                        .unwrap_or(0);
+                    if purged > 0 {
+                        tracing::info!("已清理 {purged} 条过期登录会话");
+                    }
+                }
+            }
+        }
+    });
+}
+
 fn main() {
     // `jitter probe` 是只读诊断工具：必须在任何实例初始化之前分流出去。
     // 它不起服务、不占端口、不抢互斥体、不碰本机自己的数据库。
@@ -391,6 +608,14 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("probe") {
         std::process::exit(probe_cli::run(&args[2..]));
     }
+    // `jitter auth reset`：忘记访问密码时唯一的体面出路。
+    // 它要读到配置才知道库在哪，所以先记下「是不是这个子命令」，配置解析完再执行。
+    let auth_command = args.get(1).map(String::as_str) == Some("auth");
+    // `jitter start|stop|restart|status`：把程序当服务管理的入口（Linux 部署常用）。
+    // 和 `auth` 一样，后续参数原样交给它自己处理。
+    let service_command = args
+        .get(1)
+        .and_then(|value| service::ServiceCommand::parse(value));
 
     // 配置：内置默认值 < 配置文件 < 环境变量（与旧 TS 版一致）。
     // 先读配置是为了知道日志目录（与数据库同级），读失败也要继续用默认值启动。
@@ -406,6 +631,18 @@ fn main() {
         config_path = Some(path);
     }
     apply_env_overrides(&mut config);
+    // 命令行优先于环境变量；`auth` 子命令有自己的参数，交给它自己解析。
+    if !auth_command && service_command.is_none() {
+        let cli = match parse_cli_options(&args[1..]) {
+            Ok(options) => options,
+            Err(error) => {
+                eprintln!("参数错误：{error}");
+                eprintln!("用法：jitter [--port <1-65535>] [--host <地址>]");
+                std::process::exit(2);
+            }
+        };
+        apply_cli_overrides(&mut config, &cli);
+    }
     // 数据库路径归一化成绝对路径。
     //
     // 相对路径按「配置文件所在目录 → 可执行文件所在目录」解析，不跟当前工作目录走：
@@ -442,7 +679,15 @@ fn main() {
         }
     }
 
+    if let Some(command) = service_command {
+        // 服务管理命令只碰运行时文件与进程：不起 HTTP 服务、不抢单实例锁。
+        std::process::exit(service::run(command, &args[2..], &config));
+    }
+
     let log_dir = jitter_core::logging::log_dir(&config.db_path);
+    if auth_command {
+        std::process::exit(run_auth_command(&args[2..], &config));
+    }
     init_tracing(&log_dir);
     install_panic_hook(&log_dir);
     jitter_core::config::set_active_config(config.clone());
@@ -556,6 +801,15 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
     // 数据库。
     let init_path = db_path.clone();
     jitter_core::db::blocking(move || jitter_core::db::init_db(Some(&init_path))).await?;
+    // 预热访问密码模式缓存：中间件每个请求都要读它，缓存命中时是纯内存读。
+    // 放在阻塞池里做，别让第一个请求替我们查库。
+    let auth_mode = jitter_core::db::blocking(|| {
+        jitter_core::auth::invalidate_mode_cache();
+        Ok(jitter_core::auth::cached_mode())
+    })
+    .await
+    .unwrap_or(jitter_core::auth::AuthMode::Disabled);
+    tracing::info!("访问密码: {}", auth_mode.as_str());
     content_migration::enable_content_storage_writes().await?;
     // 记录本次成功启动使用的库：下次启动如果发现当前目录是全新空库，
     // 而这里记录的旧库还在，就会沿用它（数据目录切换保护）。
@@ -598,6 +852,13 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
     // 启动时静默刷新节假日数据（去年 / 今年 / 明年；失败不做任何提示）。
     scheduler::spawn_holiday_refresh();
 
+    // 访问密码：启动先清一次过期会话；之后每天再清一次（进程常驻数周也不会积累）。
+    let purged = jitter_core::auth::purge_expired();
+    if purged > 0 {
+        tracing::info!("已清理 {purged} 条过期登录会话");
+    }
+    spawn_session_cleanup(quit_token().clone());
+
     // HTTP 服务。
     let app = api::build_router();
     let host = config.host.clone();
@@ -622,20 +883,22 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
     // 托盘（Windows；其它平台为空操作）。
     tray::spawn(port, quit_token().clone());
 
-    // Ctrl+C、托盘退出与网页「退出应用」共用一条关停路径。
+    // Ctrl+C、SIGTERM、托盘退出、网页「停止」与本地控制共用一条关停路径。
     let shutdown = async {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = quit_token().cancelled() => tracing::info!("正在停止 Jitter..."),
-        }
+        wait_for_shutdown_signal().await;
         api::drain_task_transitions().await;
         content_migration.stop().await;
         scheduler::stop().await;
         runtime::shutdown_events();
     };
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await?;
+    axum::serve(
+        listener,
+        // ConnectInfo 让鉴权中间件拿到真实对端 IP（会话与 IP 绑定要用）。
+        // 缺了它，`Option<ConnectInfo<_>>` 会退化成 None —— 服务不崩，但 IP 绑定失效。
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await?;
 
     // 给在途的中断执行留一点写日志的时间。
     tokio::time::sleep(Duration::from_millis(config.shutdown_grace_ms.max(0) as u64)).await;
