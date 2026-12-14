@@ -419,6 +419,27 @@ cd D:/fwd/code/Jitter
 
 ## 六、本轮已经做完的事（可以直接接手）
 
+### 6.0.27 v2.1.45 发布记录（访问密码 / 服务管理 CLI / Linux 部署）
+
+发布：tag `v2.1.45`（2026-12-14 13:01 CST），Release 非 draft、非 prerelease，
+5 平台资产齐（windows-x64 / macos-arm64 / macos-x64 / linux-x64 / linux-arm64，
+每个 ZIP 87–90B 的 `.sha256` 旁车文件）。抽查 linux-x64：sha256 与旁车一致，ZIP 内只有 `jitter`。
+
+- **访问密码**（可选，默认关；不开时行为与 2.1.44 一致）：
+  `jitter-core/src/auth.rs`（Argon2id、会话校验/续期、模式缓存）+ `jitter-app/src/auth.rs`
+  （Cookie、`require_session` 中间件、6 个接口、按 IP 退避限速）+ 设置页「访问密码」tab。
+  30 天滑动会话、HttpOnly/SameSite=Strict、库里只存 `SHA-256(token)`、绑定来源 IP。
+- **服务管理**：`jitter start/stop/restart/status`；后台启动 `setsid` 脱离终端；
+  本地控制走回环 HTTP + 运行时文件 nonce；SIGTERM 走优雅关停；页面「重启 Jitter」。
+- **部署**：`--port/--host`（显式端口时关闭自增）、Host 放行内网域名 + `allowedHosts`、
+  `deploy/`（systemd unit、服务器配置档、安装脚本、手册）、Docker 非 root。
+- **修复的 9 个复查问题**见 `docs/design/2026-12-11-lan-access-review.md`，
+  其中最重要的是「恢复备份后密码模式缓存不刷新」（会锁死或让鉴权失效）与
+  「鉴权路径同步查库」（改走 `db::blocking`）。
+- 测试：workspace 650 项（新增 core 12 + app 8 + 控制通道/迁移用例）；
+  前端 265 项；Linux 实机冒烟 36 项（start/status/restart/stop、SIGTERM、密码全链路、
+  备份恢复、`auth reset`）；CI ubuntu-latest 与 windows-latest 全绿。
+
 ### 6.0.26 v2.1.44 发布记录（执行详情一键复制）
 
 - 新增 `components/common/CopyButton.vue`：优先 `navigator.clipboard.writeText`，
