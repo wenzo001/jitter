@@ -800,3 +800,139 @@ fn token_unit_unknown_value_falls_back_to_english() {
     );
     assert_eq!(view.blocks[0].body["items"][0]["text"], "71.64M");
 }
+// ---------------------------------------------------------------------------
+// date_progress：按当前日期算「已经过去多少」，不读响应字段
+// ---------------------------------------------------------------------------
+
+fn opts_at(iso: &str) -> RenderOpts {
+    let now_ms = chrono::DateTime::parse_from_rfc3339(iso)
+        .expect("now")
+        .timestamp_millis();
+    RenderOpts {
+        offset_minutes: 8 * 60,
+        now_ms,
+        body_limit_bytes: 100 * 1024,
+        stale: false,
+    }
+}
+
+fn date_progress_template(scale: Option<&str>) -> ViewTemplate {
+    let scale = match scale {
+        Some(value) => format!(r#","scale":"{value}""#),
+        None => String::new(),
+    };
+    let raw = format!(
+        r#"{{"version":1,"blocks":[{{"type":"fields","title":"时间进度","fields":[{{"label":"本月","path":"$","format":"date_progress"{scale}}}]}}]}}"#
+    );
+    parse_template(&raw)
+        .expect("date_progress 模板必须能解析")
+        .0
+}
+
+/// 用户的口径：30 天的月份，15 号就是 50%。
+#[test]
+fn date_progress_matches_day_of_month_in_a_thirty_day_month() {
+    let template = date_progress_template(None);
+    let view = resolve(
+        &template,
+        Some(&sample("{}")),
+        None,
+        &[],
+        &opts_at("2026-06-15T10:00:00+08:00"),
+    );
+    let item = &view.blocks[0].body["items"][0];
+    assert_eq!(item["text"], "50.00%", "6 月 15 日 / 30 天 = 50%");
+    assert_eq!(item["sub"], "第 15 天 / 共 30 天");
+    assert_eq!(item["percent"], 50.0);
+}
+
+/// 月底最后一天算 100%，31 天的月份分母是 31（不是固定的 30）。
+#[test]
+fn date_progress_uses_the_real_month_length_and_hits_full_at_month_end() {
+    let template = date_progress_template(None);
+    let view = resolve(
+        &template,
+        Some(&sample("{}")),
+        None,
+        &[],
+        &opts_at("2026-12-31T23:30:00+08:00"),
+    );
+    let item = &view.blocks[0].body["items"][0];
+    assert_eq!(item["text"], "100.00%");
+    assert_eq!(item["sub"], "第 31 天 / 共 31 天");
+
+    // 同一天数换成 30 天的月份，百分比要跟着分母变。
+    let view = resolve(
+        &template,
+        Some(&sample("{}")),
+        None,
+        &[],
+        &opts_at("2026-11-30T12:00:00+08:00"),
+    );
+    assert_eq!(view.blocks[0].body["items"][0]["text"], "100.00%");
+}
+
+/// `scale` 可以换成周 / 天。
+#[test]
+fn date_progress_supports_week_and_day_windows() {
+    // 2026-12-07 是周一
+    let week = date_progress_template(Some("week"));
+    let view = resolve(
+        &week,
+        Some(&sample("{}")),
+        None,
+        &[],
+        &opts_at("2026-12-07T09:00:00+08:00"),
+    );
+    let item = &view.blocks[0].body["items"][0];
+    assert_eq!(item["text"], "14.29%", "周一是 1/7");
+    assert_eq!(item["sub"], "第 1 天 / 共 7 天");
+
+    let day = date_progress_template(Some("day"));
+    let view = resolve(
+        &day,
+        Some(&sample("{}")),
+        None,
+        &[],
+        &opts_at("2026-12-07T12:00:00+08:00"),
+    );
+    let item = &view.blocks[0].body["items"][0];
+    assert_eq!(item["text"], "50.00%", "12:00 是一天的一半");
+    assert_eq!(item["sub"], "第 13 小时 / 共 24 小时");
+}
+
+/// 它不依赖响应字段：正文里什么都没有也能渲染（这是它和别的 format 最大的区别）。
+#[test]
+fn date_progress_renders_without_any_matching_response_field() {
+    let template = date_progress_template(None);
+    let view = resolve(
+        &template,
+        Some(&sample(r#"{"unrelated":1}"#)),
+        None,
+        &[],
+        &opts_at("2026-06-01T00:00:01+08:00"),
+    );
+    assert_eq!(view.blocks[0].body["items"][0]["text"], "3.33%", "1/30");
+
+    // 完全拿不到响应时，整块不渲染（与其它块一致），但不会 panic。
+    let view = resolve(&template, None, None, &[], &opts_at("2026-06-15T10:00:00+08:00"));
+    assert!(view.blocks.is_empty());
+    assert!(view.stale);
+}
+
+/// 卡片徽标里也能用（只显示百分比）。
+#[test]
+fn date_progress_works_as_a_card_badge() {
+    // blocks 必须有内容（解析器要求非空），这里放一个不参与断言的字段块。
+    let raw = r#"{"version":1,"card":{"items":[{"label":"本月","path":"$","format":"date_progress"}]},"blocks":[{"type":"fields","fields":[{"label":"x","path":"$"}]}]}"#;
+    let (template, _) = parse_template(raw).expect("模板可解析");
+    let card = resolve_card(
+        &template,
+        Some(&sample("{}")),
+        &opts_at("2026-06-15T10:00:00+08:00"),
+    );
+    assert_eq!(card.len(), 1);
+    assert_eq!(card[0].text, "50.00%");
+    assert_eq!(card[0].label, "本月");
+    assert_eq!(card[0].sub.as_deref(), Some("第 15 天 / 共 30 天"));
+}

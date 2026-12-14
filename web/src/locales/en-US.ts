@@ -988,7 +988,8 @@ const enUS: MessageSchema = {
       help1: 'version is always 1; blocks decide what is shown, one block per style.',
       help2: 'Common blocks: table for lists, fields for key/value, kpi for big numbers, trend for a sparkline.',
       help3: 'path selects a value: \$.a.b, \$.list[0], \$.list[key=value]; e.g. \$.models[model=deepseek-flash].windows.5h.',
-      help4: 'format: text / number / token / percent / used_of_limit / datetime / window.',
+      help4:
+      'format: text / number / token / percent / used_of_limit / datetime / window; date_progress is a date-based progress (month/week/day, reads no response field).',
       help5: 'subPath adds a small second line (e.g. reset time per column); models lists only the models to show.',
       errTemplateEmpty: 'Please fill in the data view template (JSON)',
       errTemplateVersion: 'The template version must be 1',

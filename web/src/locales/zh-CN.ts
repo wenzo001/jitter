@@ -947,7 +947,8 @@ const zhCN = {
       help1: 'version 固定写 1；blocks 决定显示什么，一个块一种样式。',
       help2: '常用块：table 显示列表、fields 显示键值、kpi 显示大数字、trend 显示折线。',
       help3: 'path 是取值路径：\$.a.b、\$.list[0]、\$.list[字段=值]；例：\$.models[model=deepseek-flash].windows.5h。',
-      help4: 'format 决定格式：text / number / token / percent / used_of_limit / datetime / window。',
+      help4:
+        'format 决定格式：text / number / token / percent / used_of_limit / datetime / window；date_progress 是按日期算的进度（month/week/day，不读接口字段）。',
       help5: 'subPath 在值下面加一行小字（比如每列的重置时间）；models 写了就只显示这几个模型。',
       errTemplateEmpty: '请填写展示模板（JSON）',
       errTemplateVersion: '模板的 version 必须是 1',

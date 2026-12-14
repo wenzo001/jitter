@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Datelike, FixedOffset, Local};
+use chrono::{DateTime, Datelike, FixedOffset, Local, Timelike};
 use serde::Serialize;
 use serde_json::{json, Map as JsonMap, Value as Json};
 
@@ -24,7 +24,10 @@ pub const MAX_TREND_POINTS: usize = 60;
 pub const DEFAULT_TREND_POINTS: usize = 10;
 
 /// 支持的 format 名。未知值按 `text` 渲染并给一条 warning。
-pub const FORMATS: [&str; 12] = [
+///
+/// `date_progress` 是按当前日期算「已过多少」，不读响应字段：
+/// `scale` 选 `month`（默认，30 天的月份 15 号 = 50%）/ `week` / `day`。
+pub const FORMATS: [&str; 13] = [
     "text",
     "number",
     "token",
@@ -37,6 +40,7 @@ pub const FORMATS: [&str; 12] = [
     "enum",
     "window",
     "json",
+    "date_progress",
 ];
 
 // ---------------------------------------------------------------------------
@@ -1087,7 +1091,7 @@ fn render_item(spec: &FieldSpec, root: &Json, ctx: &mut RenderCtx<'_>, mode: Ren
         percent: rendered.percent,
         percent_text: rendered.percent_text,
         tone: rendered.tone,
-        sub: render_sub(spec, root, ctx.opts),
+        sub: rendered.sub.take().or_else(|| render_sub(spec, root, ctx.opts)),
     }
 }
 
@@ -1115,9 +1119,34 @@ struct Rendered {
     percent_text: Option<String>,
     number: Option<f64>,
     tone: Option<String>,
+    /// 由格式本身产生的副行（例如时间进度的「第 15 天 / 共 30 天」）。
+    /// 优先于模板里的 `subPath`（那个只能从响应里取）。
+    sub: Option<String>,
 }
 
-fn render_value(spec: &FieldSpec, value: Option<&Json>, opts: &RenderOpts, mode: RenderMode) -> Rendered {
+/// 某年某月有多少天（不引额外依赖：用「下个月 1 号 − 本月 1 号」）。
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let (next_year, next_month) = if month >= 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    match (
+        chrono::NaiveDate::from_ymd_opt(year, month, 1),
+        chrono::NaiveDate::from_ymd_opt(next_year, next_month, 1),
+    ) {
+        (Some(first), Some(next)) => (next - first).num_days().max(1) as u32,
+        _ => 30,
+    }
+}
+
+/// 时间进度：按当前日期算「已经过去多少」，**不依赖响应里的任何字段**。
+///
+/// 口径按用户的原话：30 天的月份，15 号就是 50%。所以用「当月第几天 ÷ 当月天数」，
+/// 而不是时间戳差值——后者会把几点几分也算进去，和「15 号 = 50%」对不上。
+///
+/// `scale` 选窗口：`month`（默认）/ `week` / `day`。
+fn render_date_progress(spec: &FieldSpec, opts: &RenderOpts) -> Rendered {
     let mut out = Rendered {
         text: "—".to_string(),
         full: None,
@@ -1125,6 +1154,60 @@ fn render_value(spec: &FieldSpec, value: Option<&Json>, opts: &RenderOpts, mode:
         percent_text: None,
         number: None,
         tone: None,
+        sub: None,
+    };
+    let now_ms = if opts.now_ms > 0 {
+        opts.now_ms
+    } else {
+        Local::now().timestamp_millis()
+    };
+    let Some(local) = to_local(now_ms, opts.offset_minutes) else {
+        return out;
+    };
+    let (elapsed, total, sub) = match spec.scale.as_deref().unwrap_or("month") {
+        "day" => {
+            let minutes = local.hour() as f64 * 60.0 + local.minute() as f64;
+            (
+                minutes,
+                24.0 * 60.0,
+                format!("第 {} 小时 / 共 24 小时", local.hour() + 1),
+            )
+        }
+        "week" => {
+            let day = local.weekday().num_days_from_monday() as f64 + 1.0;
+            (day, 7.0, format!("第 {day:.0} 天 / 共 7 天"))
+        }
+        _ => {
+            let day = local.day() as f64;
+            let days = days_in_month(local.year(), local.month()) as f64;
+            (day, days, format!("第 {day:.0} 天 / 共 {days:.0} 天"))
+        }
+    };
+    if total <= 0.0 {
+        return out;
+    }
+    let percent = (elapsed / total * 100.0).clamp(0.0, 100.0);
+    out.percent = Some(percent);
+    out.number = Some(percent);
+    out.text = format!("{percent:.2}%");
+    out.full = Some(format!("{percent:.2}%（{sub}）"));
+    out.sub = Some(sub);
+    out
+}
+
+fn render_value(spec: &FieldSpec, value: Option<&Json>, opts: &RenderOpts, mode: RenderMode) -> Rendered {
+    // 时间进度不依赖响应里的任何字段：它只跟当前日期有关，所以放在取不到值的判断之前。
+    if spec.format == "date_progress" {
+        return render_date_progress(spec, opts);
+    }
+    let mut out = Rendered {
+        text: "—".to_string(),
+        full: None,
+        percent: None,
+        percent_text: None,
+        number: None,
+        tone: None,
+        sub: None,
     };
     let Some(value) = value else {
         return out;
