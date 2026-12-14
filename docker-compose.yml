@@ -5,7 +5,9 @@ services:
     container_name: jitter
     restart: unless-stopped
     ports:
-      - "127.0.0.1:3000:3000"
+      # 对外端口由 JITTER_PORT 控制（默认 3000）：JITTER_PORT=8080 docker compose up -d
+      # 注意不要写成 "127.0.0.1:…"：那样只有本机能访问，内网同事打不开。
+      - "${JITTER_PORT:-3000}:3000"
     environment:
       HOST: 0.0.0.0
       PORT: "3000"

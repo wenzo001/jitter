@@ -61,9 +61,15 @@ ENV HOST=0.0.0.0 \
 COPY --from=backend /app/rust/target/release/jitter /app/jitter
 COPY jitter.config.json /app/jitter.config.json
 
-# 数据库与日志（<db 同级>/logs）都落在数据卷里。
-RUN mkdir -p /app/data/logs
+# 非 root 运行：容器被打穿时，攻击者拿到的不是 root。
+# 10001 是随意选的固定 UID，方便宿主机对应卷的权限。
+RUN useradd --system --uid 10001 --home-dir /app --shell /usr/sbin/nologin jitter \
+ && mkdir -p /app/data/logs \
+ && chown -R jitter:jitter /app
 
+USER jitter
+
+# 数据库与日志（<db 同级>/logs）都落在数据卷里。
 EXPOSE 3000
 
 CMD ["/app/jitter"]

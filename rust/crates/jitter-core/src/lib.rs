@@ -3,6 +3,7 @@
 //! 这一层不依赖 HTTP 框架，可以单独测试。
 
 pub mod backup;
+pub mod auth;
 pub mod condition;
 pub mod config;
 pub mod content;

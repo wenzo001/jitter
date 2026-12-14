@@ -198,7 +198,16 @@ pub fn create_unique_temp(dir: &Path, nonce: &str) -> std::io::Result<TempFile> 
             .create_new(true)
             .open(&path)
         {
-            Ok(file) => return Ok(TempFile { path, file }),
+            Ok(file) => {
+                // 运行时文件里有控制令牌（nonce）与数据库路径：Unix 上收紧到 0600，
+                // 别让同机的其他用户读到就能用 `jitter stop/restart` 控制你的服务。
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
+                return Ok(TempFile { path, file });
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
@@ -647,6 +656,80 @@ pub fn runtime_router() -> Router {
         .route("/api/runtime/events", get(events_handler))
         .route("/api/runtime/activate", post(activate_handler))
         .route("/api/runtime/activate/ack", post(ack_handler))
+        .route("/api/runtime/control", post(control_handler))
+}
+
+/// 本地控制请求（`jitter stop` / `jitter restart`）。
+#[derive(Debug, Deserialize)]
+struct ControlRequest {
+    action: String,
+    nonce: String,
+}
+
+/// 停止 / 重启。
+///
+/// 两道闸：
+/// 1. **只接受回环对端**：这条路由挂在 `/api/runtime/*` 下，鉴权层对回环放行，
+///    所以这里必须自己再确认一次来源，不能依赖中间件。
+/// 2. **必须带对的 nonce**：nonce 只写在运行时文件里（Unix 上是 0600），
+///    能读到它的等价于「这个 OS 用户」（或 root），与直接 kill 的权限面相当。
+///
+/// 动作本身是异步收尾：先回 200，再取消退出令牌（让响应先发出去）。
+async fn control_handler(
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Json(body): Json<ControlRequest>,
+) -> Response {
+    let Some(axum::extract::ConnectInfo(address)) = peer else {
+        return (axum::http::StatusCode::FORBIDDEN, Json(json!({ "error": "缺少来源地址" })))
+            .into_response();
+    };
+    if !address.ip().is_loopback() {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(json!({ "error": "只接受本机请求" })),
+        )
+            .into_response();
+    }
+    if body.nonce.trim() != instance_nonce() {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "控制令牌不匹配" })),
+        )
+            .into_response();
+    }
+    match body.action.trim() {
+        "stop" => {
+            tracing::info!("收到本地 stop 请求，准备退出");
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                crate::quit_token().cancel();
+            });
+            Json(json!({ "ok": true, "action": "stop", "pid": std::process::id() })).into_response()
+        }
+        "restart" => {
+            // 先把替代进程拉起来（它会等端口与单实例锁），再退出自己。
+            match crate::service::spawn_replacement() {
+                Ok(pid) => {
+                    tracing::info!("收到本地 restart 请求，已拉起新进程 pid {pid}");
+                    tokio::spawn(async {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        crate::quit_token().cancel();
+                    });
+                    Json(json!({ "ok": true, "action": "restart", "pid": pid })).into_response()
+                }
+                Err(error) => (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": error })),
+                )
+                    .into_response(),
+            }
+        }
+        other => (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("未知动作：{other}") })),
+        )
+            .into_response(),
+    }
 }
 
 async fn identity_handler() -> Response {
@@ -934,6 +1017,54 @@ mod tests {
     use super::*;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// 本地控制通道的两道闸：必须来自回环，必须带对运行时文件里的 nonce。
+    ///
+    /// 这里只测拒绝路径：合法的 stop / restart 会真的取消退出令牌或拉起新进程。
+    #[tokio::test]
+    async fn local_control_requires_loopback_and_the_runtime_nonce() {
+        use axum::http::StatusCode;
+
+        let body = |action: &str, nonce: &str| {
+            Json(ControlRequest {
+                action: action.to_string(),
+                nonce: nonce.to_string(),
+            })
+        };
+        let local =
+            axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 51000)));
+        let remote =
+            axum::extract::ConnectInfo(std::net::SocketAddr::from(([10, 1, 2, 3], 51000)));
+
+        assert_eq!(
+            control_handler(None, body("stop", instance_nonce()))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN,
+            "没有来源地址一律拒绝"
+        );
+        assert_eq!(
+            control_handler(Some(remote), body("stop", instance_nonce()))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN,
+            "非回环来源一律拒绝"
+        );
+        assert_eq!(
+            control_handler(Some(local), body("stop", "not-the-nonce"))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "令牌不对必须拒绝"
+        );
+        assert_eq!(
+            control_handler(Some(local), body("destroy", instance_nonce()))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "未知动作不执行任何东西"
+        );
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);

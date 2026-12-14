@@ -34,13 +34,21 @@ export class ApiError extends Error {
   hint: string
   /** 后端返回的稳定错误码（跨语言标识，旧后端可能没有）。 */
   code?: string
+  /** 被限速时后端给的等待毫秒数（登录失败次数过多时有值）。 */
+  retryAfterMs?: number
   /** 表单字段名；用于把后端校验错误就地标红。 */
   field?: string
 
   constructor(
     message: string,
     status = 0,
-    options: { kind?: ApiErrorKind; hint?: string; code?: string; field?: string } = {},
+    options: {
+      kind?: ApiErrorKind
+      hint?: string
+      code?: string
+      field?: string
+      retryAfterMs?: number
+    } = {},
   ) {
     super(message)
     this.name = 'ApiError'
@@ -49,11 +57,41 @@ export class ApiError extends Error {
     this.hint = options.hint ?? ''
     this.code = options.code
     this.field = options.field
+    this.retryAfterMs = options.retryAfterMs
   }
 }
 
 export function isApiError(error: unknown): error is ApiError {
   return error instanceof ApiError
+}
+
+/**
+ * 401 的统一回调：由界面注册一次（见 App.vue），用来把页面切回登录页。
+ *
+ * 放在这里而不是 import Pinia store：store 会反过来 import 这个模块，
+ * 直接依赖会形成循环。回调注册没有这个问题。
+ */
+let unauthorizedHandler: (() => void) | null = null
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler
+}
+
+/**
+ * 代表「没登录 / 会话失效」的错误码。
+ *
+ * 只有这些才触发登录页切换：「当前密码不正确」也是 401，但那是密码修改表单的
+ * 字段错误，不能把已经登录的人踢出去。
+ */
+const SESSION_INVALID_CODES = new Set(['auth_required', 'session_expired', 'session_ip_mismatch'])
+
+/** 该错误是否代表会话失效（调用方可以据此静默处理，不弹 toast）。 */
+export function isSessionInvalid(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 401 &&
+    SESSION_INVALID_CODES.has(error.code ?? '')
+  )
 }
 
 interface RequestOptions extends RequestInit {
@@ -122,6 +160,14 @@ function readCode(payload: unknown): string | undefined {
   return undefined
 }
 
+function readRetryAfterMs(payload: unknown): number | undefined {
+  if (payload && typeof payload === 'object' && 'retryAfterMs' in payload) {
+    const value = (payload as { retryAfterMs: unknown }).retryAfterMs
+    return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+  }
+  return undefined
+}
+
 function readField(payload: unknown): string | undefined {
   if (payload && typeof payload === 'object' && 'field' in payload) {
     const field = (payload as { field: unknown }).field
@@ -179,12 +225,16 @@ async function requestOnce<T>(path: string, options: RequestOptions): Promise<T>
         payload && typeof payload === 'object' && 'error' in payload
           ? String((payload as { error: unknown }).error)
           : text || translate('error.httpFailed', { status: response.status })
-      throw new ApiError(message, response.status, {
+      const error = new ApiError(message, response.status, {
         kind: response.status >= 500 ? 'server' : 'http',
         hint: readHint(payload),
         code: readCode(payload),
         field: readField(payload),
+        retryAfterMs: readRetryAfterMs(payload),
       })
+      // 会话失效：先把界面切回登录页，再让调用方按普通错误处理。
+      if (isSessionInvalid(error)) unauthorizedHandler?.()
+      throw error
     }
     if (text && payload === null) {
       throw new ApiError(translate('error.parseFailed'), response.status, { kind: 'parse' })

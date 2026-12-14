@@ -1,0 +1,19 @@
+{
+  "port": 8080,
+  "host": "0.0.0.0",
+  "autoIncrementPort": false,
+  "portMaxAttempts": 1,
+  "dbPath": "/var/lib/jitter/app.db",
+  "logBodyLimitBytes": 102400,
+  "logsPageSize": 50,
+  "logsMaxPageSize": 200,
+  "requestTimeoutMs": 30000,
+  "logRetentionDays": 30,
+  "shutdownGraceMs": 150,
+  "defaultWindowMinutes": 5,
+  "pollIntervalMs": 4000,
+  "allowedHosts": [],
+  "bindSessionToIp": true,
+  "cookieSecure": false,
+  "trustProxy": false
+}

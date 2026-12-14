@@ -1,0 +1,36 @@
+[Unit]
+Description=Jitter 定时请求服务
+Documentation=file:///opt/jitter/deploy/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 专用账号：不要用 root 跑。密码哈希和任务里的 token 都在 /var/lib/jitter 下。
+User=jitter
+Group=jitter
+WorkingDirectory=/opt/jitter
+
+# 端口和监听地址就在这一行里：想改端口改这里，然后 systemctl daemon-reload。
+# 绑定 0.0.0.0 才会对内网开放；只给自己用就写 127.0.0.1。
+ExecStart=/opt/jitter/jitter --port 8080 --host 0.0.0.0
+
+Environment=JITTER_DB_PATH=/var/lib/jitter/app.db
+
+Restart=always
+RestartSec=3
+# 优雅关停（SIGTERM）要给在途请求收尾的时间；超时就强杀。
+TimeoutStopSec=20
+
+# 日志与数据库都在 StateDirectory 下；systemd 会自动建目录并 chown 给 User。
+StateDirectory=jitter
+
+# 加固：只允许写数据目录，其它地方一律只读。
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/jitter
+
+[Install]
+WantedBy=multi-user.target

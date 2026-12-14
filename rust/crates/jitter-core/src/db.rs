@@ -137,6 +137,29 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL
 );
 
+-- 访问密码：单行表（CHECK id = 1）。
+-- 只存 Argon2id 的 PHC 串（`$argon2id$v=19$m=...`），不可逆：库被拷走也算不出原密码。
+-- 服务端永远不回传这个字段。
+CREATE TABLE IF NOT EXISTS auth_credential (
+  id         INTEGER PRIMARY KEY CHECK (id = 1),
+  hash       TEXT    NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+-- 登录会话：只存 token 的 SHA-256。
+-- 明文 token 只存在于浏览器 Cookie 里，库被拷走也换不回可用会话。
+CREATE TABLE IF NOT EXISTS auth_sessions (
+  token_hash   TEXT PRIMARY KEY,
+  created_at   INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  expires_at   INTEGER NOT NULL,
+  ip           TEXT,
+  user_agent   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_ip ON auth_sessions(ip, last_seen_at DESC);
+
 CREATE TABLE IF NOT EXISTS startup_task_runs (
   boot_id    TEXT NOT NULL,
   task_id    TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -628,7 +651,7 @@ impl From<rusqlite::Error> for DbError {
     }
 }
 
-fn with_db<T>(
+pub(crate) fn with_db<T>(
     callback: impl FnOnce(&mut Connection, &Path) -> Result<T, DbError>,
 ) -> Result<T, DbError> {
     let mut guard = db_slot()
@@ -4018,6 +4041,230 @@ pub fn get_effective_retention_days(default_days: i64) -> Result<i64, DbError> {
         }
     }
     Ok(default_days)
+}
+
+// ---------------------------------------------------------------------------
+// 访问密码与会话（服务端状态）
+//
+// 这一组只碰库，不碰 HTTP 与 Cookie（那是 jitter-app/src/auth.rs 的职责）。
+// ---------------------------------------------------------------------------
+
+/// 设置键：访问密码模式（`enabled` / `disabled`）。
+///
+/// 缺省（读不到）按 `disabled` 处理：老库升级上来行为与升级前完全一致，
+/// 不会因为新增了这张表就改变任何人的访问方式。
+pub const AUTH_MODE_SETTING: &str = "authMode";
+
+/// 一条登录会话。已脱敏：只有 token 的 SHA-256，没有 token 本身。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AuthSession {
+    pub token_hash: String,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub expires_at: i64,
+    pub ip: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+fn auth_session_from_row(row: &Row) -> rusqlite::Result<AuthSession> {
+    Ok(AuthSession {
+        token_hash: row.get(0)?,
+        created_at: row.get(1)?,
+        last_seen_at: row.get(2)?,
+        expires_at: row.get(3)?,
+        ip: row.get(4)?,
+        user_agent: row.get(5)?,
+    })
+}
+
+/// 当前密码的 Argon2id PHC 串；未设置返回 None。
+pub fn auth_credential_hash() -> Result<Option<String>, DbError> {
+    with_db(|conn, _| {
+        let hash = conn
+            .query_row("SELECT hash FROM auth_credential WHERE id = 1", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?;
+        Ok(hash)
+    })
+}
+
+/// 密码最后一次设置/修改的时间（毫秒）；未设置返回 None。
+pub fn auth_credential_updated_at() -> Result<Option<i64>, DbError> {
+    with_db(|conn, _| {
+        let at = conn
+            .query_row("SELECT updated_at FROM auth_credential WHERE id = 1", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()?;
+        Ok(at)
+    })
+}
+
+/// 写入密码并同时把模式置为 `enabled`。
+///
+/// 两件事必须同一个事务：只写了模式却没写哈希，会把所有人（包括设置者）
+/// 挡在登录页外面，而登录页又没有密码可校验——那是彻底锁死。
+pub fn save_auth_credential(hash: &str, now: i64) -> Result<(), DbError> {
+    with_db(|conn, _| {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO auth_credential (id, hash, created_at, updated_at)
+             VALUES (1, ?1, ?2, ?2)
+             ON CONFLICT(id) DO UPDATE SET hash = excluded.hash, updated_at = excluded.updated_at",
+            params![hash, now],
+        )?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, 'enabled')
+              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![AUTH_MODE_SETTING],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// 关闭密码保护：删掉密码行与全部会话，模式置 `disabled`。
+pub fn clear_auth() -> Result<(), DbError> {
+    with_db(|conn, _| {
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM auth_credential", [])?;
+        tx.execute("DELETE FROM auth_sessions", [])?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, 'disabled')
+              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![AUTH_MODE_SETTING],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+pub fn auth_session(token_hash: &str) -> Result<Option<AuthSession>, DbError> {
+    with_db(|conn, _| {
+        let session = conn
+            .query_row(
+                "SELECT token_hash, created_at, last_seen_at, expires_at, ip, user_agent
+                   FROM auth_sessions WHERE token_hash = ?1",
+                params![token_hash],
+                auth_session_from_row,
+            )
+            .optional()?;
+        Ok(session)
+    })
+}
+
+/// 写入一条会话，并把同一 IP 下超出 `keep_per_ip` 的旧会话清掉。
+///
+/// 为什么按 IP 限条数：内网同事换浏览器/隐私模式会不断产生新会话，
+/// 不限的话这张表只增不减；限了也不会影响正常「一个浏览器一个会话」。
+pub fn save_auth_session(session: &AuthSession, keep_per_ip: i64) -> Result<(), DbError> {
+    with_db(|conn, _| {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO auth_sessions
+                 (token_hash, created_at, last_seen_at, expires_at, ip, user_agent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(token_hash) DO UPDATE SET
+                 last_seen_at = excluded.last_seen_at,
+                 expires_at   = excluded.expires_at,
+                 ip           = excluded.ip,
+                 user_agent   = excluded.user_agent",
+            params![
+                session.token_hash,
+                session.created_at,
+                session.last_seen_at,
+                session.expires_at,
+                session.ip,
+                session.user_agent
+            ],
+        )?;
+        if let Some(ip) = session.ip.as_deref() {
+            if keep_per_ip > 0 {
+                tx.execute(
+                    "DELETE FROM auth_sessions
+                      WHERE ip = ?1
+                        AND token_hash NOT IN (
+                            SELECT token_hash FROM auth_sessions
+                             WHERE ip = ?1
+                             ORDER BY last_seen_at DESC
+                             LIMIT ?2
+                        )",
+                    params![ip, keep_per_ip],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// 滑动续期：只更新活跃时间与到期时间。
+pub fn touch_auth_session(
+    token_hash: &str,
+    last_seen_at: i64,
+    expires_at: i64,
+) -> Result<(), DbError> {
+    with_db(|conn, _| {
+        conn.execute(
+            "UPDATE auth_sessions SET last_seen_at = ?2, expires_at = ?3 WHERE token_hash = ?1",
+            params![token_hash, last_seen_at, expires_at],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn delete_auth_session(token_hash: &str) -> Result<(), DbError> {
+    with_db(|conn, _| {
+        conn.execute(
+            "DELETE FROM auth_sessions WHERE token_hash = ?1",
+            params![token_hash],
+        )?;
+        Ok(())
+    })
+}
+
+/// 改密码后踢掉除当前会话以外的所有会话。
+pub fn delete_other_auth_sessions(keep: &str) -> Result<(), DbError> {
+    with_db(|conn, _| {
+        conn.execute(
+            "DELETE FROM auth_sessions WHERE token_hash <> ?1",
+            params![keep],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn delete_all_auth_sessions() -> Result<(), DbError> {
+    with_db(|conn, _| {
+        conn.execute("DELETE FROM auth_sessions", [])?;
+        Ok(())
+    })
+}
+
+/// 清掉已过期的会话，返回删除条数（启动时与每天各调一次）。
+pub fn purge_expired_auth_sessions(now: i64) -> Result<usize, DbError> {
+    with_db(|conn, _| {
+        let deleted = conn.execute(
+            "DELETE FROM auth_sessions WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        Ok(deleted)
+    })
+}
+
+pub fn list_auth_sessions() -> Result<Vec<AuthSession>, DbError> {
+    with_db(|conn, _| {
+        let mut statement = conn.prepare(
+            "SELECT token_hash, created_at, last_seen_at, expires_at, ip, user_agent
+               FROM auth_sessions
+              ORDER BY last_seen_at DESC",
+        )?;
+        let rows = statement
+            .query_map([], auth_session_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
 }
 
 pub fn get_log_age_range() -> Result<(Option<i64>, Option<i64>), DbError> {

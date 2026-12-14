@@ -23,6 +23,11 @@ base64.workspace = true
 http.workspace = true
 hyper-util = { version = "0.1.21", default-features = false, features = ["client-proxy"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# 访问密码：Argon2id（纯 Rust，无 C 依赖），自带 password-hash 的 PHC 串支持。
+argon2 = "0.5"
+# 会话 token 的 SHA-256。ring 本来就在依赖图里（reqwest → rustls → ring），
+# 提成直接依赖不增加任何编译产物。
+ring = "0.17"
 
 # 升级检查在环境代理不可用时回退到 Windows 系统代理（注册表）。
 # windows-sys：AC 电源状态（GetSystemPowerStatus）、本机 IPv4（GetAdaptersAddresses）、

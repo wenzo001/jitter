@@ -30,6 +30,22 @@ pub struct AppConfig {
     pub shutdown_grace_ms: i64,
     pub default_window_minutes: i64,
     pub poll_interval_ms: i64,
+    /// 允许的 Host 白名单（内网域名 / 反向代理用）。
+    ///
+    /// 空 = 不限制：绑定 `0.0.0.0` 时放行任意 IP 与任意合法主机名；
+    /// 绑定回环地址时只放行 `localhost` / `127.0.0.1` / `::1`（与旧版一致）。
+    /// 想收紧就写具体域名，例如 `["jitter.corp.example.com"]`。
+    pub allowed_hosts: Vec<String>,
+    /// 会话是否绑定来源 IP。默认 true（用户要求「同一浏览器同一 IP 免输」）。
+    ///
+    /// 关掉它的典型场景：内网走 NAT、或者前面有反向代理但没开 `trustProxy`，
+    /// 所有请求看起来都来自同一个 IP，绑定反而没有意义。
+    pub bind_session_to_ip: bool,
+    /// 会话 Cookie 是否带 `Secure`。只有走 HTTPS（通常是反代终止 TLS）时才该开。
+    pub cookie_secure: bool,
+    /// 是否信任 `X-Forwarded-For` 拿客户端 IP。只有在内网、且只有反代能连到本服务时才能开，
+    /// 否则任何人都能伪造这个头，IP 绑定就形同虚设。
+    pub trust_proxy: bool,
 }
 
 impl Default for AppConfig {
@@ -49,6 +65,10 @@ impl Default for AppConfig {
             shutdown_grace_ms: 150,
             default_window_minutes: 5,
             poll_interval_ms: 4000,
+            allowed_hosts: Vec::new(),
+            bind_session_to_ip: true,
+            cookie_secure: false,
+            trust_proxy: false,
         }
     }
 }
@@ -113,6 +133,22 @@ pub fn merge_config(base: &AppConfig, file: &Json) -> Result<AppConfig, ConfigEr
             "shutdownGraceMs" => merged.shutdown_grace_ms = value.as_i64().unwrap_or(150),
             "defaultWindowMinutes" => merged.default_window_minutes = value.as_i64().unwrap_or(5),
             "pollIntervalMs" => merged.poll_interval_ms = value.as_i64().unwrap_or(4000),
+            "allowedHosts" => {
+                // 非法元素（非字符串）直接忽略，不因为一个手写错误就让服务起不来。
+                if let Some(items) = value.as_array() {
+                    merged.allowed_hosts = items
+                        .iter()
+                        .filter_map(|item| item.as_str())
+                        .map(|item| item.trim().to_string())
+                        .filter(|item| !item.is_empty())
+                        .collect();
+                }
+            }
+            "bindSessionToIp" => {
+                merged.bind_session_to_ip = value.as_bool().unwrap_or(true);
+            }
+            "cookieSecure" => merged.cookie_secure = value.as_bool().unwrap_or(false),
+            "trustProxy" => merged.trust_proxy = value.as_bool().unwrap_or(false),
             _ => {}
         }
     }

@@ -44,6 +44,25 @@ vi.mock('@/api/system', async (importOriginal) => ({
   getEnvironment: vi.fn().mockResolvedValue(null),
 }))
 
+// App 挂载时会先问一次「有没有开访问密码」；这个用例只关心轮询，
+// 固定成「未开启密码」即可（访问密码的门控行为另有用例）。
+vi.mock('@/api/auth', () => ({
+  getAuthStatus: vi.fn().mockResolvedValue({
+    mode: 'disabled',
+    authenticated: true,
+    bindSessionToIp: true,
+    passwordUpdatedAt: null,
+    session: null,
+  }),
+  login: vi.fn(),
+  logout: vi.fn(),
+  enablePassword: vi.fn(),
+  changePassword: vi.fn(),
+  disablePassword: vi.fn(),
+  listSessions: vi.fn().mockResolvedValue({ sessions: [] }),
+  deleteSession: vi.fn(),
+}))
+
 vi.mock('@/api/metrics', () => ({
   getMetrics: vi.fn().mockResolvedValue({
     overview: { today_runs: 0, success_rate_7d: 1, avg_duration_ms_7d: 0, running: 0 },
@@ -106,6 +125,27 @@ describe('App refreshAll：并发合并', () => {
     // 这个用例要整棵挂载 App（含 antd 控件）后再推假定时器；并行跑 28 个 jsdom 环境时
     // 挂载本身就可能超过默认的 5s，给足余量，避免把「挂得慢」误判成「轮询没停」。
   }, 20_000)
+
+  it('访问密码已开启且未登录时，不加载任何业务数据', async () => {
+    // 门没开就加载数据，等于把「未登录拿不到数据」这件事做成了形式主义。
+    const authApi = await import('@/api/auth')
+    vi.mocked(authApi.getAuthStatus).mockResolvedValueOnce({
+      mode: 'enabled',
+      authenticated: false,
+      bindSessionToIp: true,
+      passwordUpdatedAt: null,
+      session: null,
+    })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    listTasks.mockClear()
+    const wrapper = mount(App, { global: { plugins: [i18n, pinia] }, attachTo: document.body })
+    await flushPromises()
+    expect(listTasks).not.toHaveBeenCalled()
+    expect(wrapper.find('.login-gate').exists()).toBe(true)
+    expect(wrapper.find('.app-shell').exists()).toBe(false)
+    wrapper.unmount()
+  })
 
   it('并发触发两次刷新只发一轮 listTasks 请求', async () => {
     const pinia = createPinia()
