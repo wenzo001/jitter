@@ -1169,6 +1169,120 @@ Linux x64 3,257,891 B、Linux arm64 3,229,429 B。
 - **README.md 面向用户**（怎么用、怎么排查、怎么升级），**本文面向维护者**（架构与约定）。
 - 改动命令、路径、字段名、环境变量、配置项时，两份文档都要核对。
 - 文档里不写「以后补」这类空洞句子；拿不准就去读代码。
+---
 
+## 十、访问密码 / 服务器部署（2026-12-11）
 
+设计文档：`docs/design/2026-12-11-lan-access-and-password-gate.md`（含决策记录与实施记录）。
 
+### 10.1 一句话结构
+
+- 领域逻辑在 `jitter-core/src/auth.rs`（Argon2id、会话校验/续期、模式缓存）；
+  SQL 在 `db.rs` 的「访问密码与会话」一节（`auth_credential` / `auth_sessions` 两张表）；
+- HTTP 层在 `jitter-app/src/auth.rs`（Cookie、`require_session` 中间件、限速、6 个接口）；
+- 前端：`stores/auth.ts` + `components/auth/LoginGate.vue` + `SettingsDialog` 的「访问密码」tab。
+
+### 10.2 必须记住的约定
+
+| 约定 | 原因 |
+| --- | --- |
+| `authMode` 缺省/读不到 = `disabled` | 老库升级上来行为零变化；写坏配置也不会把人锁在门外 |
+| **不要 bump `SCHEMA_VERSION`** | 新表全是 `IF NOT EXISTS`，旧版程序能继续打开新库（可回退约定） |
+| 密码永远不进日志、不回显 | 错误文案统一成「密码不正确」；`login` 只记来源 IP |
+| 会话只存 `SHA-256(token)` | 库被拷走也换不回可用 Cookie；明文 token 只在浏览器里 |
+| 中间件读库失败 → 放行 | 密码哈希在同一个库，失败成「拦住」会让所有人（含管理员）彻底进不去 |
+| 改密码/开关密码后必须 `auth::invalidate_mode_cache()` | 否则中间件会按旧模式放行/拦截 |
+| `--port` 会同时关掉端口自增 | 服务器上「悄悄换端口」是最难排查的故障 |
+| `/api/runtime/*` 仅对回环放行 | 第二实例交接走本机回环、不带 Cookie；这些接口只有「唤起页面」类动作 |
+| **恢复备份后必须 `invalidate_mode_cache()`** | 恢复会换掉整个库：不失效会让进程继续按旧模式判断（旧 enabled → 全站登不进去；旧 disabled → 鉴权失效）。已在 `restart_service_after_restore` 里做，并预热新库模式 |
+| 鉴权路径的库访问一律走 `db::blocking` | 只有 2 个 tokio worker；Argon2 一次 30–80ms，在 worker 上跑会拖慢所有请求 |
+| `auth_credential` / `auth_sessions` 对数据库浏览器隐藏 | 需求是「库里扫不出来」，应用自己的浏览功能也不该显示哈希 |
+| `enable` 在已开启时返回 409 | 改密码必须先证明知道旧密码；否则被盗用的会话可以直接换掉密码把人锁死 |
+
+### 10.3 中间件位置
+
+`build_router` 里三个 `.layer` 的顺序不能动：
+
+```rust
+.merge(crate::runtime::runtime_router())   // 必须 merge 在 auth 层之前
+.merge(crate::auth::auth_router())
+.layer(middleware::from_fn(crate::auth::require_session))
+.layer(middleware::from_fn(local_boundary_middleware))   // 最外层：Host/Origin 先挡
+```
+
+漏掉 auth 层 = 内网裸奔；把 auth 层放 `merge` 之前 = 运行时路由绕过鉴权。
+
+### 10.4 新增的配置项（`jitter.config.json`）
+
+| 键 | 默认 | 作用 |
+| --- | --- | --- |
+| `allowedHosts` | `[]` | 非空时只放行名单里的主机名（+ 回环）。空 = 绑定通配地址时放行任意 IP / 合法主机名 |
+| `bindSessionToIp` | `true` | 会话是否绑定登录时的 IP；NAT 场景可关 |
+| `cookieSecure` | `false` | 反代 HTTPS 时置 true |
+| `trustProxy` | `false` | 读 `X-Forwarded-For` 当客户端 IP；只有「只有反代能连进来」时才开 |
+
+### 10.5 命令行
+
+```bash
+jitter --port 8080 --host 0.0.0.0     # 端口 > PORT 环境变量 > 配置文件 > 3000
+jitter auth reset [--db <路径>]       # 只清密码与会话，不碰任务/日志
+jitter probe [--db …]                 # 既有只读诊断
+```
+
+`auth` 子命令在 `main()` 里于配置解析之后、日志初始化之前分流（和 `probe` 一样不起服务、不抢锁）。
+
+### 10.6 已知未验证
+
+- Linux 真机：systemd / `deploy/install-linux.sh` / Docker 均未实跑（沿用既有约束，本机是 Windows）。
+- 反向代理 + TLS 只做了 Host 校验的单元级验证。
+- 浏览器实机点击未做（只过 typecheck + build + 接口冒烟）。
+- `cargo clippy` 在 rustc 1.100 下会因既有 `tray.rs` 的 `255.0 - 255.0` 报 `eq_op` 错误（与本次改动无关）。
+
+### 10.7 服务管理（start / stop / restart / status，2026-12-11）
+
+- 入口：`jitter-app/src/service.rs`（命令行 + 拉进程），控制端点：
+  `runtime.rs` 的 `POST /api/runtime/control`，页面：`POST /api/restart`。
+- **停止/重启的执行者是被管理的进程本身**，命令行只负责「找到它、让它做、等结果」：
+  CLI 读运行时文件拿 port/nonce → 回环 POST → 服务端校验 nonce → 取消退出令牌
+  （restart 时先 `spawn_replacement()`）。
+- **控制通道的两道闸**：只接受回环来源 + nonce 必须等于 `instance_nonce()`。
+  Unix 上运行时文件是 `0600`（`create_unique_temp` 里设的），所以能控制服务的人
+  等价于「能读该用户文件的人或 root」，与 `kill` 的权限面相当。
+- **SIGTERM 现在走优雅关停**（`wait_for_shutdown_signal`）：`systemctl stop` / `docker stop`
+  会等在途请求收尾、清运行时文件；以前是直接被干掉（WAL 不坏，但收尾不跑）。
+- CLI 与 systemd 的关系：**systemd 托管时用 `systemctl stop|restart`**，不要用
+  `jitter stop|restart`（后者退出后 `Restart=always` 会把它拉起来，看起来像停不掉）。
+  `jitter status` 任何时候都可用。
+- `jitter start` 的守护进程用 `setsid`（Unix）/ `DETACHED_PROCESS + CREATE_BREAKAWAY_FROM_JOB`
+  （Windows，失败自动退回不带 breakaway）脱离父进程；输出写 `logs/console.log`。
+  **Windows 上如果 shell 捕获了 stdout，命令会一直挂到守护进程退出**（句柄继承），
+  这是已知限制，文档里已写明改用 `Start-Process` / 任务计划程序。
+- 退出码约定：`status` 运行中 0、未运行 3；`stop` 幂等（本来就没跑也返回 0）。
+
+### 10.8 跨端验证状态（2026-12-11）
+
+报告：`docs/design/2026-12-11-cross-platform-verification.md`。
+
+| 平台 | 编译（含测试） | 测试 | 运行 |
+| --- | --- | --- | --- |
+| Windows x64 | ✅ 0 warning | ✅ 650 项 | ✅ 压测/重启压测/备份恢复 |
+| Linux x64 | ✅ `--target x86_64-unknown-linux-gnu` | CI 会跑 | ❌ 未实测 |
+| macOS arm64/x64 | ✅ 两个 target | CI 会跑 | ❌ 未实测 |
+| 前端 | ✅ typecheck + build | ✅ 265 项 | ⚠️ 未真实点击 |
+
+做法：交叉检查时用桩 C 编译器（`CC/AR`）跳过 ring/SQLite 的本地编译，只做类型检查。
+**这不是运行时验证**，上线前请按报告第五节的清单在服务器上跑一遍（start/status/restart/stop、
+SIGTERM、auth reset、旧备份恢复）。
+
+两处测量教训（写下来免得再犯）：
+- `GET /api/tasks` 返回 `{tasks:[...]}`，数条数要取 `.tasks.Count`；直接 `.Count` 得到的是对象属性个数（恒为 1）。
+- 重启压测里 handles 短暂上涨是连接churn，空闲后会回落；判断泄漏要看空闲后的读数。
+
+### 10.9 兼容性结论（已用真实数据验证）
+
+- 用改动前的真实库（`data/app.db`，2026-11-24）副本启动：任务/日志/看板可读，两张新表自动补齐，
+  `authMode` 缺省为 `disabled`。
+- 旧备份往返（做备份 → 开密码 → 恢复那份旧备份）：恢复后立刻回到开放状态、数据完整、
+  不需要重启（这是 F1 修复的直接验证）。
+- 新库给旧版程序：不 bump `SCHEMA_VERSION`，旧版忽略新表照常启动（构造保证，未实跑旧二进制）。
+- 复查报告：`docs/design/2026-12-11-lan-access-review.md`（9 个问题的定位、修复与剩余风险）。
