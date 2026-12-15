@@ -28,6 +28,7 @@ export function preventSleepStatusKey(status?: PreventSleepStatus | null): strin
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useMediaQuery } from '@vueuse/core'
 import type { BackupEntry, HolidayDay, HolidayYearMeta, Settings, UpdateInfo, UpdateProgress } from '@/types/system'
 import { getSettings, updateSettings, quitApp, restartApp, setAutostart } from '@/api/system'
 import {
@@ -56,6 +57,7 @@ import { useLogsStore } from '@/stores/logs'
 import { useAuthStore } from '@/stores/auth'
 import { formatBytes, formatTime } from '@/utils/format'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import { useAppearance } from '@/theme/appearance'
 
 const props = defineProps<{ open: boolean }>()
 
@@ -70,6 +72,20 @@ const app = useAppStore()
 const tasks = useTasksStore()
 const logs = useLogsStore()
 const auth = useAuthStore()
+
+// 外观：和顶栏「更多」菜单共用同一份状态（单例），改一处两处同步。
+const { mode: appearanceMode, setMode: setAppearanceMode } = useAppearance()
+const appearanceOptions = computed(() => [
+  { label: t('topbar.appearanceSystem'), value: 'system' },
+  { label: t('topbar.appearanceLight'), value: 'light' },
+  { label: t('topbar.appearanceDark'), value: 'dark' },
+])
+function onAppearanceChange(value: unknown): void {
+  if (value === 'system' || value === 'light' || value === 'dark') setAppearanceMode(value)
+}
+
+// 窄屏下 Tab 从左侧栏改成顶部栏，给内容让出整个宽度。
+const compact = useMediaQuery('(max-width: 720px)')
 
 const tab = ref('general')
 const settings = ref<Settings | null>(null)
@@ -740,10 +756,30 @@ function openCleanup() {
     :title="$t('settings.title')"
     width="min(820px, 96vw)"
     :footer="null"
+    wrap-class-name="jit-modal-sheet"
     @update:open="emit('update:open', $event)"
   >
-    <a-tabs v-model:active-key="tab">
+    <a-tabs
+      v-model:active-key="tab"
+      class="settings-tabs"
+      :tab-placement="compact ? 'top' : 'start'"
+    >
       <a-tab-pane key="general" :tab="$t('settings.tabGeneral')">
+        <div class="settings-section">
+          <div class="settings-line">
+            <div>
+              <div class="settings-title" style="margin: 0">{{ $t('topbar.appearance') }}</div>
+              <div class="muted" style="font-size: 12px">{{ $t('settings.appearanceHint') }}</div>
+            </div>
+            <a-segmented
+              :value="appearanceMode"
+              :options="appearanceOptions"
+              :block="compact"
+              @change="onAppearanceChange"
+            />
+          </div>
+        </div>
+
         <div class="settings-section">
           <div class="settings-title">{{ $t('settings.logRetention') }}</div>
           <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
@@ -1065,21 +1101,7 @@ function openCleanup() {
             :message="updateSummary"
             show-icon
           />
-          <pre
-            v-if="updateInfo?.available && updateInfo.notes"
-            style="
-              margin-top: 10px;
-              padding: 10px;
-              background: #f8fafc;
-              border: 1px solid var(--border);
-              border-radius: 8px;
-              white-space: pre-wrap;
-              font-size: 12px;
-              max-height: 220px;
-              overflow: auto;
-            "
-            >{{ updateInfo.notes }}</pre
-          >
+          <pre v-if="updateInfo?.available && updateInfo.notes" class="update-notes">{{ updateInfo.notes }}</pre>
           <a-alert
             v-if="updateProgress?.message"
             type="info"
@@ -1126,6 +1148,7 @@ function openCleanup() {
     :title="holidayDetail ? $t('settings.holidayDetailTitle', { year: holidayDetail.year }) : ''"
     width="min(520px, 94vw)"
     :footer="null"
+    wrap-class-name="jit-modal-sheet"
     @update:open="holidayDetail = null"
   >
     <template v-if="holidayDetail">
@@ -1177,3 +1200,21 @@ function openCleanup() {
     </template>
   </a-modal>
 </template>
+
+<style scoped>
+.update-notes {
+  margin-top: 10px;
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+</style>

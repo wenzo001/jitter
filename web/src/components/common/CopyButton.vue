@@ -10,6 +10,7 @@
  */
 import { computed, onScopeDispose, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import Icon from './Icon.vue'
 
 const props = defineProps<{
   /** 要复制的内容。 */
@@ -81,6 +82,7 @@ async function onCopy(): Promise<void> {
     :title="title ?? $t('common.copyContent')"
     @click="onCopy"
   >
+    <Icon :name="copied ? 'check' : 'copy'" :size="13" />
     {{ copied ? $t('common.copied') : $t('common.copy') }}
   </a-button>
 </template>
@@ -90,10 +92,10 @@ async function onCopy(): Promise<void> {
   flex: none;
   font-size: 12px;
   padding: 0 6px;
-  height: 22px;
-  color: var(--muted, #6b7280);
+  height: 24px;
+  color: var(--text-secondary);
 }
 .copy-button:hover {
-  color: inherit;
+  color: var(--text);
 }
 </style>

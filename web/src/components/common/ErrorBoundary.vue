@@ -86,7 +86,7 @@ async function copyDetails(): Promise<void> {
 .error-boundary-hint {
   margin: 0 0 12px;
   font-size: 13px;
-  color: var(--muted, #6b7787);
+  color: var(--text-secondary);
   line-height: 1.7;
 }
 
@@ -100,6 +100,6 @@ async function copyDetails(): Promise<void> {
 .error-boundary-note {
   margin: 14px 0 0;
   font-size: 12.5px;
-  color: var(--muted, #6b7787);
+  color: var(--text-tertiary);
 }
 </style>

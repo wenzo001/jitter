@@ -90,15 +90,27 @@ const notifySucceeded = computed(() => {
         v-if="mergeCount && mergeCount > 1"
         class="merge-tag"
         :class="{ 'is-expanded': expanded }"
+        role="button"
+        tabindex="0"
         :title="expanded ? $t('logs.mergeCollapse') : $t('logs.mergeExpand')"
         @click.stop="emit('toggle')"
+        @keydown.enter.self.prevent.stop="emit('toggle')"
+        @keydown.space.self.prevent.stop="emit('toggle')"
       >
         × {{ mergeCount }}
       </a-tag>
       <span v-if="noDetail" class="log-more log-no-detail" :title="$t('logs.noDetailHint')">
         {{ $t('logs.noDetail') }}
       </span>
-      <span v-else class="log-more muted">{{ $t('logs.detailMore') }}</span>
+      <button
+        v-else
+        type="button"
+        class="log-more log-detail-btn"
+        @click.stop="emit('select')"
+      >
+        {{ $t('logs.detailMore') }}
+        <span aria-hidden="true">›</span>
+      </button>
     </div>
     <div v-if="log.error" class="log-error">{{ log.error }}</div>
     <div v-else-if="log.notify && log.notify.error" class="log-error">

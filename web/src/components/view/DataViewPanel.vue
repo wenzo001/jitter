@@ -22,6 +22,7 @@ import { useViewStore } from '@/stores/view'
 import { formatTime } from '@/utils/format'
 import ViewBlock from './ViewBlock.vue'
 import ViewBadges from './ViewBadges.vue'
+import Icon from '@/components/common/Icon.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -183,9 +184,11 @@ function runNow(): void {
           :title="$t('view.intervalTitle')"
         />
         <a-button size="small" :loading="querying || store.loading" @click="refresh">
+          <Icon v-if="!(querying || store.loading)" name="refresh" :size="13" />
           {{ $t('common.refresh') }}
         </a-button>
         <a-button size="small" type="primary" ghost :loading="false" @click="runNow">
+          <Icon name="play" :size="12" />
           {{ $t('view.runNow') }}
         </a-button>
         <a-button size="small" type="text" @click="emit('manageTemplates')">
@@ -229,23 +232,24 @@ function runNow(): void {
 
 <style scoped>
 .data-view-panel {
-  margin-bottom: 12px;
+  margin-bottom: 0;
 }
 .view-body {
-  padding: 10px 16px 14px;
+  padding: 12px 16px 16px;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .view-updated {
-  color: var(--muted);
+  color: var(--text-tertiary);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
 }
 .view-updated.is-stale {
-  color: #b45309;
+  color: var(--warn);
 }
 .view-builtin {
-  color: var(--muted);
+  color: var(--text-tertiary);
   font-size: 11px;
   margin-left: 4px;
 }
@@ -255,11 +259,32 @@ function runNow(): void {
 }
 
 .view-empty {
-  color: var(--muted);
+  color: var(--text-secondary);
   font-size: 12.5px;
   padding: 10px 0;
 }
 .view-empty.is-error {
-  color: var(--danger, #b91c1c);
+  color: var(--err);
+}
+
+@media (max-width: 720px) {
+  /* 手机上把标题与操作拆成两行，避免一串控件把标题挤成斜排。 */
+  .data-view-panel .panel-head {
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .data-view-panel .panel-head > .panel-title {
+    flex: 1 1 100%;
+  }
+
+  .data-view-panel .panel-actions {
+    flex: 1 1 100%;
+    justify-content: flex-start;
+  }
+
+  .view-updated {
+    flex: 1 1 100%;
+  }
 }
 </style>

@@ -58,6 +58,7 @@ declare module 'vue' {
     DeleteTaskDialog: typeof import('./components/dialogs/DeleteTaskDialog.vue')['default']
     DiagnosticsDialog: typeof import('./components/dialogs/DiagnosticsDialog.vue')['default']
     ErrorBoundary: typeof import('./components/common/ErrorBoundary.vue')['default']
+    Icon: typeof import('./components/common/Icon.vue')['default']
     LogDetailDrawer: typeof import('./components/logs/LogDetailDrawer.vue')['default']
     LoginGate: typeof import('./components/auth/LoginGate.vue')['default']
     LogRow: typeof import('./components/logs/LogRow.vue')['default']

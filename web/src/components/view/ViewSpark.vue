@@ -85,17 +85,19 @@ svg {
 }
 .view-spark-line {
   fill: none;
-  stroke: var(--accent, #2563eb);
-  stroke-width: 1.2;
+  stroke: var(--accent);
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
   vector-effect: non-scaling-stroke;
 }
 .view-spark-dot {
-  fill: var(--accent, #2563eb);
+  fill: var(--accent);
 }
 .view-spark-axis {
   display: flex;
   justify-content: space-between;
-  color: var(--muted);
+  color: var(--text-tertiary);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }

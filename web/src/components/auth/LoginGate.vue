@@ -81,7 +81,7 @@ onBeforeUnmount(() => {
   <div class="login-gate">
     <div class="login-card">
       <div class="login-brand">
-        <span class="brand-mark" />
+        <span class="brand-mark login-mark" />
         <span class="login-brand-name">Jitter</span>
       </div>
       <h1 class="login-title">{{ $t('auth.loginTitle') }}</h1>
@@ -91,12 +91,14 @@ onBeforeUnmount(() => {
         v-model:value="password"
         size="large"
         :placeholder="$t('auth.passwordPlaceholder')"
+        :aria-label="$t('auth.passwordPlaceholder')"
+        autocomplete="current-password"
         :disabled="busy"
         :status="error ? 'error' : undefined"
         @press-enter="submit"
       />
 
-      <div v-if="error" class="login-error">{{ error }}</div>
+      <div v-if="error" class="login-error" role="alert">{{ error }}</div>
       <div v-if="hint" class="login-hint">{{ hint }}</div>
 
       <a-button
@@ -122,66 +124,87 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: var(--bg);
+  padding-top: max(24px, env(safe-area-inset-top));
+  padding-bottom: max(24px, env(safe-area-inset-bottom));
+  background:
+    radial-gradient(1200px 600px at 50% -10%, var(--accent-soft), transparent 70%),
+    var(--bg);
 }
 
 .login-card {
-  width: min(420px, 100%);
+  width: min(400px, 100%);
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 28px 28px 22px;
-  box-shadow: 0 12px 40px rgb(16 24 40 / 6%);
+  border-radius: var(--radius-xl);
+  padding: 32px 30px 24px;
+  box-shadow: var(--shadow-lg);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
 }
 
 .login-brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
+}
+
+.login-mark {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+}
+
+.login-mark::after {
+  inset: 10px;
 }
 
 .login-brand-name {
-  font-size: 17px;
+  font-size: 18px;
   font-weight: 700;
-  letter-spacing: 0.2px;
+  letter-spacing: -0.02em;
   color: var(--text);
 }
 
 .login-title {
-  font-size: 20px;
-  font-weight: 650;
-  margin: 6px 0 0;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  margin: 10px 0 0;
   color: var(--text);
 }
 
 .login-sub {
   margin: 0 0 4px;
   font-size: 13px;
-  line-height: 1.7;
-  color: var(--muted);
+  line-height: 1.6;
+  color: var(--text-secondary);
 }
 
 .login-error {
-  font-size: 12.5px;
-  line-height: 1.6;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--err-soft);
   color: var(--err);
+  font-size: 12.5px;
+  line-height: 1.55;
 }
 
 .login-hint {
   font-size: 12px;
   line-height: 1.6;
-  color: var(--muted);
+  color: var(--text-secondary);
 }
 
 .login-foot {
-  margin: 4px 0 0;
-  font-size: 11.5px;
-  line-height: 1.7;
-  color: var(--muted);
+  margin: 6px 0 0;
+  padding-top: 12px;
   border-top: 1px solid var(--border);
-  padding-top: 10px;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--text-tertiary);
 }
 </style>

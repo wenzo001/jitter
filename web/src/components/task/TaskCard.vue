@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, h } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { MenuInfo, MenuProps } from 'antdv-next'
 import type { Task } from '@/types/task'
@@ -17,6 +17,7 @@ import { formatSchedule, isCrossMidnight } from '@/utils/schedule'
 import { conditionSummary } from '@/utils/condition'
 import { taskStatusKind, type TaskStatusKind } from '@/utils/taskStatus'
 import ViewBadges from '@/components/view/ViewBadges.vue'
+import Icon from '@/components/common/Icon.vue'
 
 const props = defineProps<{
   task: Task
@@ -191,20 +192,30 @@ function act(
 
 const menu = computed<MenuProps>(() => {
   const task = props.task
-  const items: NonNullable<MenuProps['items']> = [{ key: 'test', label: t('task.menuTest') }]
-  items.push({ key: 'copy', label: t('task.menuCopy') })
+  const icon = (name: string) => () => h(Icon, { name, size: 14 })
+  const items: NonNullable<MenuProps['items']> = [
+    { key: 'edit', label: t('task.edit'), icon: icon('pencil') },
+    { key: 'test', label: t('task.menuTest'), icon: icon('play') },
+  ]
+  items.push({ key: 'copy', label: t('task.menuCopy'), icon: icon('copy') })
   if (task.status === 'active') {
-    items.push({ key: 'pause', label: pause.value ? t('task.menuAdjustPause') : t('task.menuPause') })
-    if (pause.value) items.push({ key: 'resumePause', label: t('task.menuResumePause') })
+    items.push({
+      key: 'pause',
+      label: pause.value ? t('task.menuAdjustPause') : t('task.menuPause'),
+      icon: icon('pause'),
+    })
+    if (pause.value) {
+      items.push({ key: 'resumePause', label: t('task.menuResumePause'), icon: icon('play') })
+    }
   }
   items.push({ type: 'divider' })
   items.push(
     task.status === 'active'
-      ? { key: 'stop', label: t('task.menuStop') }
-      : { key: 'start', label: t('task.menuStart') },
+      ? { key: 'stop', label: t('task.menuStop'), icon: icon('stop') }
+      : { key: 'start', label: t('task.menuStart'), icon: icon('play') },
   )
   items.push({ type: 'divider' })
-  items.push({ key: 'remove', label: t('task.menuRemove'), danger: true })
+  items.push({ key: 'remove', label: t('task.menuRemove'), danger: true, icon: icon('trash') })
   return { items, onClick: onMenuClick }
 })
 
@@ -212,6 +223,7 @@ function onMenuClick(info: MenuInfo) {
   act(
     String(info.key) as
       | 'test'
+      | 'edit'
       | 'copy'
       | 'pause'
       | 'resumePause'
@@ -221,10 +233,6 @@ function onMenuClick(info: MenuInfo) {
   )
 }
 
-function onDragStart(event: DragEvent) {
-  event.dataTransfer?.setData('text/plain', props.task.id)
-  if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
-}
 </script>
 
 <template>
@@ -241,28 +249,23 @@ function onDragStart(event: DragEvent) {
     :aria-current="selected ? 'true' : undefined"
     :title="$t('task.cardTitle')"
     @click="emit('select', task.id)"
-    @keydown.enter.prevent="emit('select', task.id)"
-    @keydown.space.prevent="emit('select', task.id)"
+    @keydown.enter.self.prevent="emit('select', task.id)"
+    @keydown.space.self.prevent="emit('select', task.id)"
   >
     <div class="task-head">
       <div class="task-title">
         <button
           class="drag-handle"
           type="button"
-          draggable="true"
           :title="$t('task.dragTitle')"
           :aria-label="$t('task.dragAria')"
           @click.stop
-          @dragstart="onDragStart"
           @keydown.up.prevent.stop="emit('move', task, -1)"
           @keydown.down.prevent.stop="emit('move', task, 1)"
         >
-          ⠿
+          <Icon name="grip" :size="14" />
         </button>
         <h3 class="task-name" :title="task.name">{{ task.name }}</h3>
-        <a-tag :color="statusTag.color" class="task-status" :title="statusTag.title">
-          {{ statusTag.text }}
-        </a-tag>
       </div>
 
       <div class="task-actions" @click.stop>
@@ -282,12 +285,19 @@ function onDragStart(event: DragEvent) {
           :title="$t('task.runNowTitle')"
           @click="act('run')"
         >
+          <Icon :name="task.view_enabled === 1 ? 'search' : 'play'" :size="12" />
           {{ task.view_enabled === 1 ? $t('view.runNow') : $t('task.runNow') }}
         </a-button>
-        <a-button size="small" @click="act('edit')">{{ $t('task.edit') }}</a-button>
-
         <a-dropdown :trigger="['click']" :menu="menu" placement="bottomRight">
-          <a-button size="small" @click.stop>{{ $t('task.more') }}</a-button>
+          <a-button
+            size="small"
+            class="task-more-btn"
+            :title="$t('task.more')"
+            :aria-label="$t('task.more')"
+            @click.stop
+          >
+            <Icon name="ellipsis" :size="16" />
+          </a-button>
         </a-dropdown>
       </div>
     </div>
@@ -311,6 +321,9 @@ function onDragStart(event: DragEvent) {
     </div>
 
     <div class="task-meta">
+      <a-tag :color="statusTag.color" class="task-status" :title="statusTag.title">
+        {{ statusTag.text }}
+      </a-tag>
       <ConditionBadge :task="task" :now="now" />
       <a-tag v-if="isCrossMidnight(task)" color="purple">{{ $t('task.crossMidnight') }}</a-tag>
       <a-tag v-if="timeoutText" color="default">{{ $t('task.timeoutTag', { value: timeoutText }) }}</a-tag>

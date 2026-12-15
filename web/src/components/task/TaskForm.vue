@@ -1102,12 +1102,12 @@ defineExpose({
           {{ $t('taskForm.timeoutWarning') }}
         </p>
 
-        <div class="field">
+        <div class="switch-field">
           <a-switch v-model:checked="model.runOnStartup" size="small" />
-          <span style="margin-left: 8px">{{ $t('taskForm.runOnStartup') }}</span>
-          <p class="field-hint">
-            {{ $t('taskForm.runOnStartupHint') }}
-          </p>
+          <div>
+            <div class="switch-field-label">{{ $t('taskForm.runOnStartup') }}</div>
+            <p class="field-hint">{{ $t('taskForm.runOnStartupHint') }}</p>
+          </div>
         </div>
       </section>
 
@@ -1162,10 +1162,12 @@ defineExpose({
           </a-collapse-panel>
         </a-collapse>
 
-        <div class="field" style="margin-top: 8px">
+        <div class="switch-field" style="margin-top: 8px">
           <a-switch v-model:checked="model.notifyEnabled" size="small" />
-          <span style="margin-left: 8px">{{ $t('taskForm.notifyOn') }}</span>
-          <p class="field-hint">{{ $t('taskForm.notifyHint') }}</p>
+          <div>
+            <div class="switch-field-label">{{ $t('taskForm.notifyOn') }}</div>
+            <p class="field-hint">{{ $t('taskForm.notifyHint') }}</p>
+          </div>
         </div>
 
         <div v-if="model.notifyEnabled" class="field" data-error-key="notifyCurl">
@@ -1191,9 +1193,9 @@ defineExpose({
           </div>
         </div>
 
-        <div class="field">
+        <div class="switch-field">
           <a-switch v-model:checked="precheckOn" size="small" />
-          <span style="margin-left: 8px">{{ $t('taskForm.precheckOn') }}</span>
+          <div class="switch-field-label">{{ $t('taskForm.precheckOn') }}</div>
         </div>
 
         <ConditionFields
@@ -1244,10 +1246,12 @@ defineExpose({
           </div>
         </div>
 
-        <div class="field">
+        <div class="switch-field">
           <a-switch v-model:checked="viewEnabled" size="small" />
-          <span style="margin-left: 8px">{{ $t('view.form.enable') }}</span>
-          <p class="field-hint">{{ $t('view.form.enableHint') }}</p>
+          <div>
+            <div class="switch-field-label">{{ $t('view.form.enable') }}</div>
+            <p class="field-hint">{{ $t('view.form.enableHint') }}</p>
+          </div>
         </div>
 
         <template v-if="viewEnabled">

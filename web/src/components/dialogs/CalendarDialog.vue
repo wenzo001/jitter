@@ -117,6 +117,7 @@ function shiftMonth(delta: number): void {
     :title="$t('calendar.title')"
     width="min(880px, 96vw)"
     :footer="null"
+    wrap-class-name="jit-modal-sheet"
     @update:open="emit('update:open', $event)"
   >
     <div class="cal-head">
@@ -176,7 +177,8 @@ function shiftMonth(delta: number): void {
 
 .cal-title {
   font-size: 14px;
-  font-weight: 650;
+  font-weight: 600;
+  letter-spacing: -0.01em;
   min-width: 108px;
   text-align: center;
 }
@@ -194,9 +196,9 @@ function shiftMonth(delta: number): void {
   align-items: flex-start;
   gap: 2px;
   width: 100%;
-  min-height: 56px;
+  min-height: 58px;
   padding: 4px 6px;
-  border-radius: 6px;
+  border-radius: 8px;
   border: 1px solid transparent;
 }
 
@@ -246,22 +248,22 @@ function shiftMonth(delta: number): void {
 }
 
 .cal-cell.is-weekend .cal-cell-label {
-  color: #2b6cb0;
+  color: var(--accent);
 }
 
 .cal-cell.is-holiday {
-  background: #fff1f0;
-  border-color: #ffccc7;
+  background: var(--cal-holiday-bg);
+  border-color: var(--cal-holiday-border);
 }
 
 .cal-cell.is-holiday .cal-cell-label {
-  color: var(--err);
+  color: var(--cal-holiday-text);
   font-weight: 600;
 }
 
 .cal-cell.is-makeup {
-  background: #f6f0ff;
-  border-color: #d9c7ff;
+  background: var(--cal-makeup-bg);
+  border-color: var(--cal-makeup-border);
 }
 
 /* 调休上班日是工作日：主标签跟工作日一样用绿色，紫色留给「调休」注解。 */
@@ -273,7 +275,7 @@ function shiftMonth(delta: number): void {
 .cal-cell-note {
   font-size: 10.5px;
   line-height: 1.25;
-  color: #722ed1;
+  color: var(--cal-makeup-text);
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -290,5 +292,26 @@ function shiftMonth(delta: number): void {
 
 .cal-panel :deep(.ant-picker-cell-inner) {
   width: 100%;
+}
+
+@media (max-width: 720px) {
+  .cal-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .cal-nav {
+    flex-wrap: wrap;
+  }
+
+  .cal-cell {
+    min-height: 48px;
+    padding: 3px 4px;
+  }
+
+  .cal-cell-label,
+  .cal-cell-note {
+    font-size: 9.5px;
+  }
 }
 </style>

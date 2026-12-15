@@ -125,13 +125,13 @@ function toneClass(tone?: string | null): string {
 
 <style scoped>
 .view-block {
-  margin-top: 10px;
+  margin-top: 14px;
 }
 .view-block-title {
-  margin: 0 0 4px;
+  margin: 0 0 6px;
   font-size: 12px;
   font-weight: 600;
-  color: var(--muted);
+  color: var(--text-secondary);
 }
 .view-kpi {
   display: flex;
@@ -142,17 +142,20 @@ function toneClass(tone?: string | null): string {
   display: flex;
   flex-direction: column;
   min-width: 96px;
-  padding: 8px 12px;
+  padding: 10px 14px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 12px;
+  background: var(--bg-secondary);
 }
 .view-kpi-label {
-  color: var(--muted);
-  font-size: 11px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
 }
 .view-kpi-value {
-  font-size: 20px;
+  font-size: 22px;
   font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
   font-variant-numeric: tabular-nums;
 }
 .view-fields {
@@ -163,15 +166,15 @@ function toneClass(tone?: string | null): string {
   display: flex;
   justify-content: space-between;
   gap: 12px;
-  padding: 3px 0;
-  border-bottom: 1px dashed var(--border);
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
   font-size: 12.5px;
 }
 .view-field-row:last-child {
   border-bottom: none;
 }
 .view-field-label {
-  color: var(--muted);
+  color: var(--text-secondary);
   flex: 0 0 auto;
 }
 .view-field-value {
@@ -195,12 +198,12 @@ function toneClass(tone?: string | null): string {
 .view-table th {
   text-align: left;
   font-weight: 500;
-  color: var(--muted);
-  padding: 4px 8px;
+  color: var(--text-secondary);
+  padding: 4px 10px;
   white-space: nowrap;
 }
 .view-table td {
-  padding: 5px 8px;
+  padding: 7px 10px;
   border-top: 1px solid var(--border);
   white-space: nowrap;
   vertical-align: top;
@@ -213,18 +216,18 @@ function toneClass(tone?: string | null): string {
 }
 .cell-percent {
   font-size: 13.5px;
-  font-weight: 650;
-  color: var(--accent, #2563eb);
+  font-weight: 600;
+  color: var(--accent);
   font-variant-numeric: tabular-nums;
 }
 .cell-value {
-  color: var(--muted);
+  color: var(--text-secondary);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
 }
 .cell-sub {
   margin-top: 1px;
-  color: var(--muted);
+  color: var(--text-tertiary);
   font-size: 10.5px;
   line-height: 1.4;
 }
@@ -232,12 +235,12 @@ function toneClass(tone?: string | null): string {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: #f3f4f6;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--bg-secondary);
 }
 .view-status-label {
-  color: var(--muted);
+  color: var(--text-secondary);
   font-size: 11.5px;
 }
 .view-status-value {
@@ -250,32 +253,32 @@ function toneClass(tone?: string | null): string {
   white-space: pre-wrap;
 }
 .view-empty {
-  color: var(--muted);
+  color: var(--text-secondary);
   font-size: 12.5px;
   padding: 6px 0;
 }
 /* 色调：与后端 tones 的取值对应 */
 .tone-warn {
-  color: #b45309;
+  color: var(--warn);
 }
 .tone-danger {
-  color: #b91c1c;
+  color: var(--err);
   font-weight: 600;
 }
 .tone-ok {
-  color: #15803d;
+  color: var(--ok);
 }
 .tone-muted {
-  color: var(--muted);
+  color: var(--text-secondary);
 }
 /* 百分比自己带颜色，优先级要盖过默认主色。 */
 .tone-warn .cell-percent {
-  color: #b45309;
+  color: var(--warn);
 }
 .tone-danger .cell-percent {
-  color: #b91c1c;
+  color: var(--err);
 }
 .tone-ok .cell-percent {
-  color: #15803d;
+  color: var(--ok);
 }
 </style>

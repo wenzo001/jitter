@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { DayInfo } from '@/types/system'
 import { pad } from '@/utils/format'
+import Icon from './Icon.vue'
 
 const props = defineProps<{
   /** 每秒推进的时间戳。 */
@@ -78,6 +79,7 @@ const dayTitle = computed(() => {
     <a-tag v-if="dayTag" :color="dayTag.color" class="top-clock-tag">
       {{ dayTag.text }}{{ dayTitle }}
     </a-tag>
+    <Icon name="chevron-down" :size="12" class="top-clock-chevron" />
   </button>
 </template>
 
@@ -86,45 +88,52 @@ const dayTitle = computed(() => {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 3px 10px;
-  border: 1px solid var(--border);
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid transparent;
   border-radius: 999px;
-  background: #fff;
+  background: var(--fill);
+  color: var(--text);
   cursor: pointer;
   font-family: inherit;
-  color: inherit;
-  line-height: 1.8;
+  line-height: 1.4;
   transition:
-    border-color 0.12s ease,
-    box-shadow 0.12s ease;
+    background-color var(--duration-fast) var(--ease-out),
+    transform 100ms ease-out;
 }
 
 .top-clock:hover {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+  background: var(--fill-strong);
+}
+
+.top-clock:active {
+  transform: scale(0.97);
 }
 
 .top-clock-time {
-  font-family: var(--mono);
-  font-size: 15px;
-  font-weight: 650;
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.01em;
 }
 
 .top-clock-date {
-  font-family: var(--mono);
-  font-size: 12.5px;
-  color: var(--muted);
+  font-size: 11.5px;
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
 
 .top-clock-weekday {
-  font-size: 12.5px;
-  color: var(--muted);
+  font-size: 11.5px;
+  color: var(--text-secondary);
 }
 
 .top-clock-tag {
   margin-inline-end: 0;
+}
+
+.top-clock-chevron {
+  color: var(--text-tertiary);
 }
 </style>

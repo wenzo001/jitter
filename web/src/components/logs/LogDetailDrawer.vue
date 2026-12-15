@@ -83,7 +83,7 @@ function notifySucceeded(notify: LogSummary): boolean {
   <a-drawer
     :open="open"
     :title="title"
-    width="min(680px, 92vw)"
+    size="min(680px, 92vw)"
     @update:open="emit('update:open', $event)"
   >
     <a-spin v-if="loading" />
@@ -188,7 +188,7 @@ function notifySucceeded(notify: LogSummary): boolean {
   padding: 12px 14px 4px;
   border: 1px solid var(--border);
   border-radius: 10px;
-  background: #fbfbfd;
+  background: var(--bg-secondary);
 }
 
 .notify-head {
@@ -200,7 +200,7 @@ function notifySucceeded(notify: LogSummary): boolean {
 
 .notify-title {
   font-size: 13px;
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .notify-hint {

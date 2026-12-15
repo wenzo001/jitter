@@ -2,9 +2,32 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
     <link rel="icon" type="image/svg+xml" href="/src/assets/favicon.svg" />
     <title>Jitter · curl 定时执行</title>
+    <!--
+      首帧前先定明暗，避免深色模式下闪白。
+      只读已保存的外观设置（jitter.appearance）或系统偏好；
+      完整令牌由 src/theme/tokens.ts 在启动时写到 <html>。
+    -->
+    <script>
+      ;(function () {
+        try {
+          var stored = localStorage.getItem('jitter.appearance')
+          var mode =
+            stored === 'light' || stored === 'dark'
+              ? stored
+              : window.matchMedia('(prefers-color-scheme: dark)').matches
+                ? 'dark'
+                : 'light'
+          document.documentElement.dataset.theme = mode
+          document.documentElement.style.colorScheme = mode
+        } catch (e) {}
+      })()
+    </script>
   </head>
   <body>
     <div id="app"></div>

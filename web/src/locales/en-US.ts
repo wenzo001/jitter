@@ -46,6 +46,10 @@ const enUS: MessageSchema = {
     more: 'More',
     languageZh: '中文',
     languageEn: 'English',
+    appearance: 'Appearance',
+    appearanceSystem: 'Use System Setting',
+    appearanceLight: 'Light',
+    appearanceDark: 'Dark',
   },
   alert: {
     backendDown: 'The backend is not responding',
@@ -669,6 +673,7 @@ const enUS: MessageSchema = {
   },
   settings: {
     title: 'Settings',
+    appearanceHint: 'Choose the interface appearance. “Use System Setting” follows the system automatically.',
     tabGeneral: 'General',
     tabAuth: 'Access password',
     tabBackup: 'Backup',
@@ -1031,4 +1036,3 @@ const enUS: MessageSchema = {
 }
 
 export default enUS
-

@@ -34,27 +34,27 @@ const list = computed(() => (props.items ?? []).slice(0, 3))
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-bottom: 6px;
+  margin-bottom: 8px;
 }
 .view-badge {
   display: inline-flex;
   align-items: baseline;
   gap: 4px;
-  padding: 1px 7px;
+  padding: 2px 9px;
   border-radius: 999px;
-  background: #eef2ff;
-  color: #1e3a8a;
+  background: var(--accent-soft);
+  color: var(--accent);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   max-width: 100%;
 }
 .view-badge-label {
-  color: var(--muted);
+  color: var(--text-secondary);
 }
 .view-badge-value {
   font-weight: 600;
 }
 .view-badges.is-error {
-  color: var(--danger, #b91c1c);
+  color: var(--err);
 }
 </style>

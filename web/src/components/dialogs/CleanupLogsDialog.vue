@@ -174,6 +174,7 @@ async function execute() {
     :title="$t('cleanup.title')"
     width="min(680px, 94vw)"
     :footer="null"
+    wrap-class-name="jit-modal-sheet"
     @update:open="emit('update:open', $event)"
   >
     <div v-if="view === 'loading'" class="empty">{{ $t('cleanup.loading') }}</div>

@@ -2,6 +2,8 @@ import { createApp, watch } from 'vue'
 import { createPinia } from 'pinia'
 import 'antdv-next/dist/reset.css'
 import './styles.css'
+// 在挂载前把主题令牌写到 <html>：解析系统/已保存的明暗，并保持与 ConfigProvider 同一份状态。
+import '@/theme/appearance'
 import App from './App.vue'
 import { useDiagnosticsStore } from '@/stores/diagnostics'
 import { useAppStore } from '@/stores/app'

@@ -71,6 +71,7 @@ watch(
     :title="$t('diagnostics.title')"
     width="min(760px, 96vw)"
     :footer="null"
+    wrap-class-name="jit-modal-sheet"
     @update:open="emit('update:open', $event)"
   >
     <a-alert :type="stateType" show-icon style="margin-bottom: 14px">
@@ -182,7 +183,7 @@ watch(
   max-height: 300px;
   overflow: auto;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 12px;
 }
 
 .diag-item {
@@ -207,7 +208,7 @@ watch(
 
 .diag-source {
   color: var(--accent);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .diag-message {
@@ -220,14 +221,14 @@ watch(
 .diag-hint {
   margin-top: 4px;
   font-size: 12.5px;
-  color: var(--muted);
+  color: var(--text-secondary);
   line-height: 1.6;
 }
 
 .diag-details {
   margin-top: 6px;
   font-size: 12px;
-  color: var(--muted);
+  color: var(--text-secondary);
 }
 
 .diag-details summary {
@@ -240,8 +241,9 @@ watch(
   padding: 8px 10px;
   max-height: 180px;
   overflow: auto;
-  background: var(--bg-subtle, #f5f6f8);
-  border-radius: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-secondary);
   font-size: 11.5px;
   line-height: 1.6;
   white-space: pre-wrap;

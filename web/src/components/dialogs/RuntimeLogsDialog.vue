@@ -181,6 +181,7 @@ function onSelectChange(value: unknown): void {
     :title="$t('runtimeLogs.title')"
     width="min(980px, 96vw)"
     :footer="null"
+    wrap-class-name="jit-modal-sheet"
     @update:open="emit('update:open', $event)"
   >
     <div class="log-toolbar">
@@ -256,12 +257,13 @@ function onSelectChange(value: unknown): void {
   max-height: calc(100vh - 340px);
   overflow: auto;
   padding: 12px 14px;
-  background: #0f172a;
-  color: #dbe4f0;
-  border-radius: 8px;
-  font-family: var(--mono);
+  background: var(--terminal-bg);
+  color: var(--terminal-text);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  font-family: var(--font-mono);
   font-size: 12px;
-  line-height: 1.65;
+  line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -272,5 +274,24 @@ function onSelectChange(value: unknown): void {
   justify-content: space-between;
   gap: 12px;
   margin-top: 10px;
+}
+
+@media (max-width: 720px) {
+  .log-toolbar {
+    align-items: stretch;
+  }
+
+  .log-toolbar .ant-select {
+    width: 100%;
+    min-width: 0 !important;
+  }
+
+  .log-toolbar-actions {
+    margin-left: 0;
+  }
+
+  .log-view {
+    max-height: none;
+  }
 }
 </style>

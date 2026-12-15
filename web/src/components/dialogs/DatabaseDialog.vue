@@ -121,6 +121,7 @@ const storage = computed(() => {
     :title="$t('database.title')"
     width="min(1100px, 96vw)"
     :footer="null"
+    wrap-class-name="jit-modal-sheet"
     @update:open="emit('update:open', $event)"
   >
     <div class="db-toolbar">
@@ -185,21 +186,21 @@ const storage = computed(() => {
   max-height: calc(100vh - 300px);
   overflow: auto;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 12px;
 }
 
 .db-table :deep(th) {
   position: sticky;
   top: 0;
   z-index: 1;
-  background: #f8fafc;
-  font-family: var(--mono);
+  background: var(--bg-secondary);
+  font-family: var(--font-mono);
   font-size: 11.5px;
   white-space: nowrap;
 }
 
 .db-cell {
-  font-family: var(--mono);
+  font-family: var(--font-mono);
   font-size: 11.5px;
   max-width: 320px;
 }
@@ -217,5 +218,20 @@ const storage = computed(() => {
   display: flex;
   justify-content: flex-end;
   margin-top: 12px;
+}
+
+@media (max-width: 720px) {
+  .db-toolbar {
+    align-items: stretch;
+  }
+
+  .db-toolbar .ant-select {
+    width: 100%;
+    min-width: 0 !important;
+  }
+
+  .db-table-wrap {
+    max-height: none;
+  }
 }
 </style>

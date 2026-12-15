@@ -46,10 +46,14 @@ const zhCN = {
     diagnostics: '诊断',
     settings: '设置',
     testCurl: '试跑 curl',
-    more: '更多',
-    languageZh: '中文',
-    languageEn: 'English',
-  },
+  more: '更多',
+  languageZh: '中文',
+  languageEn: 'English',
+  appearance: '外观',
+  appearanceSystem: '跟随系统',
+  appearanceLight: '浅色',
+  appearanceDark: '深色',
+},
   alert: {
     backendDown: '后台没有响应',
     backendDegraded: '后台出现过一次错误',
@@ -650,6 +654,7 @@ const zhCN = {
   },
   settings: {
     title: '设置',
+    appearanceHint: '选择界面的明暗外观；跟随系统会随系统设置自动切换。',
     tabGeneral: '常规',
     tabAuth: '访问密码',
     tabBackup: '备份',
@@ -989,4 +994,3 @@ const zhCN = {
 }
 
 export default zhCN
-

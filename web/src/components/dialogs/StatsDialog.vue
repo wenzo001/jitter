@@ -44,6 +44,7 @@ function lastText(entry: { last_error: string | null; last_status: number | null
     :title="$t('stats.title')"
     :footer="null"
     width="min(760px, 94vw)"
+    wrap-class-name="jit-modal-sheet"
     @update:open="emit('update:open', $event)"
   >
     <template v-if="overview">
@@ -69,29 +70,66 @@ function lastText(entry: { last_error: string | null; last_status: number | null
       </a-descriptions>
 
       <div v-if="rows.length === 0" class="empty">{{ $t('stats.empty') }}</div>
-      <table v-else style="width: 100%; border-collapse: collapse; font-size: 12.5px">
-        <thead>
-          <tr style="text-align: left; color: var(--muted)">
-            <th style="padding: 6px 8px">{{ $t('stats.columnTask') }}</th>
-            <th style="padding: 6px 8px">{{ $t('stats.columnRuns') }}</th>
-            <th style="padding: 6px 8px">{{ $t('stats.columnSuccessRate') }}</th>
-            <th style="padding: 6px 8px">{{ $t('stats.columnAvgDuration') }}</th>
-            <th style="padding: 6px 8px">{{ $t('stats.columnLast') }}</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="entry in rows" :key="entry.task_id" style="border-top: 1px solid var(--border)">
-            <td style="padding: 6px 8px">{{ entry.name }}</td>
-            <td style="padding: 6px 8px">{{ entry.runs }}</td>
-            <td style="padding: 6px 8px">{{ formatRate(entry.success_rate) }}</td>
-            <td style="padding: 6px 8px">{{ formatDuration(entry.avg_duration_ms) }}</td>
-            <td style="padding: 6px 8px">
-              {{ entry.last_executed_at ? formatTime(entry.last_executed_at) : '—' }} · {{ lastText(entry) }}
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div v-else class="stats-table-wrap">
+        <table class="stats-table">
+          <thead>
+            <tr>
+              <th>{{ $t('stats.columnTask') }}</th>
+              <th>{{ $t('stats.columnRuns') }}</th>
+              <th>{{ $t('stats.columnSuccessRate') }}</th>
+              <th>{{ $t('stats.columnAvgDuration') }}</th>
+              <th>{{ $t('stats.columnLast') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="entry in rows" :key="entry.task_id">
+              <td>{{ entry.name }}</td>
+              <td>{{ entry.runs }}</td>
+              <td>{{ formatRate(entry.success_rate) }}</td>
+              <td>{{ formatDuration(entry.avg_duration_ms) }}</td>
+              <td>
+                {{ entry.last_executed_at ? formatTime(entry.last_executed_at) : '—' }} · {{ lastText(entry) }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </template>
     <div v-else class="empty">{{ $t('stats.loading') }}</div>
   </a-modal>
 </template>
+
+<style scoped>
+.stats-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.stats-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stats-table th {
+  padding: 9px 12px;
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.stats-table td {
+  padding: 9px 12px;
+  border-top: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.stats-table td:last-child {
+  white-space: normal;
+}
+</style>

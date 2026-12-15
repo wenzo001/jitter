@@ -246,7 +246,7 @@ watch([json, () => props.taskId], () => {
     :title="$t('view.manager.title')"
     width="min(1040px, 96vw)"
     :footer="null"
-    :style="{ top: '36px' }"
+    wrap-class-name="jit-modal-sheet"
     @update:open="emit('update:open', $event)"
   >
     <div class="tpl-layout">
@@ -387,11 +387,16 @@ watch([json, () => props.taskId], () => {
   color: inherit;
 }
 .tpl-item:hover {
-  background: #f5f6f8;
+  background: var(--fill);
 }
+
+.tpl-item:active {
+  transform: scale(0.995);
+}
+
 .tpl-item.is-selected {
-  border-color: var(--accent, #2563eb);
-  background: #eef2ff;
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 .tpl-item-name {
   font-size: 13px;
@@ -405,7 +410,7 @@ watch([json, () => props.taskId], () => {
   font-size: 11px;
 }
 .tpl-item-issue {
-  color: #b45309;
+  color: var(--warn);
   font-size: 11px;
 }
 .tpl-editor {
@@ -420,7 +425,7 @@ watch([json, () => props.taskId], () => {
   gap: 8px;
 }
 .tpl-json {
-  font-family: 'JetBrains Mono Variable', ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
 }
 .tpl-actions {
@@ -433,30 +438,62 @@ watch([json, () => props.taskId], () => {
 }
 .tpl-notice {
   font-size: 12px;
-  color: #b45309;
+  color: var(--warn);
 }
 .tpl-preview {
-  border-top: 1px dashed var(--border);
-  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
   max-height: 240px;
   overflow-y: auto;
 }
 .tpl-preview-head {
-  color: var(--muted);
+  color: var(--text-secondary);
   font-size: 11.5px;
   margin-bottom: 4px;
 }
 .tpl-preview-warn {
-  color: #b45309;
+  color: var(--warn);
   font-size: 11.5px;
   margin-bottom: 4px;
 }
 .tpl-preview-empty {
-  color: var(--muted);
+  color: var(--text-secondary);
   font-size: 12px;
   padding: 8px 0;
 }
 .tpl-preview-empty.is-error {
-  color: var(--danger, #b91c1c);
+  color: var(--err);
+}
+
+@media (max-width: 720px) {
+  .tpl-layout {
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .tpl-list {
+    flex: none;
+    max-height: 170px;
+    padding-right: 0;
+    padding-bottom: 8px;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .tpl-row {
+    flex-wrap: wrap;
+  }
+
+  .tpl-row .ant-input {
+    width: 100% !important;
+  }
+
+  .tpl-actions {
+    flex-wrap: wrap;
+  }
+
+  .tpl-preview {
+    max-height: none;
+  }
 }
 </style>

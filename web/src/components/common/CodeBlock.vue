@@ -173,9 +173,10 @@ function escapeHtml(value: string): string {
 
 <style scoped>
 .code-shell {
-  border: 1px solid #e6e9ef;
-  border-radius: 8px;
+  border: 1px solid var(--code-border);
+  border-radius: 10px;
   overflow: hidden;
+  background: var(--code-bg);
 }
 
 .code-head {
@@ -183,17 +184,17 @@ function escapeHtml(value: string): string {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 26px;
-  padding: 1px 8px 1px 10px;
-  background: #eff2f6;
-  border-bottom: 1px solid #e6e9ef;
+  min-height: 30px;
+  padding: 1px 8px 1px 12px;
+  background: var(--code-header);
+  border-bottom: 1px solid var(--code-border);
 }
 
 .code-lang {
-  font-family: var(--mono);
-  font-size: 11px;
-  letter-spacing: 0.04em;
-  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  color: var(--text-tertiary);
   text-transform: uppercase;
   user-select: none;
 }
@@ -202,11 +203,12 @@ function escapeHtml(value: string): string {
   margin: 0;
   max-height: 460px;
   overflow: auto;
-  padding: 10px 12px;
-  background: #f6f8fa;
-  font-family: var(--mono);
+  padding: 12px 14px;
+  background: var(--code-bg);
+  color: var(--code-text);
+  font-family: var(--font-mono);
   font-size: 12px;
-  line-height: 1.65;
+  line-height: 1.6;
   tab-size: 2;
   /* 长行折行显示，不留横向滚动条（内容不能被藏在右边看不见）。 */
   white-space: pre-wrap;
@@ -218,7 +220,7 @@ function escapeHtml(value: string): string {
 .code-block :deep(.hljs-literal),
 .code-block :deep(.hljs-section),
 .code-block :deep(.hljs-link) {
-  color: #cf222e;
+  color: var(--code-keyword);
 }
 
 .code-block :deep(.hljs-string),
@@ -226,37 +228,39 @@ function escapeHtml(value: string): string {
 .code-block :deep(.hljs-name),
 .code-block :deep(.hljs-type),
 .code-block :deep(.hljs-attribute),
+.code-block :deep(.hljs-attr),
+.code-block :deep(.hljs-property),
 .code-block :deep(.hljs-symbol),
 .code-block :deep(.hljs-bullet),
 .code-block :deep(.hljs-addition) {
-  color: #0a3069;
+  color: var(--code-string);
 }
 
 .code-block :deep(.hljs-comment),
 .code-block :deep(.hljs-quote),
 .code-block :deep(.hljs-deletion),
 .code-block :deep(.hljs-meta) {
-  color: #6e7781;
+  color: var(--code-comment);
 }
 
 .code-block :deep(.hljs-number),
 .code-block :deep(.hljs-regexp),
 .code-block :deep(.hljs-variable),
 .code-block :deep(.hljs-template-variable) {
-  color: #0550ae;
+  color: var(--code-number);
 }
 
 .code-block :deep(.hljs-built_in),
 .code-block :deep(.hljs-builtin-name) {
-  color: #8250df;
+  color: var(--code-builtin);
 }
 
 .code-empty {
   margin: 0;
   padding: 8px 10px;
-  border-radius: 8px;
-  background: #f6f8fa;
-  border: 1px solid #e6e9ef;
+  border-radius: 10px;
+  background: var(--code-bg);
+  border: 1px solid var(--code-border);
   font-size: 12px;
 }
 </style>

@@ -277,6 +277,7 @@ defineExpose({ openWith })
     :title="taskName ? $t('testbench.titleWithTask', { name: taskName }) : $t('testbench.title')"
     width="min(760px, 96vw)"
     :footer="null"
+    wrap-class-name="jit-modal-sheet"
     @update:open="!$event && close()"
     @cancel="close"
   >
@@ -295,8 +296,10 @@ defineExpose({ openWith })
     </div>
 
     <a-divider style="margin: 10px 0">{{ $t('testbench.sectionCondition') }}</a-divider>
-    <a-switch v-model:checked="precheckEnabled" size="small" />
-    <span style="margin-left: 8px">{{ $t('testbench.simulateCondition') }}</span>
+    <div class="switch-field">
+      <a-switch v-model:checked="precheckEnabled" size="small" />
+      <div class="switch-field-label">{{ $t('testbench.simulateCondition') }}</div>
+    </div>
     <ConditionFields
       v-if="precheckEnabled"
       v-model="conditions"
@@ -323,8 +326,10 @@ defineExpose({ openWith })
     </div>
 
     <a-divider style="margin: 10px 0">{{ $t('testbench.sectionNotify') }}</a-divider>
-    <a-switch v-model:checked="notifyEnabled" size="small" />
-    <span style="margin-left: 8px">{{ $t('testbench.notifyOnSuccess') }}</span>
+    <div class="switch-field">
+      <a-switch v-model:checked="notifyEnabled" size="small" />
+      <div class="switch-field-label">{{ $t('testbench.notifyOnSuccess') }}</div>
+    </div>
     <div v-if="notifyEnabled" style="margin-top: 8px">
       <a-textarea
         v-model:value="notifyCurl"
@@ -339,9 +344,9 @@ defineExpose({ openWith })
 
     <a-alert v-if="error" type="error" :message="error" show-icon style="margin-top: 12px" />
 
-    <div style="display: flex; justify-content: space-between; gap: 8px; margin-top: 14px; flex-wrap: wrap">
+    <div class="test-actions">
       <a-button :disabled="!curl.trim()" @click="apply">{{ $t('testbench.applyToForm') }}</a-button>
-      <div style="display: flex; gap: 8px">
+      <div class="test-actions-end">
         <a-button @click="close">{{ $t('testbench.close') }}</a-button>
         <a-button type="primary" :loading="running" @click="send">{{ $t('testbench.start') }}</a-button>
       </div>
@@ -437,3 +442,32 @@ defineExpose({ openWith })
     </template>
   </a-modal>
 </template>
+
+<style scoped>
+.test-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+
+.test-actions-end {
+  display: flex;
+  gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .test-actions {
+    align-items: stretch;
+  }
+
+  .test-actions-end {
+    width: 100%;
+  }
+
+  .test-actions-end .ant-btn {
+    flex: 1 1 0;
+  }
+}
+</style>

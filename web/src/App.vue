@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useDocumentVisibility, useIntervalFn } from '@vueuse/core'
+import { useDocumentVisibility, useIntervalFn, useMediaQuery } from '@vueuse/core'
 import type { MenuProps } from 'antdv-next'
 import zhCN from 'antdv-next/locale/zh_CN'
 import enUS from 'antdv-next/locale/en_US'
@@ -39,6 +39,8 @@ import { useViewStore } from '@/stores/view'
 import ErrorBoundary from '@/components/common/ErrorBoundary.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import LoginGate from '@/components/auth/LoginGate.vue'
+import Icon from '@/components/common/Icon.vue'
+import { useAppearance } from '@/theme/appearance'
 
 const { t, locale } = useI18n()
 
@@ -50,6 +52,24 @@ const diagnostics = useDiagnosticsStore()
 const tasks = useTasksStore()
 const logs = useLogsStore()
 const viewStore = useViewStore()
+const appearance = useAppearance()
+const appTheme = appearance.theme
+
+/**
+ * 窄屏导航：<= 980px 时两栏改为一次只显示一栏（任务 / 执行记录），
+ * 顶部用分段控件切换；选中任务后自动进入它的执行记录。
+ * 桌面端由 CSS 隐藏切换条并同时展示两栏，不受影响。
+ */
+const compact = useMediaQuery('(max-width: 980px)')
+const mobilePane = ref<'tasks' | 'logs'>('tasks')
+const paneOptions = computed(() => [
+  { label: t('task.panelTitle'), value: 'tasks' },
+  { label: t('logs.panelTitle'), value: 'logs' },
+])
+
+function onPaneChange(value: unknown): void {
+  if (value === 'tasks' || value === 'logs') mobilePane.value = value
+}
 
 const taskFormRef = ref<InstanceType<typeof TaskForm> | null>(null)
 const testRef = ref<InstanceType<typeof TestBenchDialog> | null>(null)
@@ -81,17 +101,6 @@ const deleteTarget = ref<Task | null>(null)
 const runTarget = ref<Task | null>(null)
 const stopTarget = ref<Task | null>(null)
 const busyId = ref<string | null>(null)
-
-const theme = {
-  token: {
-    colorPrimary: '#2563eb',
-    colorInfo: '#2563eb',
-    borderRadius: 8,
-    colorBgLayout: '#f5f6f8',
-    fontFamily:
-      "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif",
-  },
-}
 
 /** antdv-next 组件自带的文案也跟着界面语言切换。 */
 const antLocale = computed(() => (locale.value === 'en-US' ? enUS : zhCN))
@@ -125,6 +134,15 @@ function onMoreClick(info: { key: string | number }): void {
     case 'lang-en':
       onLocaleChange('en-US')
       break
+    case 'theme-system':
+      appearance.mode.value = 'system'
+      break
+    case 'theme-light':
+      appearance.mode.value = 'light'
+      break
+    case 'theme-dark':
+      appearance.mode.value = 'dark'
+      break
   }
 }
 
@@ -137,15 +155,48 @@ const selectedTaskAutoQuery = computed(() => {
 const moreMenu = computed<MenuProps>(() => {
   // 语言项前面给当前语言打个勾：下拉里两项长得一样，不标记的话看不出当前是哪个。
   const check = (on: boolean) => (on ? '✓ ' : '')
+  // 菜单项图标：SF Symbols 风格线性图标，和界面其它按钮保持同一套语言。
+  const icon = (name: string) => () => h(Icon, { name, size: 14 })
   const items: NonNullable<MenuProps['items']> = [
-    { key: 'statistics', label: t('topbar.statistics') },
-    { key: 'database', label: t('topbar.database') },
-    { key: 'runtimeLogs', label: t('topbar.runtimeLogs') },
-    { key: 'diagnostics', label: t('topbar.diagnostics') },
-    { key: 'settings', label: t('topbar.settings') },
+    { key: 'statistics', label: t('topbar.statistics'), icon: icon('chart') },
+    { key: 'database', label: t('topbar.database'), icon: icon('database') },
+    { key: 'runtimeLogs', label: t('topbar.runtimeLogs'), icon: icon('terminal') },
+    { key: 'diagnostics', label: t('topbar.diagnostics'), icon: icon('activity') },
+    { key: 'settings', label: t('topbar.settings'), icon: icon('sliders') },
     { type: 'divider' },
-    { key: 'lang-zh', label: check(locale.value === 'zh-CN') + t('topbar.languageZh') },
-    { key: 'lang-en', label: check(locale.value === 'en-US') + t('topbar.languageEn') },
+    {
+      type: 'group',
+      key: 'appearance',
+      label: t('topbar.appearance'),
+      children: [
+        {
+          key: 'theme-system',
+          label: check(appearance.mode.value === 'system') + t('topbar.appearanceSystem'),
+          icon: icon('monitor'),
+        },
+        {
+          key: 'theme-light',
+          label: check(appearance.mode.value === 'light') + t('topbar.appearanceLight'),
+          icon: icon('sun'),
+        },
+        {
+          key: 'theme-dark',
+          label: check(appearance.mode.value === 'dark') + t('topbar.appearanceDark'),
+          icon: icon('moon'),
+        },
+      ],
+    },
+    { type: 'divider' },
+    {
+      key: 'lang-zh',
+      label: check(locale.value === 'zh-CN') + t('topbar.languageZh'),
+      icon: icon('globe'),
+    },
+    {
+      key: 'lang-en',
+      label: check(locale.value === 'en-US') + t('topbar.languageEn'),
+      icon: icon('globe'),
+    },
   ]
   return { items, onClick: onMoreClick }
 })
@@ -204,6 +255,8 @@ function refreshAll(): Promise<void> {
 
 function selectTask(id: string) {
   tasks.select(id)
+  // 手机上列表 → 详情的导航习惯：选中任务后直接看它的执行记录。
+  if (compact.value) mobilePane.value = 'logs'
 }
 
 function openCreate() {
@@ -544,7 +597,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <a-config-provider :locale="antLocale" :theme="theme">
+  <a-config-provider
+    :locale="antLocale"
+    :theme="appTheme"
+    :button="{ autoInsertSpace: false }"
+  >
     <!-- 开了访问密码且当前浏览器没登录：只渲染登录页，不渲染主界面。 -->
     <LoginGate v-if="auth.gateOpen" @authenticated="bootstrap" />
     <div v-else class="app-shell">
@@ -564,7 +621,9 @@ onBeforeUnmount(() => {
             <span class="brand-sub">{{ $t('topbar.subtitle') }}</span>
           </div>
           <div class="topbar-status">
-            <span class="status-line" :class="{ 'is-error': app.status.error }">{{ app.status.text }}</span>
+            <span class="status-line" :class="{ 'is-error': app.status.error }" role="status" aria-live="polite">
+              {{ app.status.text }}
+            </span>
           </div>
           <div class="topbar-clock">
             <TopClock
@@ -576,11 +635,15 @@ onBeforeUnmount(() => {
           <div class="topbar-actions">
             <span v-if="metricsText" class="metrics-strip">{{ metricsText }}</span>
             <a-button size="small" type="primary" ghost @click="openGlobalTest">
+              <Icon name="play" :size="12" />
               {{ $t('topbar.testCurl') }}
             </a-button>
             <!-- 次要入口收进「更多」：电脑端顶栏只留品牌、时钟和一个主操作。鼠标移上去就展开，点击也保留（触屏用）。 -->
             <a-dropdown :trigger="['hover', 'click']" :menu="moreMenu" placement="bottomRight">
-              <a-button size="small">{{ $t('topbar.more') }}</a-button>
+              <a-button size="small">
+                <Icon name="ellipsis" :size="14" />
+                {{ $t('topbar.more') }}
+              </a-button>
             </a-dropdown>
           </div>
         </div>
@@ -592,7 +655,6 @@ onBeforeUnmount(() => {
         :message="app.banner.text"
         banner
         closable
-        style="border-radius: 0"
         @close="app.dismissBanner()"
       />
 
@@ -602,7 +664,6 @@ onBeforeUnmount(() => {
         type="error"
         show-icon
         banner
-        style="border-radius: 0"
       >
         <template #message>
           <strong>{{ $t('alert.backendDown') }}</strong>
@@ -622,7 +683,6 @@ onBeforeUnmount(() => {
         type="warning"
         show-icon
         banner
-        style="border-radius: 0"
       >
         <template #message>
           <strong>{{ $t('alert.backendDegraded') }}</strong>
@@ -635,8 +695,17 @@ onBeforeUnmount(() => {
 
       <main class="page">
         <ErrorBoundary :label="$t('app.mainArea')" @open-diagnostics="diagnosticsOpen = true">
-          <div class="layout">
-            <section class="column">
+          <!-- 窄屏：一次只看一栏，顶部切换；桌面端 CSS 隐藏本切换条并两栏同时显示。 -->
+          <div class="mobile-pane-switch">
+            <a-segmented
+              block
+              :value="mobilePane"
+              :options="paneOptions"
+              @change="onPaneChange"
+            />
+          </div>
+          <div class="layout" :data-pane="mobilePane">
+            <section class="column column-tasks">
               <div class="panel">
                 <div class="panel-head">
                   <h2 class="panel-title">
@@ -645,9 +714,11 @@ onBeforeUnmount(() => {
                   </h2>
                   <div class="panel-actions">
                     <a-button size="small" type="primary" @click="openCreate">
+                      <Icon name="plus" :size="14" />
                       {{ $t('task.create') }}
                     </a-button>
                     <a-button size="small" type="text" :loading="tasks.loading" @click="refreshAll">
+                      <Icon v-if="!tasks.loading" name="refresh" :size="13" />
                       {{ $t('common.refresh') }}
                     </a-button>
                   </div>
@@ -672,7 +743,7 @@ onBeforeUnmount(() => {
               </div>
             </section>
 
-            <section class="column">
+            <section class="column column-detail">
               <DataViewPanel
                 v-if="tasks.selectedTask && tasks.selectedTask.view_enabled === 1"
                 :task-id="tasks.selectedId"
@@ -693,7 +764,6 @@ onBeforeUnmount(() => {
       :title="formTitle"
       width="min(920px, 96vw)"
       :mask-closable="false"
-      :style="{ top: '40px' }"
       wrap-class-name="task-form-modal"
       force-render
       @cancel="taskFormRef?.requestClose()"
