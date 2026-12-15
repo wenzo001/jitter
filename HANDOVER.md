@@ -419,6 +419,28 @@ cd D:/fwd/code/Jitter
 
 ## 六、本轮已经做完的事（可以直接接手）
 
+### 6.0.28 v2.1.47 发布记录（Apple 风格界面全局重构）
+
+发布：tag `v2.1.47`（2026-12-16 00:26 CST），Release 非 draft、非 prerelease，
+5 平台资产齐（Windows x64 / macOS arm64 / macOS x64 / Linux x64 / Linux arm64，共 10 个 ZIP + `.sha256`）。
+抽查 windows-x64：ZIP SHA-256 与旁车一致，ZIP 内只有 `jitter.exe`。
+主分支 CI #49586138887 全绿，发布流水线 #49588026851 全绿（macOS runner 排队约 12 分钟后五平台全部构建成功）。
+提交：`b778070`（feat(ui)：前端整体重构）、`5870593`（chore(release)：prepare v2.1.47）；annotated tag `v2.1.47`。
+
+- **设计令牌**：`web/src/theme/tokens.ts` 集中浅/深色系统色、字体、圆角、控件高度、阴影、玻璃材质与动效，
+  通过 antdv-next ConfigProvider 的 `token` / `components` / `darkAlgorithm` 统一下发，并同步导出 CSS 变量；
+  `web/src/theme/appearance.ts` 管 system/light/dark 与持久化。
+- **界面与响应式**：毛玻璃顶栏与浮层、统一面板/卡片/弹窗/抽屉材质；任务卡操作重排、日志详情按钮；
+  <=980px 单栏 +「任务 / 执行记录」切换；<=640px 复杂弹窗全屏 Sheet；移动端抽屉全宽；safe-area 适配。
+- **交互**：任务拖拽排序改用 Pointer Events（触屏可用、1:1 跟随、动量投影、80ms 静默归零、
+  `lostpointercapture` 与窗口级兜底）；键盘可达、焦点环、`prefers-reduced-motion/transparency/contrast`。
+- **测试**：前端 36 文件 271 项（新增主题令牌 / CSS 变量覆盖测试）；Rust workspace 655 项；
+  本机 `vue-tsc`、Vite production build、`cargo +1.100.0 test --workspace --jobs 1` 均通过。
+  （本机 `rust-toolchain.toml` 固定的 `stable` 工具链缺 cargo 组件，故显式使用已安装的 1.100.0。）
+- **验证**：隔离开发实例实测 1440/1024/768/375 宽度、浅/深色、移动端 Sheet、任务拖拽（鼠标与触屏）与抽屉全宽；
+  生产实例 `D:\下载\jitter\jitter.exe`（3000 端口）全程未重启、未升级、未改数据。
+- 详细审查与设计说明见 `docs/design/2026-12-15-apple-design-refresh.md`。
+
 ### 6.0.27 v2.1.45 发布记录（访问密码 / 服务管理 CLI / Linux 部署）
 
 发布：tag `v2.1.45`（2026-12-14 13:01 CST），Release 非 draft、非 prerelease，
