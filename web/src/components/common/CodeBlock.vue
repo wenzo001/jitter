@@ -201,8 +201,6 @@ function escapeHtml(value: string): string {
 
 .code-block {
   margin: 0;
-  max-height: 460px;
-  overflow: auto;
   padding: 12px 14px;
   background: var(--code-bg);
   color: var(--code-text);

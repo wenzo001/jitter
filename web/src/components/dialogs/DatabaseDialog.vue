@@ -121,7 +121,7 @@ const storage = computed(() => {
     :title="$t('database.title')"
     width="min(1100px, 96vw)"
     :footer="null"
-    wrap-class-name="jit-modal-sheet"
+    wrap-class-name="jit-modal-sheet database-modal"
     @update:open="emit('update:open', $event)"
   >
     <div class="db-toolbar">
@@ -139,26 +139,28 @@ const storage = computed(() => {
 
     <a-alert v-if="error" type="error" show-icon :message="error" style="margin-bottom: 10px" />
 
-    <a-spin :spinning="loading">
-      <div v-if="rows && rows.rows.length" class="db-table-wrap">
-        <a-table
-          size="small"
-          :columns="columns"
-          :data-source="rows.rows"
-          :pagination="false"
-          :row-key="(_record: unknown, index?: number) => index ?? 0"
-          :scroll="{ x: 'max-content' }"
-          class="db-table"
-        >
-          <template #bodyCell="{ column, record }">
-            <span class="db-cell-text" :title="cellText(cellValue(record, column))">
-              {{ cellText(cellValue(record, column)) }}
-            </span>
-          </template>
-        </a-table>
-      </div>
-      <div v-else-if="!loading" class="empty">{{ $t('database.empty') }}</div>
-    </a-spin>
+    <div class="db-body">
+      <a-spin :spinning="loading">
+        <div v-if="rows && rows.rows.length" class="db-table-wrap">
+          <a-table
+            size="small"
+            :columns="columns"
+            :data-source="rows.rows"
+            :pagination="false"
+            :row-key="(_record: unknown, index?: number) => index ?? 0"
+            :scroll="{ x: 'max-content' }"
+            class="db-table"
+          >
+            <template #bodyCell="{ column, record }">
+              <span class="db-cell-text" :title="cellText(cellValue(record, column))">
+                {{ cellText(cellValue(record, column)) }}
+              </span>
+            </template>
+          </a-table>
+        </div>
+        <div v-else-if="!loading" class="empty">{{ $t('database.empty') }}</div>
+      </a-spin>
+    </div>
 
     <div v-if="total > 0" class="db-footer">
       <a-pagination
@@ -176,14 +178,35 @@ const storage = computed(() => {
 <style scoped>
 .db-toolbar {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
   margin-bottom: 10px;
 }
 
+.db-body {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.db-body :deep(.ant-spin),
+.db-body :deep(.ant-spin-nested-loading),
+.db-body :deep(.ant-spin-container) {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+}
+
+.db-body :deep(.empty) {
+  flex: 1 1 auto;
+}
+
 .db-table-wrap {
-  max-height: calc(100vh - 300px);
+  flex: 1 1 auto;
+  min-height: 0;
   overflow: auto;
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -216,6 +239,7 @@ const storage = computed(() => {
 
 .db-footer {
   display: flex;
+  flex: none;
   justify-content: flex-end;
   margin-top: 12px;
 }
@@ -228,10 +252,6 @@ const storage = computed(() => {
   .db-toolbar .ant-select {
     width: 100%;
     min-width: 0 !important;
-  }
-
-  .db-table-wrap {
-    max-height: none;
   }
 }
 </style>

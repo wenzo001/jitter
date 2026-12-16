@@ -180,8 +180,6 @@ watch(
 }
 
 .diag-list {
-  max-height: 300px;
-  overflow: auto;
   border: 1px solid var(--border);
   border-radius: 12px;
 }
@@ -239,8 +237,6 @@ watch(
 .diag-stack {
   margin: 6px 0 0;
   padding: 8px 10px;
-  max-height: 180px;
-  overflow: auto;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--bg-secondary);

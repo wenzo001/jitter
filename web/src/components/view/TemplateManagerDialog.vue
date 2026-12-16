@@ -246,7 +246,7 @@ watch([json, () => props.taskId], () => {
     :title="$t('view.manager.title')"
     width="min(1040px, 96vw)"
     :footer="null"
-    wrap-class-name="jit-modal-sheet"
+    wrap-class-name="jit-modal-sheet template-manager-modal"
     @update:open="emit('update:open', $event)"
   >
     <div class="tpl-layout">
@@ -350,7 +350,8 @@ watch([json, () => props.taskId], () => {
 .tpl-layout {
   display: flex;
   gap: 14px;
-  min-height: 420px;
+  min-height: 0;
+  height: 100%;
 }
 .tpl-list {
   flex: 0 0 220px;
@@ -359,8 +360,9 @@ watch([json, () => props.taskId], () => {
   gap: 4px;
   border-right: 1px solid var(--border);
   padding-right: 10px;
-  max-height: 560px;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .tpl-list-head {
   display: flex;
@@ -416,9 +418,13 @@ watch([json, () => props.taskId], () => {
 .tpl-editor {
   flex: 1 1 auto;
   min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
+  padding-right: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .tpl-row {
   display: flex;
@@ -443,8 +449,7 @@ watch([json, () => props.taskId], () => {
 .tpl-preview {
   border-top: 1px solid var(--border);
   padding-top: 10px;
-  max-height: 240px;
-  overflow-y: auto;
+  overflow: visible;
 }
 .tpl-preview-head {
   color: var(--text-secondary);
@@ -469,15 +474,16 @@ watch([json, () => props.taskId], () => {
   .tpl-layout {
     flex-direction: column;
     min-height: 0;
+    height: auto;
   }
 
   .tpl-list {
     flex: none;
-    max-height: 170px;
     padding-right: 0;
     padding-bottom: 8px;
     border-right: none;
     border-bottom: 1px solid var(--border);
+    overflow: visible;
   }
 
   .tpl-row {
@@ -492,8 +498,13 @@ watch([json, () => props.taskId], () => {
     flex-wrap: wrap;
   }
 
+  .tpl-editor {
+    padding-right: 0;
+    overflow: visible;
+  }
+
   .tpl-preview {
-    max-height: none;
+    overflow: visible;
   }
 }
 </style>

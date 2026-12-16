@@ -26,7 +26,7 @@ export function preventSleepStatusKey(status?: PreventSleepStatus | null): strin
 </script>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useMediaQuery } from '@vueuse/core'
 import type { BackupEntry, HolidayDay, HolidayYearMeta, Settings, UpdateInfo, UpdateProgress } from '@/types/system'
@@ -57,6 +57,7 @@ import { useLogsStore } from '@/stores/logs'
 import { useAuthStore } from '@/stores/auth'
 import { formatBytes, formatTime } from '@/utils/format'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import Icon from '@/components/common/Icon.vue'
 import { useAppearance } from '@/theme/appearance'
 
 const props = defineProps<{ open: boolean }>()
@@ -748,15 +749,26 @@ function openCleanup() {
   emit('cleanup')
   emit('update:open', false)
 }
+
+// 切换设置页签时回到内容顶部：内容区是同一个滚动容器，不重置会把上一页的
+// 滚动位置带过来，用户会以为新页签从中间开始。
+watch(tab, () => {
+  void nextTick(() => {
+    const content = document.querySelector<HTMLElement>(
+      '.ant-modal-wrap.settings-modal .ant-tabs-content-active',
+    )
+    if (content) content.scrollTop = 0
+  })
+})
 </script>
 
 <template>
   <a-modal
     :open="open"
     :title="$t('settings.title')"
-    width="min(820px, 96vw)"
+    width="min(940px, 96vw)"
     :footer="null"
-    wrap-class-name="jit-modal-sheet"
+    wrap-class-name="jit-modal-sheet settings-modal"
     @update:open="emit('update:open', $event)"
   >
     <a-tabs
@@ -764,9 +776,13 @@ function openCleanup() {
       class="settings-tabs"
       :tab-placement="compact ? 'top' : 'start'"
     >
-      <a-tab-pane key="general" :tab="$t('settings.tabGeneral')">
+      <a-tab-pane key="general">
+        <template #tab>
+          <Icon name="sliders" :size="15" />
+          <span>{{ $t('settings.tabGeneral') }}</span>
+        </template>
         <div class="settings-section">
-          <div class="settings-line">
+          <div class="settings-line settings-line-stack">
             <div>
               <div class="settings-title" style="margin: 0">{{ $t('topbar.appearance') }}</div>
               <div class="muted" style="font-size: 12px">{{ $t('settings.appearanceHint') }}</div>
@@ -782,7 +798,7 @@ function openCleanup() {
 
         <div class="settings-section">
           <div class="settings-title">{{ $t('settings.logRetention') }}</div>
-          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <div class="settings-actions">
             <a-select v-model:value="retention" :options="retentionOptions" style="width: 220px" />
             <a-button type="primary" size="small" :loading="settingsBusy" @click="saveRetention">
               {{ $t('common.save') }}
@@ -940,7 +956,11 @@ function openCleanup() {
         </div>
       </a-tab-pane>
 
-      <a-tab-pane key="auth" :tab="$t('settings.tabAuth')">
+      <a-tab-pane key="auth">
+        <template #tab>
+          <Icon name="lock" :size="15" />
+          <span>{{ $t('settings.tabAuth') }}</span>
+        </template>
         <div class="settings-section">
           <div class="settings-line">
             <div>
@@ -1034,100 +1054,118 @@ function openCleanup() {
         </div>
       </a-tab-pane>
 
-      <a-tab-pane key="backup" :tab="$t('settings.tabBackup')">
-        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px">
-          <a-button type="primary" size="small" :loading="backupBusy" @click="createSnapshot">
-            {{ $t('backup.create') }}
-          </a-button>
-          <a-button size="small" :loading="uploadBusy" @click="pickFile">
-            {{ $t('backup.import') }}
-          </a-button>
-          <input ref="fileInput" type="file" accept=".db" style="display: none" @change="onFile" />
-          <span class="muted" style="font-size: 12px">{{ backupDir }}</span>
+      <a-tab-pane key="backup">
+        <template #tab>
+          <Icon name="archive" :size="15" />
+          <span>{{ $t('settings.tabBackup') }}</span>
+        </template>
+        <div class="settings-section">
+          <div class="settings-actions">
+            <a-button type="primary" size="small" :loading="backupBusy" @click="createSnapshot">
+              {{ $t('backup.create') }}
+            </a-button>
+            <a-button size="small" :loading="uploadBusy" @click="pickFile">
+              {{ $t('backup.import') }}
+            </a-button>
+            <input ref="fileInput" type="file" accept=".db" style="display: none" @change="onFile" />
+          </div>
+          <div v-if="backupDir" class="backup-dir muted">{{ backupDir }}</div>
+          <p class="field-hint">{{ $t('backup.hint') }}</p>
         </div>
-        <p class="field-hint">{{ $t('backup.hint') }}</p>
 
-        <div v-if="backups.length === 0" class="empty" style="padding: 20px 0">
-          {{ $t('backup.empty') }}
-        </div>
-        <div v-else>
-          <div v-for="entry in backups" :key="entry.name" class="backup-item">
-            <div style="min-width: 0">
-              <div class="backup-name">{{ entry.name }}</div>
-              <div class="backup-meta">
-                {{ formatBytes(entry.size) }} · {{ formatTime(entry.modified_at) }}
+        <div class="settings-section">
+          <div v-if="backups.length === 0" class="empty settings-empty">
+            {{ $t('backup.empty') }}
+          </div>
+          <template v-else>
+            <div v-for="entry in backups" :key="entry.name" class="backup-item">
+              <div style="min-width: 0">
+                <div class="backup-name">{{ entry.name }}</div>
+                <div class="backup-meta">
+                  {{ formatBytes(entry.size) }} · {{ formatTime(entry.modified_at) }}
+                </div>
+              </div>
+              <div class="backup-actions">
+                <a-button size="small" @click="downloadBackup(entry.name)">
+                  {{ $t('backup.download') }}
+                </a-button>
+                <a-button size="small" @click="askRestore(entry.name)">{{ $t('backup.restore') }}</a-button>
+                <a-button size="small" danger @click="askDeleteBackup(entry.name)">
+                  {{ $t('backup.remove') }}
+                </a-button>
               </div>
             </div>
-            <div class="backup-actions">
-              <a-button size="small" @click="downloadBackup(entry.name)">
-                {{ $t('backup.download') }}
-              </a-button>
-              <a-button size="small" @click="askRestore(entry.name)">{{ $t('backup.restore') }}</a-button>
-              <a-button size="small" danger @click="askDeleteBackup(entry.name)">
-                {{ $t('backup.remove') }}
-              </a-button>
-            </div>
+          </template>
+        </div>
+      </a-tab-pane>
+
+      <a-tab-pane key="update">
+        <template #tab>
+          <Icon name="download" :size="15" />
+          <span>{{ $t('settings.tabUpdate') }}</span>
+        </template>
+        <div class="settings-section">
+          <div class="settings-actions">
+            <a-button size="small" :loading="updateBusy && !pendingUpdate" @click="check">
+              {{ $t('update.check') }}
+            </a-button>
+            <a-button
+              v-if="pendingUpdate"
+              type="primary"
+              size="small"
+              :loading="updateBusy"
+              @click="applyUpdate"
+            >
+              {{ $t('update.downloadInstall', { version: updateInfo?.latest }) }}
+            </a-button>
           </div>
+
+          <div v-if="updateChecked" class="update-result">
+            <a-alert
+              v-if="updateError"
+              type="error"
+              :message="updateError"
+              show-icon
+              style="margin-bottom: 8px"
+            />
+            <a-alert
+              v-else-if="updateSummary"
+              :type="updateInfo?.available ? 'info' : 'success'"
+              :message="updateSummary"
+              show-icon
+            />
+            <pre v-if="updateInfo?.available && updateInfo.notes" class="update-notes">{{ updateInfo.notes }}</pre>
+            <a-alert
+              v-if="updateProgress?.message"
+              type="info"
+              :message="updateProgress.message"
+              show-icon
+              style="margin-top: 10px"
+            />
+          </div>
+          <p v-else class="field-hint">{{ $t('update.hint') }}</p>
         </div>
       </a-tab-pane>
 
-      <a-tab-pane key="update" :tab="$t('settings.tabUpdate')">
-        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-          <a-button size="small" :loading="updateBusy && !pendingUpdate" @click="check">
-            {{ $t('update.check') }}
-          </a-button>
-          <a-button
-            v-if="pendingUpdate"
-            type="primary"
-            size="small"
-            :loading="updateBusy"
-            @click="applyUpdate"
-          >
-            {{ $t('update.downloadInstall', { version: updateInfo?.latest }) }}
-          </a-button>
-        </div>
-
-        <div v-if="updateChecked" style="margin-top: 12px">
-          <a-alert
-            v-if="updateError"
-            type="error"
-            :message="updateError"
-            show-icon
-            style="margin-bottom: 8px"
-          />
-          <a-alert
-            v-else-if="updateSummary"
-            :type="updateInfo?.available ? 'info' : 'success'"
-            :message="updateSummary"
-            show-icon
-          />
-          <pre v-if="updateInfo?.available && updateInfo.notes" class="update-notes">{{ updateInfo.notes }}</pre>
-          <a-alert
-            v-if="updateProgress?.message"
-            type="info"
-            :message="updateProgress.message"
-            show-icon
-            style="margin-top: 10px"
-          />
-        </div>
-        <p v-else class="field-hint">{{ $t('update.hint') }}</p>
-      </a-tab-pane>
-
-      <a-tab-pane key="danger" :tab="$t('settings.tabQuit')">
+      <a-tab-pane key="danger">
+        <template #tab>
+          <Icon name="power" :size="15" />
+          <span>{{ $t('settings.tabQuit') }}</span>
+        </template>
         <a-alert
           type="warning"
           show-icon
           :message="$t('settings.quitWarning')"
         />
-        <div class="settings-section" style="margin-top: 16px">
+        <div class="settings-section settings-section-spaced">
           <div class="settings-title" style="margin: 0">{{ $t('settings.restartTitle') }}</div>
           <p class="field-hint" style="margin-top: 4px">{{ $t('settings.restartHint') }}</p>
-        </div>
-        <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px">
-          <a-button :loading="restartBusy" :disabled="restartBusy" @click="askRestart">
-            {{ restartBusy ? $t('settings.restarting') : $t('settings.restartAction') }}
-          </a-button>
-          <a-button danger @click="askQuit">{{ $t('settings.quitTitle') }}</a-button>
+          <div class="settings-actions settings-actions-end">
+            <a-button :loading="restartBusy" :disabled="restartBusy" @click="askRestart">
+              {{ restartBusy ? $t('settings.restarting') : $t('settings.restartAction') }}
+            </a-button>
+            <a-button danger @click="askQuit">{{ $t('settings.quitTitle') }}</a-button>
+          </div>
         </div>
       </a-tab-pane>
     </a-tabs>
@@ -1205,8 +1243,6 @@ function openCleanup() {
 .update-notes {
   margin-top: 10px;
   padding: 10px 12px;
-  max-height: 220px;
-  overflow: auto;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--bg-secondary);
@@ -1216,5 +1252,12 @@ function openCleanup() {
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.backup-dir {
+  margin-top: 8px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  word-break: break-all;
 }
 </style>

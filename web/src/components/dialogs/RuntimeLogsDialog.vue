@@ -5,11 +5,12 @@
  * 大文件按字节偏移分页读取（服务端限制单次最多 512KB），
  * 「加载更多」继续往后读，「回到开头」重新读第一段。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useClipboard } from '@vueuse/core'
 import { listRuntimeLogs, readRuntimeLog } from '@/api/system'
 import type { LogFileInfo } from '@/types/system'
+import Icon from '@/components/common/Icon.vue'
 
 const props = defineProps<{ open: boolean }>()
 const emit = defineEmits<{ 'update:open': [value: boolean] }>()
@@ -32,6 +33,7 @@ const loading = ref(false)
 const reading = ref(false)
 const error = ref('')
 const truncated = ref(false)
+const logView = ref<HTMLElement | null>(null)
 
 /**
  * 在途读取失效（阶段 9）：关闭弹窗 / 切换文件都会推进 epoch，
@@ -116,6 +118,12 @@ async function readFrom(offset: number): Promise<void> {
     // 迟到响应：弹窗已关 / 已切到别的文件，这一轮作废。
     if (epoch !== readEpoch || current.value !== name) return
     content.value = offset === 0 ? chunk.content : content.value + chunk.content
+    // 重新读取第一页（打开弹窗 / 切换文件 / 刷新）时回到顶部。
+    if (offset === 0) {
+      void nextTick(() => {
+        if (logView.value) logView.value.scrollTop = 0
+      })
+    }
     nextOffset.value = Math.min(chunk.next_offset, MAX_TOTAL_BYTES)
     totalSize.value = chunk.size
     if (nextOffset.value >= MAX_TOTAL_BYTES && nextOffset.value < chunk.size) {
@@ -181,59 +189,76 @@ function onSelectChange(value: unknown): void {
     :title="$t('runtimeLogs.title')"
     width="min(980px, 96vw)"
     :footer="null"
-    wrap-class-name="jit-modal-sheet"
+    wrap-class-name="jit-modal-sheet runtime-logs-modal"
     @update:open="emit('update:open', $event)"
   >
-    <div class="log-toolbar">
-      <a-select
-        :value="current"
-        :options="files.map((file) => ({ value: file.name, label: `${file.name}（${formatSize(file.size)}）` }))"
-        :placeholder="t('runtimeLogs.placeholder')"
-        style="min-width: 260px"
-        :loading="loading"
-        :disabled="!files.length"
-        @update:value="onSelectChange"
-      />
-      <span class="muted">
-        {{ $t('runtimeLogs.summary', { count: files.length, days: retentionDays }) }}
-        <template v-if="currentFile">
-          · {{ $t('runtimeLogs.lastModified', { time: formatTime(currentFile.modified_at) }) }}
-        </template>
-      </span>
-      <div class="log-toolbar-actions">
-        <a-button size="small" @click="reload">{{ $t('common.refresh') }}</a-button>
-        <a-button size="small" :disabled="!content" @click="copyAll">
-          {{ $t('runtimeLogs.copyContent') }}
+    <div class="runtime-logs-body">
+      <div class="log-toolbar">
+        <a-select
+          :value="current"
+          :options="files.map((file) => ({ value: file.name, label: `${file.name}（${formatSize(file.size)}）` }))"
+          :placeholder="t('runtimeLogs.placeholder')"
+          style="min-width: 260px"
+          :loading="loading"
+          :disabled="!files.length"
+          @update:value="onSelectChange"
+        />
+        <span class="muted">
+          {{ $t('runtimeLogs.summary', { count: files.length, days: retentionDays }) }}
+          <template v-if="currentFile">
+            · {{ $t('runtimeLogs.lastModified', { time: formatTime(currentFile.modified_at) }) }}
+          </template>
+        </span>
+        <div class="log-toolbar-actions">
+          <a-button size="small" @click="reload">
+            <Icon name="refresh" :size="13" />
+            {{ $t('common.refresh') }}
+          </a-button>
+          <a-button size="small" :disabled="!content" @click="copyAll">
+            <Icon name="copy" :size="13" />
+            {{ $t('runtimeLogs.copyContent') }}
+          </a-button>
+        </div>
+      </div>
+
+      <div class="log-dir muted">
+        <span class="mono">{{ $t('runtimeLogs.logDir', { dir: dir || '—' }) }}</span>
+      </div>
+
+      <a-alert v-if="error" type="error" show-icon :message="error" style="margin-bottom: 10px" />
+
+      <div class="log-view-wrap">
+        <a-spin :spinning="loading || reading">
+          <pre ref="logView" class="log-view">{{ content || $t('runtimeLogs.empty') }}</pre>
+        </a-spin>
+      </div>
+
+      <div class="log-footer">
+        <span class="muted">
+          {{ $t('runtimeLogs.readProgress', { read: formatSize(nextOffset), total: formatSize(totalSize) }) }}
+          <!-- 达到读取上限的记号（文案文件不在改动范围，用语言中性符号提示截断） -->
+          <template v-if="truncated"> · ⋯</template>
+        </span>
+        <a-button size="small" :disabled="!hasMore" :loading="reading" @click="loadMore">
+          {{ $t('runtimeLogs.loadMore') }}
         </a-button>
       </div>
-    </div>
-
-    <div class="log-dir muted">
-      <span class="mono">{{ $t('runtimeLogs.logDir', { dir: dir || '—' }) }}</span>
-    </div>
-
-    <a-alert v-if="error" type="error" show-icon :message="error" style="margin-bottom: 10px" />
-
-    <a-spin :spinning="loading || reading">
-      <pre class="log-view">{{ content || $t('runtimeLogs.empty') }}</pre>
-    </a-spin>
-
-    <div class="log-footer">
-      <span class="muted">
-        {{ $t('runtimeLogs.readProgress', { read: formatSize(nextOffset), total: formatSize(totalSize) }) }}
-        <!-- 达到读取上限的记号（文案文件不在改动范围，用语言中性符号提示截断） -->
-        <template v-if="truncated"> · ⋯</template>
-      </span>
-      <a-button size="small" :disabled="!hasMore" :loading="reading" @click="loadMore">
-        {{ $t('runtimeLogs.loadMore') }}
-      </a-button>
     </div>
   </a-modal>
 </template>
 
 <style scoped>
+.runtime-logs-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+}
+
 .log-toolbar {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
@@ -242,20 +267,40 @@ function onSelectChange(value: unknown): void {
 
 .log-toolbar-actions {
   display: flex;
+  flex: none;
   gap: 6px;
   margin-left: auto;
 }
 
 .log-dir {
+  flex: none;
   font-size: 12px;
   margin-bottom: 10px;
   word-break: break-all;
 }
 
+.log-view-wrap {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.log-view-wrap :deep(.ant-spin),
+.log-view-wrap :deep(.ant-spin-nested-loading),
+.log-view-wrap :deep(.ant-spin-container) {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+}
+
 .log-view {
+  flex: 1 1 auto;
+  min-height: 0;
   margin: 0;
-  max-height: calc(100vh - 340px);
+  max-height: none;
   overflow: auto;
+  overscroll-behavior: contain;
   padding: 12px 14px;
   background: var(--terminal-bg);
   color: var(--terminal-text);
@@ -270,6 +315,7 @@ function onSelectChange(value: unknown): void {
 
 .log-footer {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -290,8 +336,5 @@ function onSelectChange(value: unknown): void {
     margin-left: 0;
   }
 
-  .log-view {
-    max-height: none;
-  }
 }
 </style>
