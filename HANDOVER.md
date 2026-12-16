@@ -419,6 +419,29 @@ cd D:/fwd/code/Jitter
 
 ## 六、本轮已经做完的事（可以直接接手）
 
+### 6.0.31 v2.1.50 发布记录（弹窗单层内边距 + 任务表单延迟挂载）
+
+发布：tag `v2.1.50`（2026-12-16 13:56 CST），Release 非 draft、非 prerelease，
+5 平台资产齐（共 10 个 ZIP + `.sha256`）。抽查 windows-x64：ZIP SHA-256 与旁车一致，ZIP 内只有 `jitter.exe`。
+主分支 CI #49729347649 全绿，发布流水线 #49729794697 全绿。
+提交：`b60f7f1`（fix(ui)：弹窗单层内边距 + TaskForm 延迟挂载）、`82a2f17`（chore(release)：prepare v2.1.50）；annotated tag `v2.1.50`。
+
+- **根因**：antdv-next 默认给 `.ant-modal .ant-modal-container` 24px padding，与我们的
+  header/body/footer 24px 叠加成 48px；header 还带 Ant 的 10px 下外边距。设置页再叠侧栏/
+  内容/卡片；新增/编辑弹窗标题和表单从距弹窗 48px 开始；手机端容器 24 + header 24 + 内容 14/16。
+- **修复**：容器 padding 归零、header margin 归零；body 统一 16 24 24（数据库/运行日志/模板等保留
+  自己的工具条 padding）；手机端全屏 Sheet header 横向 16，设置弹窗 16/14。设置窗口侧栏与标题栏
+  贴弹窗边缘，内容 24、卡片只留内部 16；创建/编辑/复制任务标题、表单、按钮同一条 24px 轴。
+- **复核**：13 类弹窗 + 日志抽屉逐项检查标题/正文/底部/第一块内容坐标；桌面全部单层 24px inset，
+  手机 390×844 下 16px（设置内容 14），无横向溢出、无双层 padding；`docs/design/2026-12-16-modal-spacing-audit.md`。
+- **Apple 规范判断**：修复前双层 inset 不符合 Apple HIG（应为每层一个内容边距 + 卡片自身内边距）；
+  修复后侧栏/标题栏全出血、内容单层 24、分组卡片只有内部 padding，已符合。
+- **顺带启动优化**：TaskForm 改为首次打开才挂载，首屏不再生成隐藏弹窗的约 203 个 DOM 节点和表单样式；
+  同数据冷启动 TBT 约 0.45–0.56s → 0.36–0.45s、ready 约 0.86–1.02s → 0.74–0.88s（仍有约 0.36–0.45s
+  Vue+antdv 启动成本；上一轮 3170 行重负载的 4s+ 冻结已由 v2.1.49 解决）。
+- **测试**：前端 38 文件 282 项、typecheck、build、Rust workspace（CI）全通过；创建/编辑/复制/关闭重开、
+  中英文设置页签、桌面与手机均手动验证。生产实例 `D:\下载\jitter` 发布时仍为 v2.1.49，全程未重启、未升级。
+
 ### 6.0.30 v2.1.49 发布记录（执行记录虚拟列表 + 筛选轮询增量，693 MB 内存专项）
 
 发布：tag `v2.1.49`（2026-12-16 12:42 CST），Release 非 draft、非 prerelease，

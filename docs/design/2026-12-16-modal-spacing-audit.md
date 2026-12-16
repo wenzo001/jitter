@@ -5,6 +5,7 @@
 这次把全局弹窗基座改掉并逐类复核，同时把隐藏的任务表单延迟到首次打开才挂载，顺带降低首屏阻塞。
 
 > 对应版本：v2.1.49 → v2.1.50；基线为本次修复前的构建。
+> 发布：https://github.com/wenzo001/jitter/releases/tag/v2.1.50
 
 ## 一、根因：Ant 容器 padding 与我们的 header/body padding 叠成了 48px
 
