@@ -1655,6 +1655,24 @@ body {
   padding: 10px 24px 24px;
 }
 
+/*
+ * antdv-next 默认给 .ant-modal-container 再加 24px 内边距，和 header/body/footer
+ * 自己的 24px 叠成 48px（设置弹窗里还会再叠卡片/内容区），视觉上就是「双层边距」。
+ * 这里统一归零容器内边距，并去掉 Ant 自带的 header 下外边距；内容 inset 只由
+ * header / body / footer 出现一次，按钮、标题、表单和设置卡片全部对齐到同一 24px。
+ */
+.ant-modal-root .ant-modal-wrap .ant-modal-container {
+  padding: 0;
+}
+
+.ant-modal-root .ant-modal-wrap .ant-modal-header {
+  margin-bottom: 0;
+}
+
+.ant-modal-root .ant-modal-wrap .ant-modal-body {
+  padding: 16px 24px 24px;
+}
+
 .ant-modal-footer {
   margin-top: 0;
   padding: 0 24px 20px;
@@ -2156,7 +2174,7 @@ body {
 
   .ant-modal-wrap.jit-modal-sheet .ant-modal-header,
   .ant-modal-wrap.task-form-modal .ant-modal-header {
-    padding-top: calc(16px + env(safe-area-inset-top));
+    padding: calc(16px + env(safe-area-inset-top)) 16px 10px;
   }
 
   .ant-modal-wrap.jit-modal-sheet .ant-modal-body,
@@ -2471,7 +2489,7 @@ body {
 
 @media (max-width: 720px) {
   .ant-modal-wrap.jit-modal-sheet.settings-modal .ant-modal-header {
-    padding-top: calc(16px + env(safe-area-inset-top));
+    padding: calc(16px + env(safe-area-inset-top)) 16px 12px;
   }
 
   .settings-modal .ant-tabs-top.settings-tabs > .ant-tabs-nav {

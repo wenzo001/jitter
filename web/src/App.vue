@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useDocumentVisibility, useIntervalFn, useMediaQuery } from '@vueuse/core'
 import type { MenuProps } from 'antdv-next'
@@ -89,6 +89,8 @@ const runtimeLogsOpen = ref(false)
 const templatesOpen = ref(false)
 
 const formOpen = ref(false)
+/** 表单弹窗首次打开才挂载：TaskForm 是 force-render 的重组件，启动时不挂可省掉一批 DOM/样式生成。 */
+const formMounted = ref(false)
 /** 弹窗标题由「新建 / 复制 / 编辑」和任务名拼出来，随语言实时变化。 */
 const formMode = ref<'create' | 'copy' | 'edit'>('create')
 const formTaskName = ref('')
@@ -266,10 +268,9 @@ function selectTask(id: string) {
 }
 
 function openCreate() {
-  taskFormRef.value?.startCreate()
   formMode.value = 'create'
   formTaskName.value = ''
-  formOpen.value = true
+  void openFormAfterMount(() => taskFormRef.value?.startCreate())
 }
 
 async function editTask(task: Task) {
@@ -278,8 +279,7 @@ async function editTask(task: Task) {
     if (!data?.task) return
     formMode.value = 'edit'
     formTaskName.value = data.task.name
-    taskFormRef.value?.loadTask(data.task)
-    formOpen.value = true
+    await openFormAfterMount(() => taskFormRef.value?.loadTask(data.task))
     app.setStatus(t('task.editingStatus', { name: task.name }))
   } catch (error) {
     app.setStatus(error instanceof Error ? error.message : String(error), true)
@@ -293,8 +293,7 @@ async function copyTask(task: Task) {
     if (!data?.task) return
     formMode.value = 'copy'
     formTaskName.value = ''
-    taskFormRef.value?.loadDraft(data.task)
-    formOpen.value = true
+    await openFormAfterMount(() => taskFormRef.value?.loadDraft(data.task))
     app.setStatus(t('task.copiedStatus', { name: task.name }))
   } catch (error) {
     app.setStatus(error instanceof Error ? error.message : String(error), true)
@@ -305,6 +304,19 @@ function closeFormPanel() {
   formOpen.value = false
   formMode.value = 'create'
   formTaskName.value = ''
+}
+
+/**
+ * 首帧不挂 TaskForm；第一次打开时才挂载，等弹窗/子表单挂好后再回填数据，
+ * 最后再打开，避免用户看到空表单闪一下，也避免启动时生成整套表单 DOM/样式。
+ */
+async function openFormAfterMount(prepare: () => void): Promise<void> {
+  if (!formMounted.value) {
+    formMounted.value = true
+    await nextTick()
+  }
+  prepare()
+  formOpen.value = true
 }
 
 async function testTask(task: Task) {
@@ -340,11 +352,12 @@ function openGlobalTest() {
 }
 
 function applyGlobalTest(config: TestBenchConfig) {
-  taskFormRef.value?.startCreate()
-  taskFormRef.value?.applyTestConfig(config)
   formMode.value = 'create'
   formTaskName.value = ''
-  formOpen.value = true
+  void openFormAfterMount(() => {
+    taskFormRef.value?.startCreate()
+    taskFormRef.value?.applyTestConfig(config)
+  })
 }
 
 async function onReorder(ids: string[]) {
@@ -766,6 +779,7 @@ onBeforeUnmount(() => {
     </div>
 
     <a-modal
+      v-if="formMounted"
       :open="formOpen"
       :title="formTitle"
       width="min(920px, 96vw)"
