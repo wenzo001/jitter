@@ -1016,34 +1016,52 @@ body {
 }
 
 .log-list {
-  display: flex;
+  display: block;
   flex: 1;
-  flex-direction: column;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 6px;
 }
 
-.log-group {
-  display: flex;
-  flex-direction: column;
+.log-row {
+  min-width: 0;
 }
 
-.log-group + .log-group {
-  margin-top: 2px;
-  padding-top: 2px;
+/* 顶层组之间的间隔与分隔线；虚拟列表下不能依赖相邻选择器，用 is-first-top 标记第一项。 */
+.log-row-top:not(.is-first-top) {
+  padding-top: 4px;
   border-top: 1px solid var(--border);
 }
 
-.log-group-body {
-  margin: 2px 0 4px 10px;
-  border-radius: 10px;
+.log-row-top.has-body {
+  padding-bottom: 2px;
+}
+
+/* 展开后的合并组子行：左缩进 + 次级底色。每个子行独立成行，虚拟列表才能按行卸载。 */
+.log-row-sub {
+  margin-left: 10px;
   background: var(--bg-secondary);
 }
 
-.log-group-body .log-item:last-child {
-  border-bottom: none;
+.log-row-sub.is-sub-first {
+  padding-top: 2px;
+  border-top-left-radius: 10px;
+  border-top-right-radius: 10px;
+}
+
+.log-row-sub.is-sub-last {
+  padding-bottom: 4px;
+  border-bottom-left-radius: 10px;
+  border-bottom-right-radius: 10px;
+}
+
+.log-virtual-content {
+  width: 100%;
+}
+
+.log-virtual-window {
+  width: 100%;
 }
 
 .log-item {

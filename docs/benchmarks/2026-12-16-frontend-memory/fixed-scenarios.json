@@ -1,0 +1,596 @@
+{
+  "meta": {
+    "label": "fixed",
+    "url": "http://127.0.0.1:5180",
+    "task": "公司DeepSeek额度",
+    "detailsToOpen": 20,
+    "viewport": {
+      "width": 1440,
+      "height": 900
+    },
+    "startedAt": "2026-12-16T04:08:17.462Z",
+    "node": "v26.15.0",
+    "platform": "win32",
+    "git": {
+      "commit": "3eca95a",
+      "dirty": true
+    },
+    "blockedRequests": [],
+    "browserVersion": "156.0.8078.4",
+    "finishedAt": "2026-12-16T04:09:07.137Z"
+  },
+  "snapshots": [
+    {
+      "label": "01-fresh",
+      "at": "2026-12-16T04:08:28.144Z",
+      "heapMB": 24.04,
+      "heapTotalMB": 25.41,
+      "embedderHeapMB": 6.01,
+      "metric": {
+        "Documents": 1,
+        "JSEventListeners": 557,
+        "Nodes": 4801,
+        "LayoutCount": 39,
+        "RecalcStyleCount": 55,
+        "JSHeapUsedSize": 25212080,
+        "JSHeapTotalSize": 26640384
+      },
+      "dom": {
+        "documents": 1,
+        "nodes": 4801,
+        "jsEventListeners": 557
+      },
+      "pageInfo": {
+        "logItems": 50,
+        "logRows": 50,
+        "logDetailButtons": 50,
+        "allElements": 1590,
+        "logList": {
+          "scrollHeight": 2433,
+          "clientHeight": 257,
+          "scrollTop": 0,
+          "virtual": false
+        },
+        "outcome": "全部",
+        "mergeOn": false,
+        "emptyText": null,
+        "drawerOpen": false
+      },
+      "processes": {
+        "browser": {
+          "wsMB": 139.61,
+          "privateMB": 51.06,
+          "pids": [
+            99780
+          ]
+        },
+        "renderer": {
+          "wsMB": 264.77,
+          "privateMB": 148.36,
+          "pids": [
+            99624,
+            95612,
+            103416
+          ]
+        },
+        "GPU": {
+          "wsMB": 129.87,
+          "privateMB": 101.63,
+          "pids": [
+            97936
+          ]
+        },
+        "network.mojom.NetworkService": {
+          "wsMB": 36.17,
+          "privateMB": 14.36,
+          "pids": [
+            29212
+          ]
+        },
+        "storage.mojom.StorageService": {
+          "wsMB": 19.72,
+          "privateMB": 8.32,
+          "pids": [
+            100360
+          ]
+        }
+      },
+      "errors": []
+    },
+    {
+      "label": "02-task-selected",
+      "at": "2026-12-16T04:08:31.226Z",
+      "heapMB": 24.91,
+      "heapTotalMB": 26.22,
+      "embedderHeapMB": 5.86,
+      "metric": {
+        "Documents": 1,
+        "JSEventListeners": 566,
+        "Nodes": 4796,
+        "LayoutCount": 44,
+        "RecalcStyleCount": 73,
+        "JSHeapUsedSize": 26123244,
+        "JSHeapTotalSize": 27496448
+      },
+      "dom": {
+        "documents": 1,
+        "nodes": 4796,
+        "jsEventListeners": 566
+      },
+      "pageInfo": {
+        "logItems": 50,
+        "logRows": 50,
+        "logDetailButtons": 50,
+        "allElements": 1591,
+        "logList": {
+          "scrollHeight": 2433,
+          "clientHeight": 257,
+          "scrollTop": 0,
+          "virtual": false
+        },
+        "outcome": "全部",
+        "mergeOn": false,
+        "emptyText": null,
+        "drawerOpen": false
+      },
+      "processes": {
+        "browser": {
+          "wsMB": 141.19,
+          "privateMB": 52.65,
+          "pids": [
+            99780
+          ]
+        },
+        "renderer": {
+          "wsMB": 269.04,
+          "privateMB": 150.92,
+          "pids": [
+            99624,
+            95612,
+            103416
+          ]
+        },
+        "GPU": {
+          "wsMB": 130.54,
+          "privateMB": 101.97,
+          "pids": [
+            97936
+          ]
+        },
+        "network.mojom.NetworkService": {
+          "wsMB": 36.18,
+          "privateMB": 14.37,
+          "pids": [
+            29212
+          ]
+        },
+        "storage.mojom.StorageService": {
+          "wsMB": 19.72,
+          "privateMB": 8.32,
+          "pids": [
+            100360
+          ]
+        }
+      },
+      "errors": []
+    },
+    {
+      "label": "03-after-20-details",
+      "at": "2026-12-16T04:08:53.934Z",
+      "heapMB": 27.18,
+      "heapTotalMB": 28.72,
+      "embedderHeapMB": 7,
+      "metric": {
+        "Documents": 1,
+        "JSEventListeners": 580,
+        "Nodes": 4873,
+        "LayoutCount": 261,
+        "RecalcStyleCount": 1337,
+        "JSHeapUsedSize": 28498032,
+        "JSHeapTotalSize": 30117888
+      },
+      "dom": {
+        "documents": 1,
+        "nodes": 4873,
+        "jsEventListeners": 580
+      },
+      "pageInfo": {
+        "logItems": 50,
+        "logRows": 50,
+        "logDetailButtons": 50,
+        "allElements": 1603,
+        "logList": {
+          "scrollHeight": 2433,
+          "clientHeight": 257,
+          "scrollTop": 821,
+          "virtual": false
+        },
+        "outcome": "全部",
+        "mergeOn": false,
+        "emptyText": null,
+        "drawerOpen": false
+      },
+      "processes": {
+        "browser": {
+          "wsMB": 144.32,
+          "privateMB": 55.02,
+          "pids": [
+            99780
+          ]
+        },
+        "renderer": {
+          "wsMB": 277.63,
+          "privateMB": 154.48,
+          "pids": [
+            99624,
+            95612,
+            103416
+          ]
+        },
+        "GPU": {
+          "wsMB": 159.4,
+          "privateMB": 130.11,
+          "pids": [
+            97936
+          ]
+        },
+        "network.mojom.NetworkService": {
+          "wsMB": 36.82,
+          "privateMB": 14.61,
+          "pids": [
+            29212
+          ]
+        },
+        "storage.mojom.StorageService": {
+          "wsMB": 19.71,
+          "privateMB": 8.29,
+          "pids": [
+            100360
+          ]
+        }
+      },
+      "errors": []
+    },
+    {
+      "label": "04-after-success-filter",
+      "at": "2026-12-16T04:08:57.614Z",
+      "heapMB": 28.89,
+      "heapTotalMB": 29.79,
+      "embedderHeapMB": 5.57,
+      "metric": {
+        "Documents": 1,
+        "JSEventListeners": 616,
+        "Nodes": 5461,
+        "LayoutCount": 293,
+        "RecalcStyleCount": 1385,
+        "JSHeapUsedSize": 30292928,
+        "JSHeapTotalSize": 31236096
+      },
+      "dom": {
+        "documents": 1,
+        "nodes": 5461,
+        "jsEventListeners": 616
+      },
+      "pageInfo": {
+        "logItems": 13,
+        "logRows": 13,
+        "logDetailButtons": 13,
+        "allElements": 1161,
+        "logList": {
+          "scrollHeight": 152174,
+          "clientHeight": 306,
+          "scrollTop": 0,
+          "virtual": true
+        },
+        "outcome": "只看成功",
+        "mergeOn": false,
+        "emptyText": null,
+        "drawerOpen": false
+      },
+      "processes": {
+        "browser": {
+          "wsMB": 144.37,
+          "privateMB": 55.36,
+          "pids": [
+            99780
+          ]
+        },
+        "renderer": {
+          "wsMB": 280.01,
+          "privateMB": 156.54,
+          "pids": [
+            99624,
+            95612,
+            103416
+          ]
+        },
+        "GPU": {
+          "wsMB": 158.5,
+          "privateMB": 129.2,
+          "pids": [
+            97936
+          ]
+        },
+        "network.mojom.NetworkService": {
+          "wsMB": 37.52,
+          "privateMB": 15.32,
+          "pids": [
+            29212
+          ]
+        },
+        "storage.mojom.StorageService": {
+          "wsMB": 19.73,
+          "privateMB": 8.3,
+          "pids": [
+            100360
+          ]
+        }
+      },
+      "errors": []
+    },
+    {
+      "label": "05-filtered-bottom",
+      "at": "2026-12-16T04:08:59.630Z",
+      "heapMB": 28.92,
+      "heapTotalMB": 29.79,
+      "embedderHeapMB": 5.55,
+      "metric": {
+        "Documents": 1,
+        "JSEventListeners": 616,
+        "Nodes": 5461,
+        "LayoutCount": 309,
+        "RecalcStyleCount": 1401,
+        "JSHeapUsedSize": 30322028,
+        "JSHeapTotalSize": 31236096
+      },
+      "dom": {
+        "documents": 1,
+        "nodes": 5461,
+        "jsEventListeners": 616
+      },
+      "pageInfo": {
+        "logItems": 13,
+        "logRows": 13,
+        "logDetailButtons": 13,
+        "allElements": 1162,
+        "logList": {
+          "scrollHeight": 152180,
+          "clientHeight": 306,
+          "scrollTop": 151868,
+          "virtual": true
+        },
+        "outcome": "只看成功",
+        "mergeOn": false,
+        "emptyText": null,
+        "drawerOpen": false
+      },
+      "processes": {
+        "browser": {
+          "wsMB": 144.37,
+          "privateMB": 55.36,
+          "pids": [
+            99780
+          ]
+        },
+        "renderer": {
+          "wsMB": 280.8,
+          "privateMB": 157.25,
+          "pids": [
+            99624,
+            95612,
+            103416
+          ]
+        },
+        "GPU": {
+          "wsMB": 158,
+          "privateMB": 128.63,
+          "pids": [
+            97936
+          ]
+        },
+        "network.mojom.NetworkService": {
+          "wsMB": 37.52,
+          "privateMB": 15.32,
+          "pids": [
+            29212
+          ]
+        },
+        "storage.mojom.StorageService": {
+          "wsMB": 19.73,
+          "privateMB": 8.3,
+          "pids": [
+            100360
+          ]
+        }
+      },
+      "errors": []
+    },
+    {
+      "label": "06-reset-to-all",
+      "at": "2026-12-16T04:09:02.036Z",
+      "heapMB": 32.81,
+      "heapTotalMB": 33.79,
+      "embedderHeapMB": 6.72,
+      "metric": {
+        "Documents": 1,
+        "JSEventListeners": 690,
+        "Nodes": 7125,
+        "LayoutCount": 377,
+        "RecalcStyleCount": 1489,
+        "JSHeapUsedSize": 34403388,
+        "JSHeapTotalSize": 35430400
+      },
+      "dom": {
+        "documents": 1,
+        "nodes": 7125,
+        "jsEventListeners": 690
+      },
+      "pageInfo": {
+        "logItems": 50,
+        "logRows": 50,
+        "logDetailButtons": 50,
+        "allElements": 1603,
+        "logList": {
+          "scrollHeight": 2433,
+          "clientHeight": 257,
+          "scrollTop": 0,
+          "virtual": false
+        },
+        "outcome": "全部",
+        "mergeOn": false,
+        "emptyText": null,
+        "drawerOpen": false
+      },
+      "processes": {
+        "browser": {
+          "wsMB": 144.38,
+          "privateMB": 55.37,
+          "pids": [
+            99780
+          ]
+        },
+        "renderer": {
+          "wsMB": 284.77,
+          "privateMB": 161.13,
+          "pids": [
+            99624,
+            95612,
+            103416
+          ]
+        },
+        "GPU": {
+          "wsMB": 147.54,
+          "privateMB": 117.77,
+          "pids": [
+            97936
+          ]
+        },
+        "network.mojom.NetworkService": {
+          "wsMB": 37.57,
+          "privateMB": 15.38,
+          "pids": [
+            29212
+          ]
+        },
+        "storage.mojom.StorageService": {
+          "wsMB": 19.73,
+          "privateMB": 8.3,
+          "pids": [
+            100360
+          ]
+        }
+      },
+      "errors": []
+    },
+    {
+      "label": "07-persisted-filter-reload",
+      "at": "2026-12-16T04:09:07.137Z",
+      "heapMB": 21.27,
+      "heapTotalMB": 22.22,
+      "embedderHeapMB": 4.61,
+      "metric": {
+        "Documents": 1,
+        "JSEventListeners": 492,
+        "Nodes": 3131,
+        "LayoutCount": 38,
+        "RecalcStyleCount": 48,
+        "JSHeapUsedSize": 22301508,
+        "JSHeapTotalSize": 23302144
+      },
+      "dom": {
+        "documents": 1,
+        "nodes": 3131,
+        "jsEventListeners": 492
+      },
+      "pageInfo": {
+        "logItems": 13,
+        "logRows": 13,
+        "logDetailButtons": 13,
+        "allElements": 1149,
+        "logList": {
+          "scrollHeight": 152174,
+          "clientHeight": 306,
+          "scrollTop": 0,
+          "virtual": true
+        },
+        "outcome": "只看成功",
+        "mergeOn": false,
+        "emptyText": null,
+        "drawerOpen": false
+      },
+      "processes": {
+        "browser": {
+          "wsMB": 144.44,
+          "privateMB": 55.11,
+          "pids": [
+            99780
+          ]
+        },
+        "renderer": {
+          "wsMB": 279.23,
+          "privateMB": 155.97,
+          "pids": [
+            99624,
+            95612,
+            103416
+          ]
+        },
+        "GPU": {
+          "wsMB": 152.91,
+          "privateMB": 123.2,
+          "pids": [
+            97936
+          ]
+        },
+        "network.mojom.NetworkService": {
+          "wsMB": 37.61,
+          "privateMB": 15.32,
+          "pids": [
+            29212
+          ]
+        },
+        "storage.mojom.StorageService": {
+          "wsMB": 19.78,
+          "privateMB": 8.3,
+          "pids": [
+            100360
+          ]
+        }
+      },
+      "errors": []
+    }
+  ],
+  "floor": {
+    "blank": {
+      "label": "blank-about",
+      "heapMB": 0.55,
+      "dom": {
+        "documents": 1,
+        "nodes": 4,
+        "jsEventListeners": 0
+      },
+      "processes": {
+        "browser": {
+          "wsMB": 118.56,
+          "privateMB": 42.65
+        },
+        "renderer": {
+          "wsMB": 163.01,
+          "privateMB": 79.25
+        },
+        "GPU": {
+          "wsMB": 82.52,
+          "privateMB": 55.39
+        },
+        "network.mojom.NetworkService": {
+          "wsMB": 34.05,
+          "privateMB": 13.14
+        },
+        "storage.mojom.StorageService": {
+          "wsMB": 18.96,
+          "privateMB": 8.13
+        }
+      }
+    }
+  }
+}

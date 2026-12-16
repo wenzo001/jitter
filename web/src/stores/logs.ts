@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { useStorage } from '@vueuse/core'
 import { getLogDetail, listLogs } from '@/api/tasks'
 import { localizeBackendMessage } from '@/api/client'
@@ -23,7 +23,11 @@ function compareLogsDesc(a: LogSummary, b: LogSummary): number {
 }
 
 export const useLogsStore = defineStore('logs', () => {
-  const logs = ref<LogSummary[]>([])
+  /**
+   * 日志行数组只整体替换、不原地改单条；用 shallowRef 避免给几千条记录
+   * 逐个创建深度响应式代理。虚拟列表只按数组引用变化重算窗口。
+   */
+  const logs = shallowRef<LogSummary[]>([])
   const hasMore = ref(false)
   const retentionDays = ref(30)
   const loading = ref(false)
@@ -61,8 +65,10 @@ export const useLogsStore = defineStore('logs', () => {
   let currentTimeFrom: string | null = null
   let currentTimeTo: string | null = null
   /** 上一次查询的参数，供「重试」按钮重放。 */
-  let lastQuery: { taskId: string; options: { reset?: boolean; older?: boolean; pageSize?: number } } | null =
-    null
+  let lastQuery: {
+    taskId: string
+    options: { reset?: boolean; older?: boolean; pageSize?: number; incremental?: boolean }
+  } | null = null
 
   function clear(): void {
     logs.value = []
@@ -85,9 +91,19 @@ export const useLogsStore = defineStore('logs', () => {
 
   async function load(
     taskId: string | null,
-    options: { reset?: boolean; older?: boolean; pageSize?: number } = {},
+    options: {
+      reset?: boolean
+      older?: boolean
+      pageSize?: number
+      /**
+       * 周期轮询专用：筛选 / 时间范围列表可能一次有几千条，轮询只取最新一页
+       * 再合并到已有列表里；否则每 4 秒都重新拉 5000 条，会把渲染进程的
+       * native 内存一路推高。行为上仍保持 4 秒轮询与最新记录自动出现。
+       */
+      incremental?: boolean
+    } = {},
   ): Promise<void> {
-    const { reset = false, older = false, pageSize = 50 } = options
+    const { reset = false, older = false, pageSize = 50, incremental = false } = options
     if (!taskId) {
       clear()
       return
@@ -104,7 +120,7 @@ export const useLogsStore = defineStore('logs', () => {
       : isFiltered
         ? MAX_FILTERED_LOG_ROWS
         : MAX_LOG_ROWS
-    lastQuery = { taskId, options: { reset, older, pageSize } }
+    lastQuery = { taskId, options: { reset, older, pageSize, incremental } }
 
     // 重置换算一次代际；查询失败时**不动**现有数据，只记录 error，
     // 界面继续展示旧日志并提供「重试」，不会出现「失败 = 没有记录」的误导。
@@ -156,11 +172,15 @@ export const useLogsStore = defineStore('logs', () => {
         outcome: requestedOutcome,
       }
       if (isSearching) {
-        params.limit = TIME_RANGE_PAGE_SIZE
+        params.limit = incremental ? pageSize : TIME_RANGE_PAGE_SIZE
         if (typeof from === 'number') params.from = from
         if (typeof to === 'number') params.to = to
       } else {
-        params.limit = isFiltered ? MAX_FILTERED_LOG_ROWS : pageSize
+        params.limit = incremental
+          ? pageSize
+          : isFiltered
+            ? MAX_FILTERED_LOG_ROWS
+            : pageSize
       }
       const data = await listLogs(taskId, params)
       if (myEpoch !== epoch) return

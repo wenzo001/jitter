@@ -922,7 +922,7 @@ cd D:/fwd/code/Jitter
 | 归组规则：相邻且「结构性字段」完全一致才算同型；错误文本只把**第一个**时间戳抹掉（「当前 18:55」→「当前 \<now\>」），后面的时间窗保持原样 | `web/src/utils/log-merge.ts`（`logGroupKey` / `normalizeLogError` / `groupLogs`） |
 | 记录行抽成组件，主行与展开后的子行共用 | `web/src/components/logs/LogRow.vue`（新增） |
 | 面板头部加「合并重复记录」开关（默认开，偏好存 localStorage），行上显示「× N」，点它展开 / 收起 | `web/src/components/logs/LogsPanel.vue` |
-| 合并组展开区用浅底 + 左边线区分 | `web/src/styles.css`（`.log-group` / `.log-group-body` / `.merge-tag`） |
+| 合并组展开区用浅底 + 左边线区分（v2.1.49 起改为逐行 `.log-row-sub`，供虚拟列表按行卸载） | `web/src/styles.css`（`.log-row-top` / `.log-row-sub` / `.merge-tag`） |
 | 单测覆盖归一化、同因合并、不同窗口不合并、中间断开、耗时不影响归组 | `web/tests/log-merge.test.ts` |
 
 **约定**：

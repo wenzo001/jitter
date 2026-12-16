@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import type { ComponentPublicInstance } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useStorage } from '@vueuse/core'
 import dayjs from 'dayjs'
@@ -10,6 +11,7 @@ import { useAppStore } from '@/stores/app'
 import { formatTime } from '@/utils/format'
 import { formatSchedule } from '@/utils/schedule'
 import { groupLogs } from '@/utils/log-merge'
+import { buildOffsets, virtualRange } from '@/utils/virtual-list'
 import LogRow from './LogRow.vue'
 import LogDetailDrawer from './LogDetailDrawer.vue'
 import Icon from '@/components/common/Icon.vue'
@@ -33,6 +35,31 @@ const rangeValue = ref<[dayjs.Dayjs, dayjs.Dayjs] | null>(null)
 const mergeEnabled = useStorage('jitter.mergeLogs', true)
 /** 已展开的合并组（存组 key）。 */
 const expandedGroups = ref<string[]>([])
+
+/**
+ * 记录多到一定数量才启用虚拟列表：常规的 50 / 300 条保持原来的 DOM 结构，
+ * 只有筛选 / 时间范围检索一次挂出几百上千条时才走窗口渲染。
+ */
+const VIRTUAL_THRESHOLD = 80
+const VIRTUAL_OVERSCAN = 6
+const DEFAULT_ROW_HEIGHT = 48
+const ERROR_ROW_HEIGHT = 70
+const FALLBACK_VIEWPORT_HEIGHT = 800
+const MAX_MEASURED_HEIGHTS = 10_000
+
+interface LogDisplayRow {
+  /** 虚拟列表的稳定 key：组头 g:<id>，展开的子行 l:<id>。 */
+  key: string
+  groupKey: string
+  log: LogSummary
+  mergeCount: number
+  expanded: boolean
+  sub: boolean
+  firstTop: boolean
+  firstSub: boolean
+  lastSub: boolean
+  estimatedHeight: number
+}
 
 const selectedTask = computed(() => tasks.selectedTask)
 
@@ -150,6 +177,225 @@ function toggleGroup(key: string) {
     : [...expandedGroups.value, key]
 }
 
+function estimateRowHeight(log: LogSummary): number {
+  return log.error || log.notify?.error ? ERROR_ROW_HEIGHT : DEFAULT_ROW_HEIGHT
+}
+
+/**
+ * 把分组展开成「组头 + 展开的子行」的扁平列表：
+ * 这样虚拟列表能按行窗口渲染，展开一个大组时也不会一次挂出几千条子行。
+ */
+const displayRows = computed<LogDisplayRow[]>(() => {
+  const rows: LogDisplayRow[] = []
+  const list = groups.value
+  for (let groupIndex = 0; groupIndex < list.length; groupIndex++) {
+    const group = list[groupIndex]
+    const expanded = group.items.length > 1 && isExpanded(group.key)
+    rows.push({
+      key: `g:${group.key}`,
+      groupKey: group.key,
+      log: group.items[0],
+      mergeCount: group.items.length,
+      expanded,
+      sub: false,
+      firstTop: groupIndex === 0,
+      firstSub: false,
+      lastSub: false,
+      estimatedHeight: estimateRowHeight(group.items[0]),
+    })
+    if (!expanded) continue
+    const subItems = group.items.slice(1)
+    for (let index = 0; index < subItems.length; index++) {
+      rows.push({
+        key: `l:${subItems[index].id}`,
+        groupKey: group.key,
+        log: subItems[index],
+        mergeCount: 1,
+        expanded: false,
+        sub: true,
+        firstTop: false,
+        firstSub: index === 0,
+        lastSub: index === subItems.length - 1,
+        estimatedHeight: estimateRowHeight(subItems[index]),
+      })
+    }
+  }
+  return rows
+})
+
+const virtualMode = computed(() => displayRows.value.length > VIRTUAL_THRESHOLD)
+const logListEl = ref<HTMLElement | null>(null)
+const viewportHeight = ref(0)
+const scrollTop = ref(0)
+const measuredHeights = reactive(new Map<string, number>())
+
+function rememberHeight(key: string, height: number): void {
+  measuredHeights.delete(key)
+  measuredHeights.set(key, height)
+  while (measuredHeights.size > MAX_MEASURED_HEIGHTS) {
+    const oldest = measuredHeights.keys().next().value
+    if (oldest === undefined) break
+    measuredHeights.delete(oldest)
+  }
+}
+
+// 行高缓存只服务于当前这次查询；换任务 / 切筛选 / 改时间范围时清掉，
+// 避免旧列表留下的 key 越积越多，也避免把旧滚动位置带进新结果。
+watch(
+  [() => tasks.selectedId, () => logs.outcome, () => logs.timeFrom, () => logs.timeTo],
+  () => {
+    measuredHeights.clear()
+    scrollTop.value = 0
+    if (logListEl.value) logListEl.value.scrollTop = 0
+  },
+)
+watch(
+  () => displayRows.value.length,
+  (length) => {
+    if (length === 0) measuredHeights.clear()
+  },
+)
+
+const layout = computed(() => {
+  const heights = displayRows.value.map(
+    (row) => measuredHeights.get(row.key) ?? row.estimatedHeight,
+  )
+  const offsets = buildOffsets(heights)
+  return { offsets, total: offsets[offsets.length - 1] ?? 0 }
+})
+
+const virtualWindow = computed(() => {
+  if (!virtualMode.value) {
+    return {
+      start: 0,
+      end: displayRows.value.length,
+      top: 0,
+      total: layout.value.total,
+    }
+  }
+  return virtualRange(
+    layout.value.offsets,
+    scrollTop.value,
+    viewportHeight.value || FALLBACK_VIEWPORT_HEIGHT,
+    VIRTUAL_OVERSCAN,
+  )
+})
+
+const visibleRows = computed(() => {
+  const { start, end } = virtualWindow.value
+  return displayRows.value.slice(start, end)
+})
+const virtualTop = computed(() => virtualWindow.value.top)
+const virtualTotalHeight = computed(() => layout.value.total)
+
+function logRowClasses(row: LogDisplayRow): Record<string, boolean> {
+  if (!row.sub) {
+    return {
+      'log-row-top': true,
+      'is-first-top': row.firstTop,
+      'has-body': row.expanded,
+    }
+  }
+  return {
+    'log-row-sub': true,
+    'is-sub-first': row.firstSub,
+    'is-sub-last': row.lastSub,
+  }
+}
+
+let resizeObserver: ResizeObserver | null = null
+let observedList: HTMLElement | null = null
+const observedRows = new Map<string, HTMLElement>()
+let scrollRaf = 0
+
+function ensureResizeObserver(): void {
+  if (resizeObserver || typeof ResizeObserver === 'undefined') return
+  resizeObserver = new ResizeObserver((entries) => {
+    for (const entry of entries) {
+      const target = entry.target as HTMLElement
+      if (target === observedList) {
+        const height = target.clientHeight
+        if (height > 0) viewportHeight.value = height
+        continue
+      }
+      const key = target.dataset.rowKey
+      if (!key) continue
+      const height = target.getBoundingClientRect().height
+      if (height > 0 && Math.abs((measuredHeights.get(key) ?? 0) - height) > 0.5) {
+        rememberHeight(key, height)
+      }
+    }
+  })
+}
+
+function disconnectObservers(): void {
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  observedList = null
+  observedRows.clear()
+}
+
+function syncObservers(): void {
+  if (!virtualMode.value) {
+    disconnectObservers()
+    return
+  }
+  ensureResizeObserver()
+  if (!resizeObserver) return
+  const list = logListEl.value
+  if (observedList !== list) {
+    if (observedList) resizeObserver.unobserve(observedList)
+    observedList = list
+    if (list) resizeObserver.observe(list)
+  }
+  if (list) {
+    viewportHeight.value = list.clientHeight || viewportHeight.value
+    scrollTop.value = list.scrollTop
+  }
+}
+
+function setRowEl(key: string, el: Element | ComponentPublicInstance | null): void {
+  const element = el instanceof HTMLElement ? el : null
+  const previous = observedRows.get(key)
+  if (previous === element) return
+  if (previous) {
+    resizeObserver?.unobserve(previous)
+    observedRows.delete(key)
+  }
+  if (!element) return
+  ensureResizeObserver()
+  observedRows.set(key, element)
+  resizeObserver?.observe(element)
+  // 首次挂载立即量一次，不等 ResizeObserver 的下一帧，避免窗口跳动。
+  const height = element.getBoundingClientRect().height
+  if (height > 0 && Math.abs((measuredHeights.get(key) ?? 0) - height) > 0.5) {
+    rememberHeight(key, height)
+  }
+}
+
+function onLogScroll(event: Event): void {
+  if (!virtualMode.value) return
+  const target = event.target as HTMLElement
+  if (scrollRaf) return
+  if (typeof window.requestAnimationFrame === 'function') {
+    scrollRaf = window.requestAnimationFrame(() => {
+      scrollRaf = 0
+      scrollTop.value = target.scrollTop
+    })
+  } else {
+    scrollTop.value = target.scrollTop
+  }
+}
+
+watch([virtualMode, logListEl], syncObservers, { flush: 'post' })
+onMounted(syncObservers)
+onBeforeUnmount(() => {
+  disconnectObservers()
+  if (scrollRaf && typeof window.cancelAnimationFrame === 'function') {
+    window.cancelAnimationFrame(scrollRaf)
+  }
+})
+
 const emptyText = computed(() => {
   if (!tasks.selectedId) {
     return tasks.tasks.length === 0 ? t('logs.emptyNoTask') : t('logs.emptyNoSelection')
@@ -243,25 +489,53 @@ const emptyText = computed(() => {
     <div v-if="logs.logs.length === 0 && !logs.error" class="empty">
       {{ logs.loading ? $t('common.loading') : emptyText }}
     </div>
-    <div v-else class="log-list">
-      <div v-for="group in groups" :key="group.key" class="log-group">
-        <LogRow
-          :log="group.items[0]"
-          :merge-count="group.items.length"
-          :expanded="isExpanded(group.key)"
-          @select="openDetail(group.items[0])"
-          @toggle="toggleGroup(group.key)"
-        />
-        <div v-if="group.items.length > 1 && isExpanded(group.key)" class="log-group-body">
+    <div
+      v-else
+      ref="logListEl"
+      class="log-list"
+      :class="{ 'is-virtual': virtualMode }"
+      @scroll.passive="onLogScroll"
+    >
+      <template v-if="virtualMode">
+        <div class="log-virtual-content" :style="{ height: `${virtualTotalHeight}px` }">
+          <div class="log-virtual-window" :style="{ transform: `translateY(${virtualTop}px)` }">
+            <div
+              v-for="row in visibleRows"
+              :key="row.key"
+              :ref="(el) => setRowEl(row.key, el)"
+              :data-row-key="row.key"
+              class="log-row"
+              :class="logRowClasses(row)"
+            >
+              <LogRow
+                :log="row.log"
+                :class="{ 'log-item-sub': row.sub }"
+                :merge-count="row.sub ? undefined : row.mergeCount"
+                :expanded="row.sub ? false : row.expanded"
+                @select="openDetail(row.log)"
+                @toggle="toggleGroup(row.groupKey)"
+              />
+            </div>
+          </div>
+        </div>
+      </template>
+      <template v-else>
+        <div
+          v-for="row in displayRows"
+          :key="row.key"
+          class="log-row"
+          :class="logRowClasses(row)"
+        >
           <LogRow
-            v-for="log in group.items.slice(1)"
-            :key="log.id"
-            class="log-item-sub"
-            :log="log"
-            @select="openDetail(log)"
+            :log="row.log"
+            :class="{ 'log-item-sub': row.sub }"
+            :merge-count="row.sub ? undefined : row.mergeCount"
+            :expanded="row.sub ? false : row.expanded"
+            @select="openDetail(row.log)"
+            @toggle="toggleGroup(row.groupKey)"
           />
         </div>
-      </div>
+      </template>
     </div>
 
     <div v-if="logs.hasMore || logs.loadingOlder" class="logs-footer">

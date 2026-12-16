@@ -1,0 +1,29 @@
+{
+  "method": "CDP HeapProfiler.takeHeapSnapshot (reportProgress=false, treatGlobalObjectsAsRoots=true, captureNumericValue=true), then sum nodes whose V8 heap-snapshot detachedness field is non-zero; Chrome DevTools' 内存面板使用同一字段标记 Detached DOM 节点。原始 snapshot 文件约 66–73 MB，未入库。",
+  "environment": {
+    "url": "http://127.0.0.1:5180 (fixed build, persisted success filter + merge off, 3170 rows virtualized)",
+    "viewport": "1440x900",
+    "chromium": "156.0.8078.4 (Playwright Chromium 1248, headless)",
+    "date": "2026-12-16"
+  },
+  "fresh": {
+    "renderedLogRows": 13,
+    "domCounters": { "documents": 1, "nodes": 3145, "jsEventListeners": 483 },
+    "detachednessNonZeroNodes": 2563,
+    "detachedSelfSizeBytes": 305344,
+    "snapshotBytes": 69201131
+  },
+  "afterScrollSweepAndFiveDetails": {
+    "renderedLogRows": 13,
+    "domCounters": { "documents": 1, "nodes": 3182, "jsEventListeners": 505 },
+    "detachednessNonZeroNodes": 2593,
+    "detachedSelfSizeBytes": 308864,
+    "snapshotBytes": 72875389,
+    "operations": "滚动到 25% / 50% / 75% / 100% → 回顶部 → 开关 5 次日志详情"
+  },
+  "delta": {
+    "detachednessNonZeroNodes": 30,
+    "detachedSelfSizeBytes": 3520,
+    "note": "fresh 中约 2.5k 个非零 detachedness 节点属于页面/头部/Playwright 注入等基线；滚动与开关详情后只多了 30 个节点、3.4 KB 自大小，没有随 3170 行列表增长。"
+  }
+}

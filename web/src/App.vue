@@ -230,7 +230,13 @@ const stopContent = computed(() =>
 )
 
 async function refreshLogs(reset = true) {
-  await logs.load(tasks.selectedId, { reset, pageSize: app.config.logsPageSize })
+  // 轮询（reset=false）只增量拉最新一页并合并，避免筛选列表每 4 秒重拉几千条；
+  // 用户手动刷新 / 切筛选 / 换任务仍走 reset=true 的全量拉取。
+  await logs.load(tasks.selectedId, {
+    reset,
+    pageSize: app.config.logsPageSize,
+    incremental: !reset,
+  })
 }
 
 /** refreshAll 的 in-flight 合并：并发触发只跑一轮，晚到的触发复用当前轮。 */

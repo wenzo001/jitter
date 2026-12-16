@@ -117,4 +117,35 @@ describe('执行记录的结果筛选', () => {
     await logs.load('t1', { reset: true })
     expect(logs.logs).toHaveLength(0)
   })
+
+  it('筛选列表的周期轮询只拉最新一页并合并，不重新拉 5000 条', async () => {
+    const logs = useLogsStore()
+    logs.outcome = 'success'
+    listLogs.mockResolvedValueOnce({
+      logs: [summaryOf(2), summaryOf(1)],
+      has_more: true,
+      retention_days: 30,
+      matched_total: 2,
+    })
+    await logs.load('t1', { reset: true, pageSize: 50 })
+    expect(listLogs).toHaveBeenLastCalledWith(
+      't1',
+      expect.objectContaining({ outcome: 'success', limit: 5000 }),
+    )
+
+    listLogs.mockClear()
+    listLogs.mockResolvedValueOnce({
+      logs: [summaryOf(3), summaryOf(2)],
+      has_more: true,
+      retention_days: 30,
+      matched_total: 3,
+    })
+    await logs.load('t1', { reset: false, pageSize: 50, incremental: true })
+    expect(listLogs).toHaveBeenCalledWith(
+      't1',
+      expect.objectContaining({ outcome: 'success', limit: 50 }),
+    )
+    expect(logs.logs.map((row) => row.id)).toEqual([3, 2, 1])
+    expect(logs.matchedTotal).toBe(3)
+  })
 })
