@@ -419,6 +419,36 @@ cd D:/fwd/code/Jitter
 
 ## 六、本轮已经做完的事（可以直接接手）
 
+### 6.0.30 v2.1.49 发布记录（执行记录虚拟列表 + 筛选轮询增量，693 MB 内存专项）
+
+发布：tag `v2.1.49`（2026-12-16 12:42 CST），Release 非 draft、非 prerelease，
+5 平台资产齐（共 10 个 ZIP + `.sha256`）。抽查 windows-x64：ZIP SHA-256 与旁车一致，ZIP 内只有 `jitter.exe`。
+主分支 CI #49719441859 全绿，发布流水线 #49719842957 全绿。
+提交：`e2459aa`（perf(ui)：虚拟列表 + 增量轮询 + 基准/报告）、`b8663c7`（chore(release)：prepare v2.1.49）；annotated tag `v2.1.49`。
+
+- **根因（隔离复现）**：`jitter.logsOutcome=success` + `jitter.mergeLogs=false` 持久化后，
+  最大任务约 3170 条日志在启动时全部挂载：旧版 JS heap 428–482 MB、DOM 14.8万–15.1万、
+  listeners 6.8k–6.9k、renderer private 747–817 MB（与 693 MB 截图同量级）；
+  另外筛选模式下 4 秒轮询每轮重拉 5000 条，即使虚拟化后也让 renderer native 内存约 +16 MB/min 上涨。
+  不是对象泄漏：筛选/重置循环后 heap 回到约 28 MB，DOM/listeners 不累积。
+- **修复**：按行虚拟列表（可变行高、只挂视口约 13 行）；日志数组 `shallowRef`；
+  筛选/时间范围列表轮询改为只拉最新一页并合并（仍每 4 秒轮询、上限仍 5000）；
+  行高缓存按查询清空 + 1 万条硬上限；跨标签 scrollTop 同步。
+- **结果（同数据/同浏览器）**：截图场景 heap 428.69→21.27 MB（20.2x）、DOM 148,266→3,131（47.4x）、
+  listeners 6,809→492（13.8x）、renderer private 746.97→155.97 MB（4.8x）；
+  筛选加载场景 481.77→28.89 MB（16.7x）；大列表带来的增量 heap 在截图场景归零、最坏约 94x。
+- **长稳**：60 分钟主长稳 heap 斜率 baseline +0.016 / 修复版 +0.004 MB/min，nodes/listeners 在
+  首次隐藏弹窗/抽屉加载后保持稳定；20 分钟大列表常驻最终构建：heap 22–28 MB、
+  renderer private 157→198 MB（斜率 +1.46 MB/min，与常规页同量级，不再 ~16 MB/min）。
+  detachedness 检查：滚动 + 开关 5 次详情后仅比 fresh 多 30 个节点 / 3.4 KB。
+- **100x 边界**：总内存 ≤7 MB 物理不可达（`about:blank` renderer private 83.5 MB；
+  Jitter 常规页 heap 基线约 24 MB）。100x 只在「大列表增量 heap」口径达到（截图场景归零；
+  最坏路径约 94x）。逐项预算与限制见报告。
+- **测试**：前端 38 文件 282 项、Rust workspace、typecheck、production build、CI 全通过。
+- 详细记录：`docs/design/2026-12-16-frontend-memory-profile.md`；基准脚本 `scripts/frontend-memory-bench.mjs`
+  / `scripts/frontend-memory-soak.mjs`；原始数据 `docs/benchmarks/2026-12-16-frontend-memory/`。
+  生产实例 `D:\下载\jitter` 全程未重启、未升级、未改数据（发布时仍为 v2.1.48）。
+
 ### 6.0.29 v2.1.48 发布记录（设置窗口重做 + 运行日志单滚动 + 全局嵌套滚动清理）
 
 发布：tag `v2.1.48`（2026-12-16 10:15 CST），Release 非 draft、非 prerelease，

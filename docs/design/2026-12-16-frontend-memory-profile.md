@@ -5,6 +5,8 @@
 前后对比、60 分钟长稳与物理下限证明。原始数据在 `docs/benchmarks/2026-12-16-frontend-memory/`，
 复现脚本在 `scripts/frontend-memory-bench.mjs` / `scripts/frontend-memory-soak.mjs`。
 
+> 基线版本：v2.1.48；修复随 v2.1.49 发布：https://github.com/wenzo001/jitter/releases/tag/v2.1.49
+
 ## 一、结论（先看这 6 条）
 
 1. **693 MB 来自两个叠加机制，不是经典的对象泄漏：**
