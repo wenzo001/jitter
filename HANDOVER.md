@@ -419,6 +419,23 @@ cd D:/fwd/code/Jitter
 
 ## 六、本轮已经做完的事（可以直接接手）
 
+### 6.0.29 v2.1.48 发布记录（设置窗口重做 + 运行日志单滚动 + 全局嵌套滚动清理）
+
+发布：tag `v2.1.48`（2026-12-16 10:15 CST），Release 非 draft、非 prerelease，
+5 平台资产齐（共 10 个 ZIP + `.sha256`）。抽查 windows-x64：ZIP SHA-256 与旁车一致，ZIP 内只有 `jitter.exe`。
+主分支 CI #49698817432 全绿，发布流水线 #49699254252 全绿。
+提交：`f753be3`（fix(ui)：设置窗口重做 / 运行日志单滚动 / 全局嵌套滚动清理）、`94b13f3`（chore(release)：prepare v2.1.48）；annotated tag `v2.1.48`。
+
+- **设置窗口**：改为 macOS System Settings 风格（定高窗口、左侧图标导航、分组卡片）；
+  只有当前页签的 `.ant-tabs-content-active` 滚动；手机端切顶部页签，英文页签用 Password / System 收紧；
+  切换页签滚动复位；补 safe-area 顶部偏移。
+- **运行日志**：弹窗定高，工具栏 / 路径 / 页脚固定，只有 `.log-view` 滚动；切换文件、刷新、重开时回到顶部。
+- **全局滚动**：移除 CodeBlock、日志详情 pre、诊断列表/堆栈、设置更新说明、数据库表体的内层 max-height 滚动；
+  数据库改为工具条与分页固定、仅表体滚动（保留 sticky 表头）；模板管理桌面分栏 / 手机单滚动。
+- **验证**：自动化扫描桌面 / 手机所有弹窗与抽屉，未发现嵌套竖向滚动；中文与英文 390 / 375 宽度设置页签均完整显示。
+- **测试**：前端 36 文件 271 项；Rust workspace 655 项；本机 typecheck / test / build 通过。
+- 详细复查记录见 `docs/design/2026-12-16-global-ui-audit.md`；生产实例 `D:\下载\jitter\jitter.exe` 全程未重启、未升级、未改数据。
+
 ### 6.0.28 v2.1.47 发布记录（Apple 风格界面全局重构）
 
 发布：tag `v2.1.47`（2026-12-16 00:26 CST），Release 非 draft、非 prerelease，
