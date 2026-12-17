@@ -1343,6 +1343,79 @@ fn v2_mode_stops_writing_legacy_columns_and_keeps_list_and_detail() {
     close_db();
 }
 
+#[test]
+fn absent_sentinel_bytes_can_still_be_stored_as_real_body() {
+    let _guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = temp_dir();
+    let path = format!("{dir}/sentinel.db");
+    init_db(Some(&path)).expect("init");
+    content_dual_write_enable(true).expect("enable dual write");
+    create_task(&task_input("sentinel"), "t1", 1000).expect("create");
+
+    let special = std::str::from_utf8(jitter_core::content::ABSENT_SENTINEL).expect("utf8");
+    let id = insert_log(&log_input("t1", 100, special)).expect("insert");
+    let detail = get_log(id).expect("detail").expect("exists");
+    assert_eq!(
+        detail.response_body.as_deref(),
+        Some(special),
+        "恰好等于旧哨兵字节的正文不能被当成缺失"
+    );
+
+    cleanup(&path);
+    close_db();
+}
+
+#[test]
+fn historical_mislabeled_v2_failed_row_is_repaired_without_erasing_content() {
+    let _guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = temp_dir();
+    let path = format!("{dir}/repair-v2.db");
+    init_db(Some(&path)).expect("init");
+    content_dual_write_enable(true).expect("enable dual write");
+    create_task(&task_input("repair"), "t1", 1000).expect("create");
+    insert_log(&log_input("t1", 100, "legacy")).expect("legacy row");
+    content_backfill_once().expect("backfill");
+    assert!(content_reconcile(Some(10)).expect("reconcile").ready);
+    content_reads_enable(true).expect("switch reads");
+    content_write_mode_set(ContentWriteMode::V2).expect("switch mode");
+
+    let id = insert_log(&log_input("t1", 200, "new-row")).expect("v2 row");
+    with_connection(|conn| {
+        conn.execute(
+            "UPDATE logs SET content_state = 2, content_error = 'historical mislabel' WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    })
+    .expect("mark failed");
+
+    let batch = content_backfill_batch(Some(64)).expect("repair batch");
+    assert_eq!(batch.processed, 1, "已有内容引用的失败行应当校验修复");
+    assert_eq!(batch.failed, 0);
+    let detail = get_log(id).expect("detail").expect("exists");
+    assert_eq!(
+        detail.response_body.as_deref(),
+        Some("new-row"),
+        "重试失败行不得用空的旧列覆盖 V2 正文"
+    );
+    let state: i64 = with_connection(|conn| {
+        Ok(conn.query_row(
+            "SELECT content_state FROM logs WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?)
+    })
+    .expect("read state");
+    assert_eq!(state, 1, "校验通过后状态必须回到就绪");
+
+    cleanup(&path);
+    close_db();
+}
+
 // ---------------------------------------------------------------------------
 // 10. 性能对照：列表与详情在 1000 / 10000 条下不显著退化
 // ---------------------------------------------------------------------------

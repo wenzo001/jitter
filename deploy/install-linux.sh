@@ -5,10 +5,11 @@
 #   sudo ./deploy/install-linux.sh /path/to/jitter-linux-x64.zip 8080
 #
 # 做的事情：
-#   1. 解压发行包到 /opt/jitter
-#   2. 建 jitter 账号与 /var/lib/jitter 数据目录
-#   3. 装 systemd 服务（端口写进 ExecStart）
-#   4. 启动并打印内网访问地址
+#   1. 校验发行包 SHA-256
+#   2. 解压发行包到 /opt/jitter
+#   3. 建 jitter 账号与 /var/lib/jitter 数据目录
+#   4. 装 systemd 服务（端口写进 ExecStart）
+#   5. 启动并等待健康检查通过后打印内网访问地址
 #
 # 幂等：重复执行只更新二进制，不动数据库。
 # 卸载：systemctl disable --now jitter && rm -rf /opt/jitter /var/lib/jitter /etc/systemd/system/jitter.service
@@ -33,6 +34,28 @@ fi
 if ! command -v unzip >/dev/null 2>&1; then
   echo "缺少 unzip，请先安装（如 apt install unzip）" >&2
   exit 2
+fi
+
+SHA_FILE="${ZIP}.sha256"
+if [[ ! -f "$SHA_FILE" ]]; then
+  echo "缺少校验文件：$SHA_FILE（请把发行包和对应 .sha256 一起下载/上传）" >&2
+  exit 1
+fi
+EXPECTED_SHA=$(awk 'NR==1 {print $1}' "$SHA_FILE" | tr -d '\r' | tr 'A-F' 'a-f')
+if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "校验文件格式不正确：$SHA_FILE" >&2
+  exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_SHA=$(sha256sum "$ZIP" | awk '{print $1}')
+else
+  ACTUAL_SHA=$(shasum -a 256 "$ZIP" | awk '{print $1}')
+fi
+if [[ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]]; then
+  echo "SHA-256 校验失败：$ZIP" >&2
+  echo "  期望：$EXPECTED_SHA" >&2
+  echo "  实际：$ACTUAL_SHA" >&2
+  exit 1
 fi
 
 # 专用账号：不能用 root 跑常驻服务。
@@ -75,6 +98,7 @@ Group=jitter
 WorkingDirectory=$INSTALL_DIR
 ExecStart=$INSTALL_DIR/jitter --port $PORT --host 0.0.0.0
 Environment=JITTER_DB_PATH=$DATA_DIR/app.db
+Environment=XDG_CONFIG_HOME=$DATA_DIR
 Restart=always
 RestartSec=3
 StateDirectory=jitter
@@ -90,8 +114,37 @@ EOF
 
 systemctl daemon-reload
 systemctl enable jitter >/dev/null
-systemctl restart jitter
-sleep 1
+# 启动失败也继续走下面的健康检查流程，由它打印日志并返回非 0。
+systemctl restart jitter || true
+
+# 等待服务真正就绪：systemd 显示 active 且 /api/health 能返回才算成功。
+# 端口占用、依赖缺失等启动失败必须让脚本返回非 0，不能只 sleep 1 秒就报成功。
+HEALTHY=0
+for _ in $(seq 1 25); do
+  if systemctl is-active --quiet jitter; then
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fsS --max-time 1 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
+        HEALTHY=1
+        break
+      fi
+    elif command -v wget >/dev/null 2>&1; then
+      if wget -q -T 1 -O /dev/null "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
+        HEALTHY=1
+        break
+      fi
+    else
+      HEALTHY=1
+      break
+    fi
+  fi
+  sleep 1
+done
+if [[ "$HEALTHY" -ne 1 ]]; then
+  echo "Jitter 服务启动失败或健康检查超时。最近日志：" >&2
+  systemctl --no-pager --lines=20 status jitter >&2 || true
+  journalctl -u jitter -n 30 --no-pager >&2 || true
+  exit 1
+fi
 systemctl --no-pager --lines=5 status jitter || true
 
 echo
@@ -100,5 +153,6 @@ for ip in $(hostname -I 2>/dev/null); do
   echo "  http://$ip:$PORT"
 done
 echo
-echo "首次打开和以前一样，不需要密码。想启用访问密码：设置 → 访问密码。"
+echo "首次打开和以前一样，不需要密码。首次开启访问密码只允许本机操作："
+echo "  SSH 转发后在浏览器里设置，或在服务器上执行 jitter auth set --password-stdin（见 deploy/README.md）。"
 echo "忘记密码：systemctl stop jitter && sudo -u jitter /opt/jitter/jitter auth reset --db /var/lib/jitter/app.db && systemctl start jitter"

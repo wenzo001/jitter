@@ -104,6 +104,23 @@ fn combines_expression_with_status_and_body() {
 }
 
 #[test]
+fn condition_expression_sees_scalar_and_null_json() {
+    let mut input = success(200);
+    input.expect_expr = Some("$json='ok'");
+    input.body = Some(r#""ok""#);
+    assert!(evaluate_success(&input));
+
+    input.expect_expr = Some("$json==null");
+    input.body = Some("null");
+    assert!(evaluate_success(&input), "合法 JSON null 必须能被 $json 比较");
+
+    // 非 JSON 文本仍视为没有解析结果。
+    input.expect_expr = Some("$json==null");
+    input.body = Some("not json");
+    assert!(!evaluate_success(&input));
+}
+
+#[test]
 fn treats_malformed_json_as_missing_paths() {
     let mut input = success(200);
     input.expect_expr = Some("data.code=0");

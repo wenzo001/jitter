@@ -527,6 +527,30 @@ fn read_stage_meta(dir: &Path) -> Option<bool> {
     None
 }
 
+/// 换入主库成功后写入提交标记；启动恢复只认带此标记的证据为已提交。
+/// 标记必须在主库 rename 之后落盘：若在删除旧 WAL/SHM 后、rename 前崩溃，
+/// 没有标记才能让启动恢复回滚证据，而不是误删旧 WAL。
+fn write_commit_marker(dir: &Path) -> Result<(), BackupError> {
+    let tmp = dir.join("committed.tmp");
+    fs::write(&tmp, b"committed\n")?;
+    sync_file(&tmp);
+    fs::rename(&tmp, dir.join("committed"))?;
+    sync_file(dir);
+    Ok(())
+}
+
+fn has_commit_marker(dir: &Path) -> bool {
+    dir.join("committed").is_file()
+}
+
+fn remove_staging_for_evidence(db_path: &Path, dir: &Path) {
+    let Some(op) = dir.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let staging = sidecar_path(db_path, &format!(".restore-staging-{op}"));
+    let _ = fs::remove_file(staging);
+}
+
 /// 把一个证据集（main/wal/shm）**复制**回现场；绝不消耗证据。
 /// 返回按边车命名的错误列表，供调用方决定是否消化证据。
 /// 重试语义：每步都以证据为权威，重跑同一证据集是幂等的，
@@ -733,6 +757,21 @@ fn swap_database_impl(
             rollback_errors.join("；")
         )));
     }
+    // 标记写入失败也不能留下「已换入但未提交」的歧义状态：立刻回滚。
+    if let Err(error) = write_commit_marker(&ev_dir) {
+        let rollback_errors =
+            restore_from_evidence_set(db_path, &ev_main, &ev_wal, &ev_shm, had_live);
+        if rollback_errors.is_empty() {
+            remove_staging_for_evidence(db_path, &ev_dir);
+            let _ = fs::remove_dir_all(&ev_dir);
+            let _ = fs::remove_dir(&root);
+            return Err(error);
+        }
+        return Err(fail(&format!(
+            "{error}；且回滚失败: {}",
+            rollback_errors.join("；")
+        )));
+    }
     Ok(())
 }
 
@@ -759,14 +798,17 @@ pub fn rollback_swap(db_path: &Path) -> Result<bool, BackupError> {
 
     for dir in &ops {
         let Some(had_live) = read_stage_meta(dir) else {
-            errors.push(format!(
-                "恢复证据 {} 的 meta 缺失或损坏，已保留现场",
-                dir.display()
-            ));
+            // meta 未落盘说明还没进入换入步骤，现场库没有被改动；
+            // 只清理这个不完整的证据目录与 staging 中间文件。
+            remove_staging_for_evidence(db_path, dir);
+            if let Err(error) = fs::remove_dir_all(dir) {
+                errors.push(format!("清理不完整恢复证据 {} 失败: {error}", dir.display()));
+            }
             continue;
         };
         if !had_live {
             // 换入前本无现场库：没有需要还原的旧数据，直接消化证据。
+            remove_staging_for_evidence(db_path, dir);
             let _ = fs::remove_dir_all(dir);
             continue;
         }
@@ -778,6 +820,7 @@ pub fn rollback_swap(db_path: &Path) -> Result<bool, BackupError> {
             true,
         );
         if set_errors.is_empty() {
+            remove_staging_for_evidence(db_path, dir);
             if let Err(error) = fs::remove_dir_all(dir) {
                 errors.push(format!("清理恢复证据 {} 失败: {error}", dir.display()));
             }
@@ -822,11 +865,50 @@ pub fn rollback_swap(db_path: &Path) -> Result<bool, BackupError> {
     Ok(restored)
 }
 
+/// 进程启动时处理上一次恢复遗留的未完成证据。
+///
+/// 正常流程在换库后会立刻 finalize/rollback；如果进程在两步之间崩溃，
+/// 下次启动若不处理，之后所有恢复都会因 `unresolved_evidence` 永久失败。
+/// 只有证据目录带提交标记、且现场库通过校验时才 finalize（说明换入已完成）；
+/// 其余情况一律回滚，避免在「旧 WAL 已删、新库尚未换入」的崩溃窗口丢数据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptedRestoreAction {
+    Finalized,
+    RolledBack,
+}
+
+pub fn recover_interrupted_restore(
+    db_path: &Path,
+    supported_schema_version: i64,
+) -> Result<Option<InterruptedRestoreAction>, BackupError> {
+    let root = evidence_root(db_path);
+    let ops = list_op_dirs(&root);
+    let legacy_present = LEGACY_SAFE_SUFFIXES
+        .iter()
+        .any(|suffix| sidecar_path(db_path, suffix).exists());
+    if ops.is_empty() && !legacy_present {
+        return Ok(None);
+    }
+    let all_committed = !ops.is_empty() && ops.iter().all(|dir| has_commit_marker(dir));
+    if all_committed
+        && !legacy_present
+        && validate_database_file(db_path, supported_schema_version).is_ok()
+    {
+        finalize_swap(db_path)?;
+        return Ok(Some(InterruptedRestoreAction::Finalized));
+    }
+    if rollback_swap(db_path)? {
+        return Ok(Some(InterruptedRestoreAction::RolledBack));
+    }
+    Ok(None)
+}
+
 /// 恢复后的库确认初始化成功后，清理换入时保留的恢复证据
 /// （含新式操作目录与旧版固定名副本）。
 pub fn finalize_swap(db_path: &Path) -> Result<(), BackupError> {
     let root = evidence_root(db_path);
     for dir in list_op_dirs(&root) {
+        remove_staging_for_evidence(db_path, &dir);
         if let Err(error) = fs::remove_dir_all(&dir) {
             return Err(fail(&format!("清理 {} 失败: {error}", dir.display())));
         }

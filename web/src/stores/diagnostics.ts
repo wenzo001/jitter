@@ -41,6 +41,8 @@ export const useDiagnosticsStore = defineStore('diagnostics', () => {
    * 迟到的旧失败不得覆盖新成功、也不计入连续失败。
    */
   let healthGeneration = 0
+  /** 最近一次成功响应的轮次：用来判断迟到的旧失败是否已被新成功覆盖。 */
+  let lastSuccessGeneration = 0
   let healthTimer: UseIntervalFnReturn | undefined
   let visibilityStopWatcher: (() => void) | null = null
   let nextId = 1
@@ -108,6 +110,7 @@ export const useDiagnosticsStore = defineStore('diagnostics', () => {
       const data = await getHealth()
       // 迟到响应：更新的一轮已经发起，本轮结果整体作废。
       if (gen !== healthGeneration) return serviceState.value
+      lastSuccessGeneration = gen
       health.value = data
       failures = 0
       lastCheckedAt.value = Date.now()
@@ -119,14 +122,17 @@ export const useDiagnosticsStore = defineStore('diagnostics', () => {
         serviceState.value = 'ok'
       }
     } catch (error) {
-      if (gen !== healthGeneration) return serviceState.value
+      // 如果已有更新一轮成功，迟到的旧失败整体作废。
+      if (lastSuccessGeneration >= gen) return serviceState.value
       failures += 1
       lastCheckedAt.value = Date.now()
       if (failures >= DOWN_THRESHOLD) {
         serviceState.value = 'down'
         health.value = null
       }
-      reportError(translate('diagnostics.sourceHealthCheckFailed'), error)
+      if (gen === healthGeneration) {
+        reportError(translate('diagnostics.sourceHealthCheckFailed'), error)
+      }
     } finally {
       if (gen === healthGeneration) checking.value = false
     }

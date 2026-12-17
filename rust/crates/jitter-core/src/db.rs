@@ -1552,7 +1552,8 @@ pub fn set_task_pause(
     })
 }
 
-pub fn update_task_status(
+/// 切换任务启停状态并清空暂停区间（单条 UPDATE，避免半途失败留下不一致状态）。
+pub fn update_task_status_and_clear_pause(
     id: &str,
     status: TaskStatus,
     next_run_at: Option<i64>,
@@ -1564,7 +1565,13 @@ pub fn update_task_status(
     };
     with_db(|conn, _| {
         conn.execute(
-            "UPDATE tasks SET status = ?1, next_run_at = ?2, updated_at = ?3 WHERE id = ?4",
+            "UPDATE tasks
+                SET status = ?1,
+                    next_run_at = ?2,
+                    paused_from = NULL,
+                    paused_until = NULL,
+                    updated_at = ?3
+              WHERE id = ?4",
             params![text, next_run_at, now, id],
         )?;
         Ok(())
@@ -2107,13 +2114,19 @@ pub fn content_backfill_batch(limit: Option<i64>) -> Result<ContentBackfillBatch
             cursor = 0;
             rows = select_unmigrated_rows(conn, cursor, limit)?;
         }
-        if rows.is_empty() {
-            // 没有待迁移行时回头重试失败行，避免一次失败就永久卡住。
-            rows = select_failed_rows(conn, limit)?;
-            retrying = !rows.is_empty();
-        }
         let mut processed = 0i64;
         let mut failed = 0i64;
+        if rows.is_empty() {
+            // 没有待迁移行时先修复「已有内容引用但被历史误标为失败」的行：
+            // 不能拿它们已经清空的旧列重新回填，否则会把完好的正文覆盖成空内容。
+            let repaired = repair_failed_migrated_rows(conn, limit)?;
+            processed += repaired;
+            if repaired == 0 {
+                // 没有可修复行时再重试只有旧列的失败行，避免一次失败就永久卡住。
+                rows = select_failed_rows(conn, limit)?;
+            }
+            retrying = !rows.is_empty();
+        }
         let mut last_id = cursor;
         for (log_id, content) in &rows {
             if !retrying {
@@ -2203,7 +2216,66 @@ fn select_unmigrated_rows(
     Ok(rows)
 }
 
-/// 选出上次迁移失败的行，稍后重试。
+/// 修复历史上被误标为失败、但内容寻址引用已经存在的行。
+///
+/// 只校验现有引用是否完整可读、且与仍存在的旧列一致；成功就把状态改回 1。
+/// 绝不从旧列重新写入，因为 V2 行的旧列本来就是 NULL。
+fn repair_failed_migrated_rows(conn: &Connection, limit: i64) -> Result<i64, DbError> {
+    let ids: Vec<i64> = {
+        let mut statement = conn.prepare(
+            "SELECT id FROM logs
+              WHERE content_state = 2 AND content_set_id IS NOT NULL
+              ORDER BY id ASC
+              LIMIT ?1",
+        )?;
+        let ids = statement
+            .query_map(params![limit], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids
+    };
+    let mut repaired = 0i64;
+    for log_id in ids {
+        let Ok(resolved) = load_log_content_inner(conn, log_id, true, false) else {
+            continue;
+        };
+        let legacy: Option<(i64, LogContent)> = conn
+            .query_row(
+                "SELECT compacted, request_url, request_method, request_headers, request_body,
+                        response_headers, response_body
+                   FROM logs WHERE id = ?1",
+                params![log_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        LogContent {
+                            request_url: row.get(1)?,
+                            request_method: row.get(2)?,
+                            request_headers: row.get(3)?,
+                            request_body: row.get(4)?,
+                            response_headers: row.get(5)?,
+                            response_body: row.get(6)?,
+                            options_json: None,
+                        },
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((compacted, legacy)) = legacy else {
+            continue;
+        };
+        if compacted == 0 && !content_matches_legacy(&legacy, &resolved) {
+            continue;
+        }
+        conn.execute(
+            "UPDATE logs SET content_state = 1, content_error = NULL WHERE id = ?1",
+            params![log_id],
+        )?;
+        repaired += 1;
+    }
+    Ok(repaired)
+}
+
+/// 选出上次迁移失败、且还没有内容组合引用的旧行，稍后重试。
 fn select_failed_rows(
     conn: &Connection,
     limit: i64,
@@ -2213,6 +2285,7 @@ fn select_failed_rows(
                 response_headers, response_body
            FROM logs
           WHERE content_state = 2
+            AND content_set_id IS NULL
           ORDER BY id ASC
           LIMIT ?1",
     )?;
@@ -2385,7 +2458,12 @@ fn load_log_content_inner(
         (&headers_hash, headers_data, headers_verified),
         (&body_hash, body_data, body_verified),
     ] {
-        if hash.as_str() == absent_hash() {
+        if hash.is_empty() {
+            continue;
+        }
+        // 旧库把缺失哨兵哈希当作「没有正文」。如果同时真的存了一份
+        // 与哨兵相同字节的正文（data 存在），按真实正文读取。
+        if hash == content::legacy_absent_hash() && data.is_none() {
             continue;
         }
         match data {
@@ -2431,15 +2509,19 @@ fn load_log_content_inner(
     Ok(out)
 }
 
-/// 把正文表里的内容还原成文本；缺失哨兵表示这一部分没有正文。
+/// 把正文表里的内容还原成文本；缺失标记表示这一部分没有正文。
 fn body_text(
     bodies: &std::collections::HashMap<String, Vec<u8>>,
     hash: &str,
 ) -> Result<Option<String>, DbError> {
-    if hash == absent_hash() {
+    if hash.is_empty() {
         return Ok(None);
     }
     let Some(bytes) = bodies.get(hash) else {
+        // 旧库的缺失哨兵没有对应 blob，同样表示没有正文。
+        if hash == content::legacy_absent_hash() {
+            return Ok(None);
+        }
         return Err(DbError(format!("正文 {hash} 不存在，无法读取")));
     };
     String::from_utf8(bytes.clone())
@@ -3913,8 +3995,10 @@ pub fn prune_logs(
                       WHERE id IN (
                         SELECT id FROM logs
                          WHERE task_id = ?1
+                           AND kind != 'notify'
                            AND id NOT IN (SELECT id FROM logs
                                            WHERE task_id = ?2
+                                             AND kind != 'notify'
                                            ORDER BY executed_at DESC, id DESC
                                            LIMIT ?3)
                          ORDER BY executed_at
@@ -3923,11 +4007,21 @@ pub fn prune_logs(
                 )? as i64;
             }
         }
-        if by_age + by_count > 0 {
+        // 父日志被清理后，附属通知行不能继续作为孤儿留在库里。
+        let orphaned_notify = conn.execute(
+            "DELETE FROM logs
+              WHERE kind = 'notify'
+                AND parent_log_id IS NOT NULL
+                AND NOT EXISTS (
+                  SELECT 1 FROM logs parent WHERE parent.id = logs.parent_log_id
+                )",
+            [],
+        )? as i64;
+        if by_age + by_count + orphaned_notify > 0 {
             collect_unreferenced_content(conn)?;
         }
         Ok(LogPruneOutcome {
-            deleted: by_age + by_count,
+            deleted: by_age + by_count + orphaned_notify,
             by_age,
             by_count,
         })

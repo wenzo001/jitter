@@ -8,6 +8,35 @@ permissions:
   contents: write
 
 jobs:
+  version:
+    name: "Gate: tag matches code versions"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag equals Cargo and web versions
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not tag.startswith("v"):
+              sys.exit(f"release tag must start with v: {tag}")
+          expected = tag[1:]
+          if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", expected):
+              sys.exit(f"invalid release version in tag: {tag}")
+          cargo = open("rust/Cargo.toml", encoding="utf-8").read()
+          section = re.search(r"(?ms)^\[workspace\.package\]\s*(.*?)(?=^\[|\Z)", cargo)
+          match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', section.group(1)) if section else None
+          cargo_version = match.group(1) if match else None
+          web_version = json.load(open("web/package.json", encoding="utf-8"))["version"]
+          if expected != cargo_version or expected != web_version:
+              sys.exit(
+                  f"version mismatch: tag={expected} rust/Cargo.toml={cargo_version} "
+                  f"web/package.json={web_version}"
+              )
+          print(f"release version verified: {expected}")
+          PY
+
   test:
     name: "Gate: Rust workspace green"
     needs: frontend
@@ -25,6 +54,7 @@ jobs:
 
   frontend:
     name: Build frontend
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

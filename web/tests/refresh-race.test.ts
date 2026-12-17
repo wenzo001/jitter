@@ -144,6 +144,11 @@ describe('App refreshAll：并发合并', () => {
     expect(listTasks).not.toHaveBeenCalled()
     expect(wrapper.find('.login-gate').exists()).toBe(true)
     expect(wrapper.find('.app-shell').exists()).toBe(false)
+
+    // 登录门盖着时切回前台也不能恢复轮询/补刷，否则会持续发 401。
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(listTasks).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
@@ -233,6 +238,42 @@ describe('tasks store：generation 防护', () => {
     gate.resolve({ tasks: [taskFixture('a')] })
     await Promise.all([p1, p2])
     expect(tasks.tasks.map((task) => task.id)).toEqual(['a'])
+  })
+
+  it('连续排序乐观更新并串行请求，旧响应不回滚新顺序', async () => {
+    setActivePinia(createPinia())
+    const tasks = useTasksStore()
+    listTasks.mockResolvedValueOnce({
+      tasks: [taskFixture('a'), taskFixture('b'), taskFixture('c')],
+    })
+    await tasks.load()
+
+    const first = deferred<{ tasks: Task[] }>()
+    const second = deferred<{ tasks: Task[] }>()
+    reorderTasks.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+
+    const p1 = tasks.applyOrder(['b', 'a', 'c'])
+    expect(tasks.tasks.map((task) => task.id)).toEqual(['b', 'a', 'c'])
+    const p2 = tasks.applyOrder(['b', 'c', 'a'])
+    expect(tasks.tasks.map((task) => task.id)).toEqual(['b', 'c', 'a'])
+    await flushPromises()
+    expect(reorderTasks).toHaveBeenCalledTimes(1)
+    expect(reorderTasks).toHaveBeenLastCalledWith(['b', 'a', 'c'])
+
+    // 第一轮响应迟到：第二轮顺序已经生效，不能被它回滚。
+    first.resolve({
+      tasks: [taskFixture('b'), taskFixture('a'), taskFixture('c')],
+    })
+    await flushPromises()
+    expect(reorderTasks).toHaveBeenCalledTimes(2)
+    expect(reorderTasks).toHaveBeenLastCalledWith(['b', 'c', 'a'])
+    expect(tasks.tasks.map((task) => task.id)).toEqual(['b', 'c', 'a'])
+
+    second.resolve({
+      tasks: [taskFixture('b'), taskFixture('c'), taskFixture('a')],
+    })
+    await Promise.all([p1, p2])
+    expect(tasks.tasks.map((task) => task.id)).toEqual(['b', 'c', 'a'])
   })
 })
 

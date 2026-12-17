@@ -22,6 +22,8 @@ use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
 
 pub static ACTUAL_PORT: AtomicU16 = AtomicU16::new(0);
+/// 实际监听地址（绑定具体非回环 IP 时，本机控制请求的来源地址会等于它）。
+pub static ACTUAL_BOUND_IP: OnceLock<std::net::IpAddr> = OnceLock::new();
 
 /// 退出信号：网页「退出应用」按钮与托盘菜单共用一条关停路径。
 static QUIT: OnceLock<CancellationToken> = OnceLock::new();
@@ -275,8 +277,8 @@ fn cleanup_stale_update_dirs() {
 
 /// 启动时写 runtime v2 身份文件（原子替换）并发布进程内身份，
 /// 供第二实例 / 托盘 / 页面激活协议核对。
-fn write_runtime_file(port: u16, db_path: &str) {
-    runtime::publish_runtime_file(port, db_path);
+fn write_runtime_file(port: u16, db_path: &str, host: &str) {
+    runtime::publish_runtime_file(port, db_path, host);
 }
 
 /// 退出时删除 runtime 文件；身份（nonce/pid/startTime）不符就不动它。
@@ -512,6 +514,7 @@ fn run_auth_command(args: &[String], config: &jitter_core::config::AppConfig) ->
     let mut db_path = config.db_path.clone();
     let mut index = 0;
     let mut action: Option<&str> = None;
+    let mut password_stdin = false;
     while index < args.len() {
         let arg = args[index].as_str();
         let (name, inline) = match arg.split_once('=') {
@@ -530,6 +533,7 @@ fn run_auth_command(args: &[String], config: &jitter_core::config::AppConfig) ->
                     return 2;
                 }
             },
+            "--password-stdin" => password_stdin = true,
             "-h" | "--help" => {
                 print_auth_usage();
                 return 0;
@@ -552,6 +556,13 @@ fn run_auth_command(args: &[String], config: &jitter_core::config::AppConfig) ->
     }
     match action {
         Some("reset") => {}
+        Some("set") => {
+            if !password_stdin {
+                eprintln!("auth set 需要从标准输入读取密码：加上 --password-stdin");
+                print_auth_usage();
+                return 2;
+            }
+        }
         Some(action) => {
             eprintln!("未知子命令：auth {action}");
             print_auth_usage();
@@ -562,6 +573,31 @@ fn run_auth_command(args: &[String], config: &jitter_core::config::AppConfig) ->
             print_auth_usage();
             return 2;
         }
+    }
+
+    if action == Some("set") {
+        let mut line = String::new();
+        if let Err(error) = std::io::stdin().read_line(&mut line) {
+            eprintln!("读取标准输入失败：{error}");
+            return 1;
+        }
+        let password = line.trim_end_matches(['\r', '\n']);
+        if let Err(message) = jitter_core::auth::validate_password(password) {
+            eprintln!("密码不符合要求：{message}");
+            return 2;
+        }
+        if let Err(error) = jitter_core::db::init_db(Some(&db_path)) {
+            eprintln!("打开数据库失败（{db_path}）：{error}");
+            return 1;
+        }
+        if let Err(error) = jitter_core::auth::set_password(password) {
+            eprintln!("设置访问密码失败：{error}");
+            return 1;
+        }
+        jitter_core::auth::invalidate_mode_cache();
+        println!("已设置访问密码：{db_path}");
+        println!("如果服务正在运行，请重启它（systemctl restart jitter）让密码模式生效。");
+        return 0;
     }
 
     if let Err(error) = jitter_core::db::init_db(Some(&db_path)) {
@@ -581,8 +617,11 @@ fn run_auth_command(args: &[String], config: &jitter_core::config::AppConfig) ->
 }
 
 fn print_auth_usage() {
-    eprintln!("用法：jitter auth reset [--db <数据库路径>]");
-    eprintln!("  清掉访问密码与全部登录会话，其它数据不动。");
+    eprintln!("用法：");
+    eprintln!("  jitter auth reset [--db <数据库路径>]");
+    eprintln!("    清掉访问密码与全部登录会话，其它数据不动。");
+    eprintln!("  jitter auth set --password-stdin [--db <数据库路径>]");
+    eprintln!("    从标准输入读取一行密码并设置，适合服务器 / 容器首次配置。");
     eprintln!("  不写 --db 时使用当前配置解析出来的数据库路径。");
 }
 
@@ -701,6 +740,8 @@ fn main() {
     config.db_path = jitter_core::config::resolve_db_path_absolute(&base_dir, &config.db_path)
         .to_string_lossy()
         .to_string();
+    // 服务管理命令 / 第二实例交接也需要读取兜底的运行时文件路径。
+    jitter_core::config::set_active_config(config.clone());
 
     // 数据目录切换保护：`data/app.db` 是相对 exe 目录解析的。升级时如果把新版本
     // 解压到了另一个目录，新目录下会新建一个空库，用户看起来就是「任务数据没了」。
@@ -853,6 +894,17 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
         cleanup_old_update_backups(&exe);
     }
 
+    // 上一次恢复如果恰好在换库与 finalize/rollback 之间崩溃，启动时先把
+    // 残留证据处置掉，否则后面的恢复会永久 409。此时数据库连接尚未打开。
+    match jitter_core::backup::recover_interrupted_restore(
+        std::path::Path::new(&db_path),
+        jitter_core::db::SCHEMA_VERSION,
+    ) {
+        Ok(Some(action)) => tracing::warn!("已自动处理上次未完成的恢复证据：{action:?}"),
+        Ok(None) => {}
+        Err(error) => tracing::warn!("处理上次未完成恢复证据失败（保留现场）：{error}"),
+    }
+
     // 数据库。
     let init_path = db_path.clone();
     jitter_core::db::blocking(move || jitter_core::db::init_db(Some(&init_path))).await?;
@@ -932,7 +984,10 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
         }
     };
     ACTUAL_PORT.store(port, Ordering::SeqCst);
-    write_runtime_file(port, &db_path);
+    if let Ok(address) = listener.local_addr() {
+        let _ = ACTUAL_BOUND_IP.set(address.ip());
+    }
+    write_runtime_file(port, &db_path, &host);
     tracing::info!("Jitter 已启动: http://{host}:{port}");
 
     // 托盘（Windows；其它平台为空操作）。

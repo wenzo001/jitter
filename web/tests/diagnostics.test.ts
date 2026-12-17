@@ -250,6 +250,27 @@ describe('stores/diagnostics', () => {
     expect(diagnostics.entries).toHaveLength(0)
   })
 
+  it('没有新成功覆盖时，旧轮次失败仍计入连续失败并触发 down', async () => {
+    const a = deferred<HealthInfo>()
+    const b = deferred<HealthInfo>()
+    getHealth.mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise)
+    const diagnostics = useDiagnosticsStore()
+
+    const pa = diagnostics.checkHealth()
+    const pb = diagnostics.checkHealth()
+    const netError = new ApiError('连不上', 0, { kind: 'network' })
+
+    // 较早一轮先失败（此时更新一轮还没成功，不能丢弃失败计数）。
+    a.reject(netError)
+    await pa
+    expect(diagnostics.serviceState).not.toBe('down')
+
+    b.reject(netError)
+    await pb
+    expect(diagnostics.serviceState).toBe('down')
+    expect(diagnostics.checking).toBe(false)
+  })
+
   it('迟到的成功响应不覆盖更新一轮的成功结果', async () => {
     const a = deferred<HealthInfo>()
     const b = deferred<HealthInfo>()

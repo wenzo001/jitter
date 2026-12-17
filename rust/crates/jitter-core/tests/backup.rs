@@ -821,6 +821,97 @@ fn swap_finalizes_by_discarding_safety_copy() {
 }
 
 #[test]
+fn startup_recovery_finalizes_a_completed_swap_and_unblocks_future_restores() {
+    let dir = fresh_dir("restore-recover-finalize");
+    let db_path = dir.join("app.db");
+    make_valid_db(&db_path, 0);
+    insert_task(&db_path, "old");
+    let source = dir.join("source.db");
+    make_valid_db(&source, 0);
+    insert_task(&source, "new");
+
+    backup::swap_database(&db_path, &source).expect("swap");
+    assert!(!op_dirs(&db_path).is_empty(), "swap 后应该保留证据");
+
+    let action = backup::recover_interrupted_restore(&db_path, backup::DEFAULT_SUPPORTED_SCHEMA_VERSION)
+        .expect("recover")
+        .expect("evidence existed");
+    assert_eq!(action, backup::InterruptedRestoreAction::Finalized);
+    assert!(has_task(&db_path, "new"), "恢复成功的新库应保留");
+    assert!(op_dirs(&db_path).is_empty(), "恢复完成后证据应被清理");
+
+    // 后续恢复不再被 unresolved_evidence 永久拒绝。
+    let source2 = dir.join("source2.db");
+    make_valid_db(&source2, 0);
+    insert_task(&source2, "again");
+    backup::swap_database(&db_path, &source2).expect("second swap allowed");
+    backup::finalize_swap(&db_path).expect("finalize");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn startup_recovery_rolls_back_uncommitted_evidence_and_restores_old_wal() {
+    let dir = fresh_dir("restore-recover-uncommitted");
+    let db_path = dir.join("app.db");
+    make_valid_db(&db_path, 0);
+    insert_task(&db_path, "old");
+
+    // 模拟在「删掉旧 WAL/SHM、尚未 replace」时崩溃：证据完整，但没有提交标记，
+    // 现场主库仍可打开，却缺少 WAL 里的未合并数据。
+    let op = "crash-before-replace";
+    let ev_dir = evidence_root(&db_path).join(op);
+    fs::create_dir_all(&ev_dir).expect("evidence dir");
+    fs::copy(&db_path, ev_dir.join("db")).expect("copy old db");
+    fs::write(ev_dir.join("wal"), b"old wal data").expect("write wal evidence");
+    fs::write(ev_dir.join("shm"), b"old shm data").expect("write shm evidence");
+    fs::write(ev_dir.join("meta"), "had_live=1\nstage=staged\n").expect("write staged meta");
+    let staging = dir.join(format!("app.db.restore-staging-{op}"));
+    fs::write(&staging, b"leftover backup copy").expect("write staging leftover");
+
+    let action =
+        backup::recover_interrupted_restore(&db_path, backup::DEFAULT_SUPPORTED_SCHEMA_VERSION)
+            .expect("recover")
+            .expect("evidence existed");
+    assert_eq!(action, backup::InterruptedRestoreAction::RolledBack);
+    assert_eq!(
+        fs::read(dir.join("app.db-wal")).expect("live wal restored"),
+        b"old wal data",
+        "未提交的换入必须回滚并恢复旧 WAL"
+    );
+    assert_eq!(
+        fs::read(dir.join("app.db-shm")).expect("live shm restored"),
+        b"old shm data"
+    );
+    assert!(!ev_dir.exists(), "回滚成功后证据目录应被清理");
+    assert!(!staging.exists(), "旧 staging 中间文件必须清理");
+    assert!(has_task(&db_path, "old"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn startup_recovery_rolls_back_when_the_restored_live_db_is_broken() {
+    let dir = fresh_dir("restore-recover-rollback");
+    let db_path = dir.join("app.db");
+    make_valid_db(&db_path, 0);
+    insert_task(&db_path, "old");
+    let source = dir.join("source.db");
+    make_valid_db(&source, 0);
+    insert_task(&source, "new");
+
+    backup::swap_database(&db_path, &source).expect("swap");
+    // 模拟换入后的新库损坏（无法通过启动校验）。
+    fs::write(&db_path, b"not a sqlite database").expect("corrupt live db");
+
+    let action = backup::recover_interrupted_restore(&db_path, backup::DEFAULT_SUPPORTED_SCHEMA_VERSION)
+        .expect("recover")
+        .expect("evidence existed");
+    assert_eq!(action, backup::InterruptedRestoreAction::RolledBack);
+    assert!(has_task(&db_path, "old"), "现场库损坏时必须回滚到旧库");
+    assert!(op_dirs(&db_path).is_empty(), "回滚成功后证据应被消化");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn finalize_swap_returns_first_delete_error_and_preserves_other_evidence() {
     let dir = fresh_dir("swap-finalize-error");
     let db_path = dir.join("app.db");

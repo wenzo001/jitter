@@ -339,6 +339,43 @@ fn an_old_plan_is_recorded_as_missed() {
 }
 
 #[test]
+fn recovery_skips_a_future_plan_that_falls_inside_a_pause() {
+    let moment = now();
+    let pause = PauseInterval {
+        from: start_of_local_day(moment, 0),
+        until: start_of_local_day(moment, 2),
+    };
+    let planned = start_of_local_day(moment, 1) + 60 * SECOND;
+    let plan = plan_schedule_recovery(
+        moment,
+        &interval_spec(3600, 0),
+        Some(planned),
+        Some(pause),
+        &mut fixed(0.0),
+    )
+    .expect("plan");
+    assert!(plan.target >= pause.until, "恢复不能把任务排进暂停日");
+
+    let daily = build_schedule(&map(json!({
+        "window_start": "23:50",
+        "window_end": "00:10",
+    })))
+    .expect("daily");
+    let daily_plan = plan_schedule_recovery(
+        moment,
+        &daily,
+        Some(planned),
+        Some(pause),
+        &mut fixed(0.0),
+    )
+    .expect("daily recovery");
+    assert!(
+        daily_plan.target >= pause.until,
+        "daily 恢复目标不能在暂停日"
+    );
+}
+
+#[test]
 fn a_future_plan_is_kept_as_is() {
     let moment = now();
     let future = moment + 5 * MINUTE;

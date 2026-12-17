@@ -72,12 +72,9 @@ pub fn evaluate_success(input: &SuccessInput<'_>) -> bool {
         if input.truncated {
             return false;
         }
-        let json: Json = input
-            .body
-            .and_then(|text| serde_json::from_str(text).ok())
-            .unwrap_or(Json::Null);
+        let json = input.body.and_then(|text| serde_json::from_str::<Json>(text).ok());
         let context = crate::condition::ConditionContext {
-            json: if json.is_null() { None } else { Some(json) },
+            json,
             status: Some(status),
             body: input.body.map(str::to_string),
         };
@@ -141,12 +138,9 @@ pub fn evaluate_precheck(input: &PrecheckInput<'_>) -> PrecheckVerdict {
                 reason: "条件检查的响应体超过上限被截断，条件表达式无法判断".to_string(),
             };
         }
-        let json: Json = input
-            .body
-            .and_then(|text| serde_json::from_str(text).ok())
-            .unwrap_or(Json::Null);
+        let json = input.body.and_then(|text| serde_json::from_str::<Json>(text).ok());
         let context = crate::condition::ConditionContext {
-            json: if json.is_null() { None } else { Some(json) },
+            json,
             status: Some(status),
             body: input.body.map(str::to_string),
         };
@@ -207,8 +201,8 @@ pub fn parse_request_options(raw: Option<&str>) -> RequestOptions {
         return RequestOptions::default();
     };
     let mut options = RequestOptions::default();
-    if record.get("insecure") == Some(&Json::Bool(true)) {
-        options.insecure = Some(true);
+    if let Some(insecure) = record.get("insecure").and_then(|value| value.as_bool()) {
+        options.insecure = Some(insecure);
     }
     match record.get("redirect").and_then(|value| value.as_str()) {
         Some("follow") => options.redirect = Some(crate::types::RedirectMode::Follow),
@@ -929,6 +923,17 @@ async fn perform_request(
     }
 }
 
+/// 测试请求的超时上限必须压过请求自身显式配置的超时（例如 curl `-m 3600`）。
+fn apply_timeout_cap(options: &mut RequestOptions, timeout_cap: Option<i64>) {
+    let Some(cap) = timeout_cap.filter(|cap| *cap > 0) else {
+        return;
+    };
+    options.timeout_ms = Some(match options.timeout_ms {
+        Some(existing) if existing > 0 => existing.min(cap),
+        _ => cap,
+    });
+}
+
 /// 走正式传输链路发送一个 `RequestSpec`：正式执行（`timeout_cap = None`，
 /// 跟随全局超时）与测试台（`timeout_cap = Some(TEST_REQUEST_TIMEOUT_MS)`）共用。
 /// TLS 行为保持现状：任务级 `-k`（`options.insecure`）优先，未指定时跟随
@@ -940,11 +945,7 @@ pub async fn execute_request(
 ) -> ExecutedRequest {
     let config = get_active_config();
     let mut options = request.options.clone().unwrap_or_default();
-    if let Some(cap) = timeout_cap {
-        if options.timeout_ms.is_none() {
-            options.timeout_ms = Some(cap);
-        }
-    }
+    apply_timeout_cap(&mut options, timeout_cap);
     let headers_text = Json::Object(request.headers.clone()).to_string();
     let default_insecure = crate::db::blocking(|| Ok(crate::db::get_skip_tls_verify()))
         .await
@@ -1689,5 +1690,39 @@ mod tests {
         let options = spec.options.unwrap();
         assert_eq!(options.timeout_ms, Some(1234));
         assert_eq!(options.insecure, Some(true));
+
+        // 显式保存的 insecure=false 不能被忽略，否则会回落到全局跳过校验。
+        let spec = request_spec(
+            "http://x",
+            "GET",
+            None,
+            None,
+            Some(r#"{"insecure":false}"#),
+        );
+        assert_eq!(spec.options.unwrap().insecure, Some(false));
+    }
+
+    #[test]
+    fn timeout_cap_clamps_explicit_request_timeout() {
+        let mut options = RequestOptions {
+            timeout_ms: Some(3_600_000),
+            ..Default::default()
+        };
+        apply_timeout_cap(&mut options, Some(TEST_REQUEST_TIMEOUT_MS));
+        assert_eq!(options.timeout_ms, Some(TEST_REQUEST_TIMEOUT_MS));
+
+        let mut options = RequestOptions {
+            timeout_ms: Some(1_000),
+            ..Default::default()
+        };
+        apply_timeout_cap(&mut options, Some(TEST_REQUEST_TIMEOUT_MS));
+        assert_eq!(options.timeout_ms, Some(1_000), "更短的用户超时保持不变");
+
+        let mut options = RequestOptions {
+            timeout_ms: Some(0),
+            ..Default::default()
+        };
+        apply_timeout_cap(&mut options, Some(TEST_REQUEST_TIMEOUT_MS));
+        assert_eq!(options.timeout_ms, Some(TEST_REQUEST_TIMEOUT_MS));
     }
 }

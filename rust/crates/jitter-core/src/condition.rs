@@ -741,7 +741,13 @@ fn lookup_identifier(name: &str, context: &ConditionContext) -> Value {
             .clone()
             .map(Value::Str)
             .unwrap_or(Value::Missing),
-        "$json" => return context.json.clone().map(Value::Json).unwrap_or(Value::Missing),
+        "$json" => {
+            return context
+                .json
+                .as_ref()
+                .map(json_to_value)
+                .unwrap_or(Value::Missing)
+        }
         _ => {}
     }
     if let Some(Json::Object(map)) = &context.json {

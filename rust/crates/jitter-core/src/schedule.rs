@@ -9,8 +9,8 @@ use serde_json::{Map, Value as Json};
 
 use crate::window::{
     next_window_start_after, parse_window, plan_after_run_with_pause, plan_paused, plan_recovery,
-    plan_with_pause, start_of_local_day, window_instance_at, PauseInterval, RecoveryReason,
-    WindowError, WindowSpec,
+    plan_resume_window, plan_with_pause, start_of_local_day, window_instance_at, PauseInterval,
+    RecoveryReason, WindowError, WindowSpec,
 };
 
 pub const SCHEDULE_KIND_DAILY: &str = "daily";
@@ -480,14 +480,32 @@ pub fn plan_schedule_recovery(
     if spec.kind == ScheduleKind::Daily {
         let window = spec.window.as_ref().ok_or_else(|| ScheduleError("窗口配置缺失".to_string()))?;
         let plan = plan_recovery(now, next_run_at, window, rng);
+        // 恢复出来的目标如果落在暂停日，跳到恢复日自己的窗口。
+        let target = if plan_paused(plan.target, window, pause) {
+            match pause {
+                Some(pause) if pause.until > pause.from => plan_resume_window(pause.until, window, rng),
+                _ => plan.target,
+            }
+        } else {
+            plan.target
+        };
         return Ok(PlanResult {
-            target: plan.target,
+            target,
             missed_planned_at: plan.missed,
         });
     }
 
     if let Some(planned) = next_run_at {
         if planned > now {
+            if schedule_plan_paused(planned, spec, pause) {
+                let resume_from = pause
+                    .map(|pause| (pause.until - 1).max(now))
+                    .unwrap_or(now);
+                return Ok(PlanResult {
+                    target: skip_paused_days(resume_from, spec, pause, rng),
+                    missed_planned_at: None,
+                });
+            }
             return Ok(PlanResult {
                 target: planned,
                 missed_planned_at: None,
@@ -495,8 +513,17 @@ pub fn plan_schedule_recovery(
         }
         if !is_missed_non_daily(now, planned, spec) {
             // 还在容差窗口内：尽快执行它，而不是丢掉只是晚了几毫秒/几秒的一次。
+            let target = now.max(planned);
+            let target = if schedule_plan_paused(target, spec, pause) {
+                let resume_from = pause
+                    .map(|pause| (pause.until - 1).max(now))
+                    .unwrap_or(now);
+                skip_paused_days(resume_from, spec, pause, rng)
+            } else {
+                target
+            };
             return Ok(PlanResult {
-                target: now.max(planned),
+                target,
                 missed_planned_at: None,
             });
         }

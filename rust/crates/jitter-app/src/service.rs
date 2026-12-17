@@ -80,8 +80,8 @@ pub fn running_instance() -> Result<Option<RuntimeRecord>, String> {
     }
 }
 
-/// 该端口上的 Jitter 是否活着。
-fn healthy(port: u16) -> bool {
+/// 该实例上的 Jitter 是否活着（使用运行时文件记录的实际监听地址）。
+fn healthy(record: &RuntimeRecord) -> bool {
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(1500))
         .no_proxy()
@@ -91,20 +91,20 @@ fn healthy(port: u16) -> bool {
         Err(_) => return false,
     };
     client
-        .get(format!("http://127.0.0.1:{port}/api/health"))
+        .get(format!("{}/api/health", record.base_url()))
         .send()
         .map(|response| response.status().is_success())
         .unwrap_or(false)
 }
 
-fn health_info(port: u16) -> Option<serde_json::Value> {
+fn health_info(record: &RuntimeRecord) -> Option<serde_json::Value> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(1500))
         .no_proxy()
         .build()
         .ok()?;
     client
-        .get(format!("http://127.0.0.1:{port}/api/health"))
+        .get(format!("{}/api/health", record.base_url()))
         .send()
         .ok()?
         .json::<serde_json::Value>()
@@ -115,14 +115,14 @@ fn health_info(port: u16) -> Option<serde_json::Value> {
 ///
 /// 判断依据：受保护的数据接口在未登录时是 401，未开启密码时是 200。
 /// 只发一次 GET、不读响应体，够用且不碰任何数据。
-fn access_password_enabled(port: u16) -> Option<bool> {
+fn access_password_enabled(record: &RuntimeRecord) -> Option<bool> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(1500))
         .no_proxy()
         .build()
         .ok()?;
     let response = client
-        .get(format!("http://127.0.0.1:{port}/api/tasks"))
+        .get(format!("{}/api/tasks", record.base_url()))
         .send()
         .ok()?;
     Some(response.status().as_u16() == 401)
@@ -164,7 +164,7 @@ fn send_control(record: &RuntimeRecord, action: &str) -> Result<(), String> {
         .build()
         .map_err(|error| format!("创建本地客户端失败：{error}"))?;
     let response = client
-        .post(format!("http://127.0.0.1:{}{CONTROL_PATH}", record.port))
+        .post(format!("{}{CONTROL_PATH}", record.base_url()))
         .json(&serde_json::json!({ "action": action, "nonce": record.nonce }))
         .send()
         .map_err(|error| format!("无法连接正在运行的 Jitter（端口 {}）：{error}", record.port))?;
@@ -182,7 +182,7 @@ fn send_control(record: &RuntimeRecord, action: &str) -> Result<(), String> {
 fn wait_until_stopped(record: &RuntimeRecord) -> bool {
     let deadline = Instant::now() + STOP_TIMEOUT;
     while Instant::now() < deadline {
-        let still_healthy = healthy(record.port);
+        let still_healthy = healthy(record);
         // Windows 上没有廉价且无依赖的「进程是否还在」判断（pid_alive 返回 None）。
         // 那时以 HTTP 是否还应答为准——端口不再应答就等于服务停了，
         // 这跟运维的直觉一致，也不会让 stop 永远等满超时。
@@ -202,8 +202,8 @@ fn wait_until_started(previous_pid: Option<u32>) -> Option<(RuntimeRecord, serde
     let deadline = Instant::now() + START_TIMEOUT;
     while Instant::now() < deadline {
         if let Ok(Some(record)) = running_instance() {
-            if Some(record.pid) != previous_pid && healthy(record.port) {
-                if let Some(info) = health_info(record.port) {
+            if Some(record.pid) != previous_pid && healthy(&record) {
+                if let Some(info) = health_info(&record) {
                     return Some((record, info));
                 }
             }
@@ -224,12 +224,21 @@ fn wait_until_started(previous_pid: Option<u32>) -> Option<(RuntimeRecord, serde
 /// - Windows 用 `DETACHED_PROCESS`；
 /// - 新进程会带着「等旧进程让出端口与单实例锁」的环境变量启动（既有交接机制）。
 pub fn spawn_replacement() -> Result<u32, String> {
+    spawn_replacement_with_io(true)
+}
+
+/// 托盘等无控制台场景使用：同样的参数/脱离逻辑，只是不继承标准输出。
+pub fn spawn_replacement_silent() -> Result<u32, String> {
+    spawn_replacement_with_io(false)
+}
+
+fn spawn_replacement_with_io(inherit_stdio: bool) -> Result<u32, String> {
     let exe = std::env::current_exe().map_err(|error| format!("无法定位可执行文件：{error}"))?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     // 继承标准输出：systemd / journald 下重启后日志还能接到原来的流里，
     // 而不是从这一刻起只剩文件日志。
     let db_path = jitter_core::config::get_active_config().db_path;
-    spawn_detached(&exe, &args, Some(&db_path), None, true)
+    spawn_detached(&exe, &args, Some(&db_path), None, inherit_stdio)
 }
 
 /// 后台启动一个 Jitter（`jitter start` 用）：参数是命令行剩下的部分。
@@ -381,7 +390,7 @@ pub fn run(command: ServiceCommand, extra_args: &[String], config: &AppConfig) -
 
 fn start(args: &[String], config: &AppConfig) -> i32 {
     match running_instance() {
-        Ok(Some(record)) if healthy(record.port) => {
+        Ok(Some(record)) if healthy(&record) => {
             println!(
                 "Jitter 已在运行：pid {}，端口 {}，数据库 {}",
                 record.pid, record.port, record.db_path
@@ -411,7 +420,7 @@ fn start(args: &[String], config: &AppConfig) -> i32 {
                 info.get("version").and_then(|v| v.as_str()).unwrap_or("?"),
                 record.port
             );
-            println!("访问地址：http://127.0.0.1:{}", record.port);
+            println!("访问地址：{}", record.base_url());
             println!("数据库：{}", record.db_path);
             println!("日志：{}", jitter_core::logging::log_dir(&config.db_path).display());
             println!("停止：jitter stop ｜ 重启：jitter restart ｜ 状态：jitter status");
@@ -516,7 +525,7 @@ fn status() -> i32 {
             return 1;
         }
     };
-    let info = health_info(record.port);
+    let info = health_info(&record);
     let alive = pid_alive(record.pid);
     if let Some(info) = info {
         let version = info.get("version").and_then(|v| v.as_str()).unwrap_or("?");
@@ -528,13 +537,13 @@ fn status() -> i32 {
         println!("状态：运行中");
         println!("  实例：{}", record.instance);
         println!("  PID：{}", record.pid);
-        println!("  端口：{}（http://127.0.0.1:{}）", record.port, record.port);
+        println!("  端口：{}（{}）", record.port, record.base_url());
         println!("  版本：{version}");
         println!("  已运行：{uptime}");
         println!("  数据库：{}", record.db_path);
         println!(
             "  访问密码：{}",
-            match access_password_enabled(record.port) {
+            match access_password_enabled(&record) {
                 Some(true) => "已开启（浏览器首次访问需输入密码）",
                 Some(false) => "未开启",
                 None => "未知",
@@ -553,7 +562,10 @@ fn status() -> i32 {
                 None => "未知",
             }
         );
-        println!("  清理：确认没有进程后删除 {}", runtime::runtime_file_path().display());
+        println!(
+            "  清理：确认没有进程后删除 {}",
+            runtime::resolved_runtime_file_path().display()
+        );
         3
     }
 }

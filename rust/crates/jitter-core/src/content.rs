@@ -31,11 +31,17 @@ pub fn blob_hash(bytes: &[u8]) -> String {
     crate::updater::sha256_hex(bytes)
 }
 
-/// 「缺失正文」的哨兵哈希。
+/// 「缺失正文」的标记。
 ///
-/// 结果缓存起来：这个值每次读日志都会用到，而 SHA-256 在未优化的构建里
-/// 并不便宜，不能反复算。
+/// 真实正文的哈希永远是 64 位小写十六进制，空串不可能与任何真实哈希冲突。
+/// 早期版本把 `ABSENT_SENTINEL` 的 SHA-256 当作缺失标记；这里保留旧值的
+/// 识别入口，仅用于读取旧数据库（见 [`legacy_absent_hash`]）。
 pub fn absent_hash() -> &'static str {
+    ""
+}
+
+/// 早期版本使用的缺失哨兵哈希，只读兼容旧库。
+pub fn legacy_absent_hash() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
     HASH.get_or_init(|| blob_hash(ABSENT_SENTINEL)).as_str()
 }

@@ -233,6 +233,27 @@ fn ternary_expressions() {
 }
 
 #[test]
+fn dollar_json_handles_scalar_and_null_values() {
+    assert!(eval_json("$json='ok'", json!("ok")));
+    assert!(eval_json("$json.length=2", json!("ok")));
+    assert!(eval_json("$json=42", json!(42)));
+    assert!(eval_json("$json+1=43", json!(42)));
+    assert!(eval_json("$json=true", json!(true)));
+    assert!(eval_json("$json===true", json!(true)));
+    assert!(eval_json("$json==null", json!(null)));
+    assert!(eval_json("$json===null", json!(null)));
+    assert!(!eval_json("$json!=null", json!(null)));
+
+    // 非 JSON 文本仍然没有 $json，不能伪装成 JSON null。
+    let non_json = ConditionContext {
+        json: None,
+        status: Some(200),
+        body: Some("plain text".to_string()),
+    };
+    assert!(!evaluate_condition("$json==null", &non_json));
+}
+
+#[test]
 fn meta_variables() {
     assert!(eval_json("$status=200", success_body()));
     assert!(eval_json("$status>=200 && $status<300", success_body()));

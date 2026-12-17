@@ -41,7 +41,6 @@ pub fn tray_action_for(button: TrayButton, click: TrayClick) -> TrayAction {
 
 #[cfg(windows)]
 mod imp {
-    use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use muda::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem};
@@ -196,35 +195,17 @@ mod imp {
         });
     }
 
-    /// 重启：子进程等待单实例锁交接，不走 cmd 辅助脚本。
+    /// 重启：复用 service 的统一脱离式启动器；启动失败时保留旧进程。
     fn restart_app(quit: &CancellationToken) {
-        let Some(current) = jitter_core::system::get_binary_path() else {
-            quit.cancel();
-            return;
-        };
-        let mut command = Command::new(&current);
-        command
-            .args(std::env::args().skip(1))
-            .env(
-                jitter_core::updater::STARTUP_HANDOFF_ENV,
-                jitter_core::updater::startup_handoff_ms().to_string(),
-            )
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let db_path = jitter_core::config::get_active_config().db_path;
-        if !db_path.trim().is_empty() {
-            command.env(jitter_core::config::DB_PATH_ENV, db_path);
+        match crate::service::spawn_replacement_silent() {
+            Ok(pid) => {
+                tracing::info!("托盘发起重启，已拉起替代进程 pid {pid}");
+                quit.cancel();
+            }
+            Err(error) => {
+                tracing::warn!("启动重启实例失败，继续保留当前进程: {error}");
+            }
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0000_0008); // DETACHED_PROCESS
-        }
-        if let Err(error) = command.spawn() {
-            tracing::warn!("启动重启实例失败: {error}");
-        }
-        quit.cancel();
     }
 
     /// 程序生成的图标：紫→蓝渐变圆角方块 + 白色圆环（4× 超采样抗锯齿）。

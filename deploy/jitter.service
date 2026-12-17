@@ -16,6 +16,8 @@ WorkingDirectory=/opt/jitter
 ExecStart=/opt/jitter/jitter --port 8080 --host 0.0.0.0
 
 Environment=JITTER_DB_PATH=/var/lib/jitter/app.db
+# runtime / 上次数据库记录写在 $XDG_CONFIG_HOME/jitter 下；放到可写数据目录里。
+Environment=XDG_CONFIG_HOME=/var/lib/jitter
 
 Restart=always
 RestartSec=3

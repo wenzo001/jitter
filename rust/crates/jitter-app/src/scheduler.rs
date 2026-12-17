@@ -467,51 +467,17 @@ async fn schedule_recovered_task(task_id: &str) {
     arm_timer_inner(task.id.clone(), plan.target, task.next_run_at, None).await;
 }
 
-/// 暂停结束时刻的定点恢复。
-pub async fn schedule_resume(task_id: &str, resume_at: i64) {
+/// 按已经持久化、已经算好的目标时刻定点排期。
+///
+/// 暂停恢复 / 取消暂停时调用方已经用 `plan_schedule_new` 算好并写入了
+/// `next_run_at`，这里必须直接在该时刻触发，不能到点后再 `schedule_new_task`
+/// 重新计算（循环任务会因此晚一个周期）。
+pub async fn schedule_resume(task_id: &str, target: i64) {
     if SWEEP_STOP.load(Ordering::SeqCst) {
         return;
     }
-    let delay = (resume_at - executor::now_ms()).max(0) as u64;
-    let id = task_id.to_string();
-    let resume_id = id.clone();
-    let generation = NEXT_TIMER_GENERATION.fetch_add(1, Ordering::SeqCst);
-    let (start_tx, start_rx) = oneshot::channel();
-    let handle = tokio::spawn(async move {
-        let _ = start_rx.await;
-        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-        let current = {
-            let mut guard = state().lock().expect("state");
-            if guard
-                .timers
-                .get(&resume_id)
-                .is_some_and(|timer| timer.generation == generation)
-            {
-                guard.timers.remove(&resume_id);
-                guard.schedule_generations.remove(&resume_id);
-                true
-            } else {
-                false
-            }
-        };
-        if current {
-            schedule_new_task(&resume_id).await;
-        }
-    });
-    let mut guard = state().lock().expect("state");
-    if SWEEP_STOP.load(Ordering::SeqCst) {
-        handle.abort();
-        return;
-    }
-    if let Some(old) = guard
-        .timers
-        .insert(id.clone(), ScheduledTimer { handle, generation })
-    {
-        old.handle.abort();
-    }
-    guard.schedule_generations.insert(id, generation);
-    drop(guard);
-    let _ = start_tx.send(());
+    // 目标值已经写入数据库；expected 传同一个值，只做一次一致性确认。
+    arm_timer_inner(task_id.to_string(), target, Some(target), None).await;
 }
 
 pub fn cancel_schedule(task_id: &str) {

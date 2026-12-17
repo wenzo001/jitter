@@ -57,6 +57,8 @@ export const useLogsStore = defineStore('logs', () => {
 
   const detailCache = new Map<number, LogDetail>()
   const detailLoading = new Map<number, Promise<LogDetail | null>>()
+  /** 详情缓存代际：清空/恢复备份后，在途旧响应不能回填缓存。 */
+  let detailEpoch = 0
 
   let cursor: { executedAt: number; id: number } | null = null
   let epoch = 0
@@ -87,6 +89,9 @@ export const useLogsStore = defineStore('logs', () => {
     error.value = ''
     lastQuery = null
     epoch += 1
+    detailEpoch += 1
+    detailCache.clear()
+    detailLoading.clear()
   }
 
   async function load(
@@ -132,6 +137,8 @@ export const useLogsStore = defineStore('logs', () => {
     const restarting = reset || identityChanged
     if (identityChanged) {
       logs.value = []
+      // 旧任务的错误提示不能继续遮住新任务的加载状态。
+      error.value = ''
       cursor = null
       currentTaskId = taskId
       currentOutcome = requestedOutcome
@@ -231,9 +238,13 @@ export const useLogsStore = defineStore('logs', () => {
     if (cached) return cached
     const pending = detailLoading.get(id)
     if (pending) return pending
-    const request = (async () => {
+    const myEpoch = detailEpoch
+    let request!: Promise<LogDetail | null>
+    request = (async () => {
       try {
         const data = await getLogDetail(id)
+        // 清空/恢复备份后，旧数据库的在途响应不得进入新缓存。
+        if (myEpoch !== detailEpoch) return null
         if (data?.log) {
           detailCache.set(id, data.log)
           while (detailCache.size > 40) {
@@ -245,7 +256,9 @@ export const useLogsStore = defineStore('logs', () => {
         }
         return null
       } finally {
-        detailLoading.delete(id)
+        if (myEpoch === detailEpoch && detailLoading.get(id) === request) {
+          detailLoading.delete(id)
+        }
       }
     })()
     detailLoading.set(id, request)

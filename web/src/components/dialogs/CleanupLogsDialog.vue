@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { CleanupPreview, CleanupResult } from '@/types/system'
 import { cleanupLogs, cleanupPreview } from '@/api/system'
@@ -38,11 +38,19 @@ const error = ref('')
 const result = ref<CleanupResult | null>(null)
 /** 清理范围：只清当前任务，还是清全部任务。 */
 const scope = ref<CleanupScope>('all')
-/** 打开弹窗时抑制 scope 的 watch，避免同一次打开拉两遍预检。 */
-let suppressScopeWatch = false
+/** 当前预览数据对应的范围；范围变化后旧预览立即失效。 */
+const previewFor = ref<{ scope: CleanupScope; taskId: string | null } | null>(null)
+/** 预览请求序号：范围切换/关闭弹窗后，迟到的旧响应不能覆盖当前状态。 */
+let previewRequest = 0
 
 /** 实际生效的任务范围：选「全部任务」时不带 task_id。 */
 const effectiveTaskId = computed(() => effectiveCleanupTaskId(scope.value, props.taskId))
+const previewMatchesScope = computed(
+  () =>
+    preview.value !== null &&
+    previewFor.value?.scope === scope.value &&
+    previewFor.value?.taskId === effectiveTaskId.value,
+)
 
 const scopeLabel = computed(() =>
   scope.value === 'task' && props.taskName
@@ -62,7 +70,9 @@ const selectedOption = computed(() => {
 })
 
 const canExecute = computed(() => {
-  if (!selectedOption.value || selectedOption.value.count === 0) return false
+  if (!previewMatchesScope.value || !selectedOption.value || selectedOption.value.count === 0) {
+    return false
+  }
   return isAll.value ? allInput.value.trim() === t('cleanup.confirmKeyword') : confirmed.value
 })
 
@@ -90,19 +100,27 @@ const impact = computed(() => {
 
 /** 拉一次当前范围的预检。 */
 async function loadPreview() {
+  const request = ++previewRequest
+  const requestScope = scope.value
+  const requestTaskId = effectiveTaskId.value
   view.value = 'loading'
   preview.value = null
+  previewFor.value = null
   selected.value = null
   confirmed.value = false
   allInput.value = ''
   error.value = ''
   try {
-    const data = await cleanupPreview(effectiveTaskId.value)
+    const data = await cleanupPreview(requestTaskId)
+    // 期间范围又变了/弹窗已关闭：旧响应直接丢弃。
+    if (request !== previewRequest) return
     preview.value = data
+    previewFor.value = { scope: requestScope, taskId: requestTaskId }
     const first = data.options.find((option) => option.count > 0)
     selected.value = first ? first.days : null
     view.value = 'content'
   } catch (err) {
+    if (request !== previewRequest) return
     error.value = t('cleanup.statFailed', {
       error: err instanceof Error ? err.message : String(err),
     })
@@ -113,21 +131,25 @@ async function loadPreview() {
 watch(
   () => props.open,
   async (open) => {
-    if (!open) return
+    if (!open) {
+      previewRequest += 1
+      return
+    }
     // 从任务面板进来默认只清这个任务；从设置进来默认清全部任务。
-    // scope 的 watch 在下一轮 flush 才跑，这里先把它压住，避免同一次打开拉两遍预检。
-    suppressScopeWatch = true
-    scope.value = defaultCleanupScope(props.taskId)
+    // scope 变化由下面的 watch 统一拉预检；scope 不变时这里主动拉一次。
+    const nextScope = defaultCleanupScope(props.taskId)
     result.value = null
-    await nextTick()
-    await loadPreview()
-    suppressScopeWatch = false
+    if (scope.value !== nextScope) {
+      scope.value = nextScope
+    } else {
+      await loadPreview()
+    }
   },
 )
 
 // 切换范围要重新拉预检：两边的条数、占用都不一样。
 watch(scope, async () => {
-  if (!props.open || suppressScopeWatch) return
+  if (!props.open) return
   result.value = null
   await loadPreview()
 })
@@ -139,15 +161,19 @@ function choose(value: number | 'all') {
 }
 
 async function execute() {
-  if (!preview.value || selected.value === null || !canExecute.value) return
+  if (!preview.value || !previewMatchesScope.value || selected.value === null || !canExecute.value) {
+    return
+  }
   view.value = 'running'
   error.value = ''
   try {
+    const previewScope = previewFor.value!.scope
+    const previewTaskId = previewFor.value!.taskId
     const cutoff =
       selected.value === 'all'
         ? null
         : preview.value.options.find((entry) => entry.days === selected.value)?.cutoff
-    const body = cleanupRequestBody(scope.value, effectiveTaskId.value, selected.value, cutoff)
+    const body = cleanupRequestBody(previewScope, previewTaskId, selected.value, cutoff)
     const data = await cleanupLogs(body)
     result.value = data
     view.value = 'result'

@@ -411,7 +411,10 @@ function askRestore(name: string) {
     true,
     async () => {
       await restoreBackup(name)
-      // 恢复会整个换库：密码模式可能跟着变了，先刷新登录状态再拉数据。
+      // 恢复会整个换库：先清掉日志列表与详情缓存（含在途详情请求），
+      // 否则新库里相同 id 的日志会显示旧库内容。
+      logs.clear()
+      // 密码模式可能跟着变了，先刷新登录状态再拉数据。
       await auth.load()
       app.setStatus(t('backup.statusRestored'))
       // 新库要求登录时不要再发受保护请求（401 会把“已恢复”误覆盖成失败），

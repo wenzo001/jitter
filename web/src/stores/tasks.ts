@@ -19,6 +19,9 @@ export const useTasksStore = defineStore('tasks', () => {
   let generation = 0
   let loadRequest = 0
   let inflight: Promise<void> | null = null
+  /** 排序请求按调用顺序串行发送，并只采用最新一次调用的响应。 */
+  let orderSeq = 0
+  let orderChain: Promise<void> = Promise.resolve()
 
   const selectedTask = computed(
     () => tasks.value.find((task) => task.id === selectedId.value) ?? null,
@@ -60,12 +63,38 @@ export const useTasksStore = defineStore('tasks', () => {
     now.value = Date.now()
   }
 
-  async function applyOrder(ids: string[]): Promise<void> {
-    const data = await reorderTasks(ids)
-    tasks.value = data.tasks ?? tasks.value
-    // 重排结果是新状态：作废在途的旧代响应。
+  function applyOrder(ids: string[]): Promise<void> {
+    const seq = ++orderSeq
+    const previous = tasks.value
+    // 先按目标顺序乐观更新，下一次键盘/拖拽移动才基于新顺序计算。
+    const byId = new Map(previous.map((task) => [task.id, task]))
+    const optimistic = ids
+      .map((id) => byId.get(id))
+      .filter((task): task is Task => Boolean(task))
+    if (optimistic.length === previous.length && optimistic.length === ids.length) {
+      tasks.value = optimistic
+    }
+    // 重排是本地新状态：作废在途的旧列表响应。
     generation += 1
     inflight = null
+    const run = orderChain.then(async () => {
+      const data = await reorderTasks(ids)
+      if (seq !== orderSeq) return
+      tasks.value = data.tasks ?? tasks.value
+      generation += 1
+      inflight = null
+    })
+    // 失败不能让后续排队的排序请求卡死。
+    orderChain = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run.catch((error) => {
+      if (seq !== orderSeq) return
+      // 最新一次排序失败：恢复到请求前顺序，由调用方刷新/提示。
+      tasks.value = previous
+      throw error
+    })
   }
 
   /** 保存成功后以服务端返回的身份直接更新列表（列表刷新失败时的兜底）。 */

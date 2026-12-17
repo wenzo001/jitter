@@ -61,7 +61,13 @@ struct Attempt {
     failures: u32,
     locked_until_ms: i64,
     last_failure_ms: i64,
+    /// 已经放行、正在校验密码的并发请求数。
+    in_flight: u32,
 }
+
+/// 同一来源同时在途尝试 + 已失败次数达到这个数就暂缓继续校验，
+/// 防止并发请求同时穿过「锁定检查」绕开五次上限。
+const MAX_ATTEMPTS_WINDOW: u32 = 5;
 
 static LIMITER: LazyLock<Mutex<HashMap<String, Attempt>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -80,43 +86,74 @@ fn prune_limiter(guard: &mut HashMap<String, Attempt>, now: i64) {
     }
 }
 
-/// 还要锁多久（毫秒）；0 表示没锁。
-fn locked_for_ms(key: &str, now: i64) -> i64 {
-    let guard = LIMITER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    match guard.get(key) {
-        Some(attempt) if attempt.locked_until_ms > now => attempt.locked_until_ms - now,
-        _ => 0,
-    }
+enum AttemptSlot {
+    Reserved,
+    Locked(i64),
 }
 
-/// 记一次失败，返回 (剩余可试次数, 锁定时长)。
-fn record_failure(key: &str, now: i64) -> (u32, i64) {
+/// 在验证密码之前原子占一个尝试名额。
+///
+/// 并发请求同时到达时，如果都先检查再验证，五次上限会被并发绕过；
+/// 这里把「失败次数 + 在途次数」一起限制在 5 以内。
+fn reserve_attempt(key: &str, now: i64) -> AttemptSlot {
     let mut guard = LIMITER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     prune_limiter(&mut guard, now);
     let entry = guard.entry(key.to_string()).or_insert(Attempt {
         failures: 0,
         locked_until_ms: 0,
         last_failure_ms: now,
+        in_flight: 0,
     });
     // 上一轮已经锁完、又过了一阵才来试：重新计数。
     if entry.locked_until_ms > 0 && entry.locked_until_ms <= now {
         entry.failures = 0;
         entry.locked_until_ms = 0;
     }
-    entry.failures = entry.failures.saturating_add(1);
-    entry.last_failure_ms = now;
-    let lock_ms = lock_duration_ms(entry.failures);
-    if lock_ms > 0 {
-        entry.locked_until_ms = now + lock_ms;
+    if entry.locked_until_ms > now {
+        return AttemptSlot::Locked(entry.locked_until_ms - now);
     }
-    let remaining = if entry.failures >= 5 {
-        0
-    } else {
-        5 - entry.failures
-    };
-    (remaining, lock_ms)
+    if entry.failures + entry.in_flight >= MAX_ATTEMPTS_WINDOW {
+        // 并发名额满了：让调用方稍后重试，不把真正的锁定时间拉长。
+        return AttemptSlot::Locked(1_000);
+    }
+    entry.in_flight = entry.in_flight.saturating_add(1);
+    AttemptSlot::Reserved
 }
 
+/// 结束一次已占名额的尝试；失败时返回 (剩余可试次数, 锁定时长)。
+fn finish_attempt(key: &str, now: i64, outcome: Option<bool>) -> Option<(u32, i64)> {
+    let mut guard = LIMITER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = guard.get_mut(key)?;
+    entry.in_flight = entry.in_flight.saturating_sub(1);
+    match outcome {
+        None => None,
+        Some(true) => {
+            entry.failures = 0;
+            entry.locked_until_ms = 0;
+            Some((MAX_ATTEMPTS_WINDOW, 0))
+        }
+        Some(false) => {
+            if entry.locked_until_ms > 0 && entry.locked_until_ms <= now {
+                entry.failures = 0;
+                entry.locked_until_ms = 0;
+            }
+            entry.failures = entry.failures.saturating_add(1);
+            entry.last_failure_ms = now;
+            let lock_ms = lock_duration_ms(entry.failures);
+            if lock_ms > 0 {
+                entry.locked_until_ms = now + lock_ms;
+            }
+            let remaining = if entry.failures >= MAX_ATTEMPTS_WINDOW {
+                0
+            } else {
+                MAX_ATTEMPTS_WINDOW - entry.failures
+            };
+            Some((remaining, lock_ms))
+        }
+    }
+}
+
+#[cfg(test)]
 fn clear_failures(key: &str) {
     let mut guard = LIMITER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.remove(key);
@@ -282,6 +319,16 @@ fn is_loopback(ip: &str) -> bool {
     ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// 是否属于本机请求：回环地址，或绑定具体非回环地址时来源等于该监听地址。
+fn is_local_peer_ip(ip: &str) -> bool {
+    if is_loopback(ip) {
+        return true;
+    }
+    crate::ACTUAL_BOUND_IP.get().is_some_and(|bound| {
+        !bound.is_unspecified() && ip.parse::<IpAddr>().ok().as_ref() == Some(bound)
+    })
+}
+
 /// 请求头里带的 runtime nonce 是否等于给定 nonce。
 fn header_nonce_matches(headers: &HeaderMap, expected: &str) -> bool {
     let Some(value) = headers
@@ -324,7 +371,7 @@ pub async fn require_session(
     // - control / ack / activate 自己会校验 nonce 或只做无数据动作，可以放行；
     // - identity 会返回 nonce，只有携带正确 nonce 的交接方才能读；
     // - events 要求正常登录会话。
-    if path.starts_with("/api/runtime/") && ip.as_deref().is_some_and(is_loopback) {
+    if path.starts_with("/api/runtime/") && ip.as_deref().is_some_and(is_local_peer_ip) {
         let self_authorized = matches!(
             path,
             "/api/runtime/control" | "/api/runtime/ack" | "/api/runtime/activate"
@@ -449,7 +496,16 @@ async fn status_handler(peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMa
     response
 }
 
-/// 开启密码保护（`disabled` 时谁都能调用），或已登录时直接改密码。
+/// 首次开启密码保护是否只允许本机操作。
+///
+/// `disabled` 状态下没有任何身份凭证；若把 `/api/auth/enable` 对局域网开放，
+/// 先到者可以抢先设置密码并拿到会话，把机主锁在外面。远程服务器可通过
+/// SSH 端口转发或本机命令完成首次设置，密码开启后再正常从内网登录。
+fn local_setup_allowed(ip: Option<&str>) -> bool {
+    ip.is_some_and(is_local_peer_ip)
+}
+
+/// 开启密码保护（`disabled` 时仅本机可调用），或已登录时直接改密码。
 async fn enable_handler(
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
@@ -468,6 +524,20 @@ async fn enable_handler(
         )
             .into_response();
     }
+    let config = get_active_config();
+    let request_ip = peer_ip(peer, &headers, config.trust_proxy);
+    // 绑定具体非回环地址时，本机通过该地址访问的来源 IP 等于监听地址，也视为本机。
+    if !local_setup_allowed(request_ip.as_deref()) {
+        return (
+            StatusCode::FORBIDDEN,
+            AxumJson(json!({
+                "error": "首次开启访问密码只能在本机操作",
+                "code": "auth_enable_local_only",
+                "hint": "请在本机浏览器打开，或通过 SSH 端口转发访问后再开启",
+            })),
+        )
+            .into_response();
+    }
     if let Err(message) = auth::validate_password(&body.password) {
         return (StatusCode::BAD_REQUEST, AxumJson(json!({
             "error": message,
@@ -482,8 +552,7 @@ async fn enable_handler(
         return internal_error(&error);
     }
     auth::invalidate_mode_cache();
-    let config = get_active_config();
-    let ip = peer_ip(peer, &headers, config.trust_proxy);
+    let ip = request_ip;
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
@@ -512,8 +581,7 @@ async fn login_handler(
     let ip = peer_ip(peer, &headers, config.trust_proxy);
     let key = ip.clone().unwrap_or_else(|| "unknown".to_string());
     let now = jitter_core::executor::now_ms();
-    let locked = locked_for_ms(&key, now);
-    if locked > 0 {
+    if let AttemptSlot::Locked(locked) = reserve_attempt(&key, now) {
         return too_many_attempts(locked);
     }
     let ok = match verify_password(body.password).await {
@@ -521,12 +589,13 @@ async fn login_handler(
         // 内部错误不回显细节：登录接口是未登录也能访问的，错误文案里不该出现
         // 数据库路径这类本机信息。
         Err(error) => {
+            finish_attempt(&key, now, None);
             tracing::error!("校验访问密码失败：{error}");
             return server_error();
         }
     };
     if !ok {
-        let (remaining, lock_ms) = record_failure(&key, now);
+        let (remaining, lock_ms) = finish_attempt(&key, now, Some(false)).unwrap_or((0, 0));
         tracing::warn!("访问密码校验失败（来源 {key}）");
         if lock_ms > 0 {
             return too_many_attempts(lock_ms);
@@ -542,7 +611,7 @@ async fn login_handler(
         )
             .into_response();
     }
-    clear_failures(&key);
+    finish_attempt(&key, now, Some(true));
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
@@ -567,7 +636,50 @@ async fn logout_handler(headers: HeaderMap) -> Response {
     response
 }
 
+/// 验证当前密码并复用登录限速；失败返回已经构造好的响应。
+async fn verify_current_password_limited(
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: &HeaderMap,
+    password: String,
+) -> Result<(), Response> {
+    let config = get_active_config();
+    let ip = peer_ip(peer, headers, config.trust_proxy);
+    let key = ip.unwrap_or_else(|| "unknown".to_string());
+    let now = jitter_core::executor::now_ms();
+    if let AttemptSlot::Locked(locked) = reserve_attempt(&key, now) {
+        return Err(too_many_attempts(locked));
+    }
+    match verify_password(password).await {
+        Ok(true) => {
+            finish_attempt(&key, now, Some(true));
+            Ok(())
+        }
+        Ok(false) => {
+            let (remaining, lock_ms) = finish_attempt(&key, now, Some(false)).unwrap_or((0, 0));
+            if lock_ms > 0 {
+                return Err(too_many_attempts(lock_ms));
+            }
+            Err((
+                StatusCode::UNAUTHORIZED,
+                AxumJson(json!({
+                    "error": "当前密码不正确",
+                    "code": "bad_password",
+                    "field": "currentPassword",
+                    "remainingAttempts": remaining,
+                })),
+            )
+                .into_response())
+        }
+        Err(error) => {
+            finish_attempt(&key, now, None);
+            tracing::error!("校验访问密码失败：{error}");
+            Err(server_error())
+        }
+    }
+}
+
 async fn change_password_handler(
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     AxumJson(body): AxumJson<ChangePasswordBody>,
 ) -> Response {
@@ -580,20 +692,10 @@ async fn change_password_handler(
             .into_response();
     }
     // 改密码必须先证明知道旧密码：会话是「30 天内免输」，不等于「可以随便改」。
-    match verify_password(body.current_password).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                AxumJson(json!({
-                    "error": "当前密码不正确",
-                    "code": "bad_password",
-                    "field": "currentPassword",
-                })),
-            )
-                .into_response()
-        }
-        Err(error) => return internal_error(&error),
+    if let Err(response) =
+        verify_current_password_limited(peer, &headers, body.current_password).await
+    {
+        return response;
     }
     if let Err(error) = set_password(body.new_password).await {
         return internal_error(&error);
@@ -607,21 +709,15 @@ async fn change_password_handler(
 }
 
 /// 关闭密码保护（恢复开放访问）。要求当前密码，并要求界面二次确认。
-async fn disable_handler(AxumJson(body): AxumJson<CurrentPasswordBody>) -> Response {
-    match verify_password(body.current_password).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                AxumJson(json!({
-                    "error": "当前密码不正确",
-                    "code": "bad_password",
-                    "field": "currentPassword",
-                })),
-            )
-                .into_response()
-        }
-        Err(error) => return internal_error(&error),
+async fn disable_handler(
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    AxumJson(body): AxumJson<CurrentPasswordBody>,
+) -> Response {
+    if let Err(response) =
+        verify_current_password_limited(peer, &headers, body.current_password).await
+    {
+        return response;
     }
     if let Err(error) = disable_password().await {
         return internal_error(&error);
@@ -966,6 +1062,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn first_time_password_setup_is_restricted_to_loopback() {
+        assert!(local_setup_allowed(Some("127.0.0.1")));
+        assert!(local_setup_allowed(Some("::1")));
+        assert!(!local_setup_allowed(Some("192.168.1.20")));
+        assert!(!local_setup_allowed(Some("10.0.0.8")));
+        assert!(!local_setup_allowed(None));
+    }
+
+    #[test]
+    fn concurrent_attempts_are_bounded_before_password_verification() {
+        let key = "test-concurrent-attempts";
+        clear_failures(key);
+        let now = 1_000;
+
+        let mut reserved = 0usize;
+        for _ in 0..5 {
+            assert!(matches!(
+                reserve_attempt(key, now),
+                AttemptSlot::Reserved
+            ));
+            reserved += 1;
+        }
+        assert_eq!(reserved, 5);
+        assert!(
+            matches!(reserve_attempt(key, now), AttemptSlot::Locked(_)),
+            "第 6 个并发请求必须在验证密码前被挡下"
+        );
+
+        for _ in 0..5 {
+            finish_attempt(key, now, Some(false));
+        }
+        assert!(
+            matches!(reserve_attempt(key, now), AttemptSlot::Locked(ms) if ms > 0),
+            "五次失败后必须进入锁定期"
+        );
+        clear_failures(key);
+
+        // 正确密码结束后会清空失败次数并释放名额。
+        assert!(matches!(
+            reserve_attempt(key, now),
+            AttemptSlot::Reserved
+        ));
+        finish_attempt(key, now, Some(true));
+        assert!(matches!(
+            reserve_attempt(key, now),
+            AttemptSlot::Reserved
+        ));
+        clear_failures(key);
+    }
+
     #[tokio::test]
     async fn login_sets_a_cookie_and_logout_revokes_it() {
         let _serial = crate::api::tests::TEST_CONFIG_LOCK.lock().await;
@@ -1148,6 +1295,7 @@ mod tests {
             .await
             .expect("change");
         assert_eq!(change.status(), StatusCode::OK);
+        clear_failures("127.0.0.1");
         assert_eq!(
             jitter_core::auth::list_sessions().expect("list").len(),
             1,
@@ -1207,5 +1355,56 @@ mod tests {
             jitter_core::auth::mode().expect("mode"),
             AuthMode::Disabled
         );
+        clear_failures("127.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn changing_and_disabling_password_are_rate_limited() {
+        let _serial = crate::api::tests::TEST_CONFIG_LOCK.lock().await;
+        let fixture = fixture().await;
+        let http = client();
+        let first = http
+            .post(format!("{}/api/auth/enable", fixture.base))
+            .json(&json!({ "password": "abcd1234" }))
+            .send()
+            .await
+            .expect("enable");
+        let cookie = set_cookie_value(&first).expect("cookie");
+        clear_failures("127.0.0.1");
+
+        for attempt in 1..=5 {
+            let response = http
+                .post(format!("{}/api/auth/password", fixture.base))
+                .header(header::COOKIE, &cookie)
+                .json(&json!({
+                    "currentPassword": "wrong-pass",
+                    "newPassword": "efgh5678",
+                }))
+                .send()
+                .await
+                .expect("change");
+            if attempt < 5 {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "第 {attempt} 次");
+            } else {
+                assert_eq!(
+                    response.status(),
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "第 5 次错误后必须限速"
+                );
+            }
+        }
+        let locked = http
+            .post(format!("{}/api/auth/disable", fixture.base))
+            .header(header::COOKIE, &cookie)
+            .json(&json!({ "currentPassword": "abcd1234" }))
+            .send()
+            .await
+            .expect("disable");
+        assert_eq!(
+            locked.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "锁定期间改密/关密码接口也必须拒绝"
+        );
+        clear_failures("127.0.0.1");
     }
 }

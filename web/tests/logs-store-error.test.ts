@@ -6,7 +6,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import type { LogSummary } from '@/types/task'
+import type { LogDetail, LogSummary } from '@/types/task'
 
 const { listLogs, getLogDetail } = vi.hoisted(() => ({
   listLogs: vi.fn(),
@@ -34,6 +34,17 @@ function logOf(id: number, overrides: Partial<LogSummary> = {}): LogSummary {
     parent_log_id: null,
     matched: 1,
     run_source: 'scheduled',
+    ...overrides,
+  }
+}
+
+function logDetailOf(id: number, overrides: Partial<LogDetail> = {}): LogDetail {
+  return {
+    ...logOf(id),
+    request_headers: null,
+    request_body: null,
+    response_headers: null,
+    response_body: null,
     ...overrides,
   }
 }
@@ -324,6 +335,55 @@ describe('stores/logs 错误与重试', () => {
     const results = await Promise.all([first, second])
     expect(results[0]?.id).toBe(1)
     expect(results[1]?.id).toBe(1)
+  })
+
+  it('切换任务时立即清掉上一个任务的旧错误，不等新请求返回', async () => {
+    let resolveNext!: (value: { logs: LogSummary[]; has_more: boolean; retention_days: number }) => void
+    const logs = useLogsStore()
+    listLogs.mockRejectedValueOnce(new Error('上一个任务的错误'))
+    await logs.load('t1', { reset: true })
+    expect(logs.error).toContain('上一个任务的错误')
+
+    listLogs.mockReturnValueOnce(new Promise((resolve) => (resolveNext = resolve)))
+    const pending = logs.load('t2', { reset: true })
+    expect(logs.error, '新任务加载中不应继续显示旧任务的错误').toBe('')
+    resolveNext({ logs: [logOf(2, { task_id: 't2' })], has_more: false, retention_days: 30 })
+    await pending
+    expect(logs.error).toBe('')
+  })
+
+  it('clear() 清掉详情缓存，后续详情请求必须重新拉取', async () => {
+    const logs = useLogsStore()
+    getLogDetail.mockResolvedValueOnce({ log: logDetailOf(1) })
+    const first = await logs.loadDetail(1)
+    expect(first?.id).toBe(1)
+    expect(getLogDetail).toHaveBeenCalledTimes(1)
+
+    // 命中缓存时不重复请求。
+    await logs.loadDetail(1)
+    expect(getLogDetail).toHaveBeenCalledTimes(1)
+
+    logs.clear()
+    getLogDetail.mockResolvedValueOnce({ log: logDetailOf(1, { task_id: 't2' }) })
+    const after = await logs.loadDetail(1)
+    expect(getLogDetail).toHaveBeenCalledTimes(2)
+    expect(after?.task_id).toBe('t2')
+  })
+
+  it('清空后在途详情响应不会回填缓存', async () => {
+    let resolveOld!: (value: { log: LogDetail }) => void
+    getLogDetail.mockReturnValueOnce(new Promise((resolve) => (resolveOld = resolve)))
+    const logs = useLogsStore()
+    const oldRequest = logs.loadDetail(1)
+    logs.clear()
+
+    resolveOld({ log: logDetailOf(1) })
+    expect(await oldRequest).toBeNull()
+
+    getLogDetail.mockResolvedValueOnce({ log: logDetailOf(1, { task_id: 'new-db' }) })
+    const fresh = await logs.loadDetail(1)
+    expect(getLogDetail).toHaveBeenCalledTimes(2)
+    expect(fresh?.task_id).toBe('new-db')
   })
 
   it('clear() 同时清掉 error', async () => {

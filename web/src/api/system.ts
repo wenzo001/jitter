@@ -66,7 +66,8 @@ export function health(): Promise<{ ok: boolean; now: number }> {
 
 /** 详细健康检查：版本、运行时长、数据库与日志路径、最近一次错误。 */
 export function getHealth(): Promise<HealthInfo> {
-  return request('/api/health', { timeoutMs: 5_000 })
+  // 健康检查自带 15s 轮询：不能再叠加默认 GET 重试，否则单轮最坏时长会超过轮询间隔。
+  return request('/api/health', { timeoutMs: 5_000, retries: 0 })
 }
 
 /** 运行日志文件列表。 */

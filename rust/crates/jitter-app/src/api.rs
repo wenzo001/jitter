@@ -1736,21 +1736,17 @@ async fn stop_task(Path(id): Path<String>) -> Response {
         let transition_id = id.clone();
         #[cfg(test)]
         crate::api::tests::lifecycle_test_gate().await;
-        let was_paused = task.paused_until.is_some();
         let fallback = task.clone();
         // 改状态、清暂停区间、回读并成图放在同一个闭包：
         // 准入锁（`block_task_runs`）在这些写入收尾前不会放开，旧实现同样不允许插入。
         let stopped = db::blocking(move || {
-            db::update_task_status(
+            // TS 版停止时一并清掉暂停区间：单条 UPDATE 保证不会只改一半。
+            db::update_task_status_and_clear_pause(
                 &id,
                 jitter_core::types::TaskStatus::Stopped,
                 None,
                 executor::now_ms(),
             )?;
-            // TS 版停止时一并清掉暂停区间。
-            if was_paused {
-                let _ = db::set_task_pause(&id, None, None, executor::now_ms());
-            }
             let task = db::get_task(&id).ok().flatten().unwrap_or(fallback);
             Ok(task_view(&task))
         })
@@ -1781,20 +1777,16 @@ async fn start_task(Path(id): Path<String>) -> Response {
         if task.status != "stopped" {
             return task_view_response(task).await;
         }
-        let was_paused = task.paused_until.is_some();
         let fallback = task.clone();
         let status_id = id;
         // 与 TS 版一致：恢复 = 状态回 active + 清暂停区间。
         if let Err(error) = db::blocking(move || {
-            db::update_task_status(
+            db::update_task_status_and_clear_pause(
                 &status_id,
                 jitter_core::types::TaskStatus::Active,
                 None,
                 executor::now_ms(),
             )?;
-            if was_paused {
-                let _ = db::set_task_pause(&status_id, None, None, executor::now_ms());
-            }
             Ok(())
         })
         .await
@@ -1895,7 +1887,6 @@ async fn pause_task(Path(id): Path<String>, AxumJson(body): AxumJson<Json>) -> R
     if task.status != "active" {
         return bad_request("任务已停止，无法暂停；请先恢复任务");
     }
-    scheduler::cancel_schedule(&id);
     let stored = StoredSchedule {
         schedule_kind: Some(task.schedule_kind.clone()),
         window_start: Some(task.window_start.clone()),
@@ -1909,29 +1900,34 @@ async fn pause_task(Path(id): Path<String>, AxumJson(body): AxumJson<Json>) -> R
         Ok(spec) => spec,
         Err(error) => return bad_request(error.0),
     };
-    let resume_at = jitter_core::window::pause_resume_at(now, days, starts_today);
-    let next = match jitter_core::schedule::plan_schedule_new(
-        resume_at,
-        &spec,
-        Some(pause),
-        &mut rand_thread(),
-    ) {
-        Ok(next) => next,
-        Err(error) => return bad_request(error.0),
+    // 暂停从明天开始时，今天的计划必须保留；其它情况从暂停结束后的
+    // 第一个可执行时刻重新规划。计划算出之后再改库/动定时器，避免失败后任务停摆。
+    let next = match task.next_run_at {
+        Some(existing) if existing < pause.from || existing >= pause.until => existing,
+        _ => match jitter_core::schedule::plan_schedule_new(
+            now,
+            &spec,
+            Some(pause),
+            &mut rand_thread(),
+        ) {
+            Ok(next) => next,
+            Err(error) => return bad_request(error.0),
+        },
     };
     let resume_id = id.clone();
     let (pause_from, pause_until) = (pause.from, pause.until);
     let fallback = task.clone();
     // 暂停区间落库与回读成图放同一个闭包：中间不会有别的写入插进来。
-    // 定点恢复（schedule_resume）用的是已算好的 `next`，仍在写入之后登记。
+    // 写库失败直接返回，定时器保持原状。
     let paused = db::blocking(move || {
-        let _ = db::set_task_pause(&id, Some((pause_from, pause_until)), Some(next), now);
+        db::set_task_pause(&id, Some((pause_from, pause_until)), Some(next), now)?;
         let task = db::get_task(&id).ok().flatten().unwrap_or(fallback);
         Ok(task_view(&task))
     })
     .await;
     match paused {
         Ok(view) => {
+            scheduler::cancel_schedule(&resume_id);
             scheduler::schedule_resume(&resume_id, next).await;
             AxumJson(json!({ "task": view })).into_response()
         }
@@ -1964,17 +1960,17 @@ async fn resume_task(Path(id): Path<String>) -> Response {
             };
             match jitter_core::schedule::plan_schedule_new(now, &spec, None, &mut rand_thread()) {
                 Ok(target) => {
-                    scheduler::cancel_schedule(&id);
                     let resume_id = id.clone();
                     let fallback = task.clone();
                     let cleared = db::blocking(move || {
-                        let _ = db::set_task_pause(&id, None, Some(target), now);
+                        db::set_task_pause(&id, None, Some(target), now)?;
                         let task = db::get_task(&id).ok().flatten().unwrap_or(fallback);
                         Ok(task_view(&task))
                     })
                     .await;
                     match cleared {
                         Ok(view) => {
+                            scheduler::cancel_schedule(&resume_id);
                             scheduler::schedule_resume(&resume_id, target).await;
                             return AxumJson(json!({ "task": view })).into_response();
                         }
@@ -1993,13 +1989,14 @@ async fn resume_task(Path(id): Path<String>) -> Response {
     }
 
     // stopped → active：恢复调度。
-    let was_paused = task.paused_until.is_some();
     let write_id = id.clone();
     if let Err(error) = db::blocking(move || {
-        db::update_task_status(&write_id, jitter_core::types::TaskStatus::Active, None, now)?;
-        if was_paused {
-            let _ = db::set_task_pause(&write_id, None, None, now);
-        }
+        db::update_task_status_and_clear_pause(
+            &write_id,
+            jitter_core::types::TaskStatus::Active,
+            None,
+            now,
+        )?;
         Ok(())
     })
     .await
@@ -3489,13 +3486,11 @@ fn host_is_allowed(
     bound_host: &str,
     actual_port: u16,
     allowed_hosts: &[String],
+    trust_proxy: bool,
 ) -> bool {
     let Some((host, port)) = split_host_port(host_header) else {
         return false;
     };
-    if port.unwrap_or(80) != actual_port {
-        return false;
-    }
     let host = host
         .trim_matches('[')
         .trim_matches(']')
@@ -3504,31 +3499,45 @@ fn host_is_allowed(
         .trim_matches('[')
         .trim_matches(']')
         .to_ascii_lowercase();
-    if !allowed_hosts.is_empty() {
-        return is_loopback_host(&host)
+    let host_allowed = if !allowed_hosts.is_empty() {
+        is_loopback_host(&host)
             || allowed_hosts
                 .iter()
-                .any(|allowed| allowed.trim().eq_ignore_ascii_case(&host));
-    }
-    if is_loopback_host(&bound) {
-        return is_loopback_host(&host);
-    }
-    if matches!(bound.as_str(), "0.0.0.0" | "::") {
-        return match host.parse::<std::net::IpAddr>() {
+                .any(|allowed| allowed.trim().eq_ignore_ascii_case(&host))
+    } else if is_loopback_host(&bound) {
+        is_loopback_host(&host)
+    } else if matches!(bound.as_str(), "0.0.0.0" | "::") {
+        match host.parse::<std::net::IpAddr>() {
             Ok(ip) => !ip.is_unspecified(),
             Err(_) => is_dns_hostname(&host),
-        };
+        }
+    } else {
+        host == bound
+    };
+    if !host_allowed {
+        return false;
     }
-    host == bound
+    // 直连时 Host 端口必须等于实际监听端口；反向代理终止 TLS / 监听标准端口时，
+    // 浏览器 Host 不带端口（或带 80/443），内部端口与外部端口天然不同。
+    // 只有显式信任代理时才放行；配置了 allowedHosts 时也允许反代使用自定义外部端口。
+    if port.unwrap_or(80) == actual_port {
+        return true;
+    }
+    trust_proxy
+        && (port.is_none()
+            || matches!(port, Some(80) | Some(443))
+            || !allowed_hosts.is_empty())
 }
 
 fn origin_is_allowed(origin: &str, host_header: &str) -> bool {
-    let Some(authority) = origin
+    let Some((scheme, authority)) = origin
         .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
+        .map(|value| ("http", value))
+        .or_else(|| origin.strip_prefix("https://").map(|value| ("https", value)))
     else {
         return false;
     };
+    let default_port = if scheme == "https" { 443 } else { 80 };
     let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
     let Some((origin_host, origin_port)) = split_host_port(authority) else {
         return false;
@@ -3536,7 +3545,8 @@ fn origin_is_allowed(origin: &str, host_header: &str) -> bool {
     let Some((host, host_port)) = split_host_port(host_header) else {
         return false;
     };
-    origin_host.eq_ignore_ascii_case(host) && origin_port.unwrap_or(80) == host_port.unwrap_or(80)
+    origin_host.eq_ignore_ascii_case(host)
+        && origin_port.unwrap_or(default_port) == host_port.unwrap_or(default_port)
 }
 
 /// 使用独立转换任务收尾的路由：恢复门的读许可由转换任务自己获取。
@@ -3583,7 +3593,13 @@ async fn local_boundary_middleware(request: Request, next: Next) -> Response {
     else {
         return (StatusCode::FORBIDDEN, "缺少 Host 请求头").into_response();
     };
-    if !host_is_allowed(host, &config.host, port, &config.allowed_hosts) {
+    if !host_is_allowed(
+        host,
+        &config.host,
+        port,
+        &config.allowed_hosts,
+        config.trust_proxy,
+    ) {
         return (StatusCode::FORBIDDEN, "Host 与本机监听地址不匹配").into_response();
     }
     if let Some(origin) = request
@@ -5178,6 +5194,92 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn pause_starting_tomorrow_keeps_todays_plan_and_resume_replans_after_pause() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let previous_config = get_active_config();
+        let dir = std::env::temp_dir().join(format!("jitter-pause-plan-{}", uuid()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db_path = dir.join("app.db");
+        let mut config = previous_config.clone();
+        config.db_path = db_path.to_string_lossy().to_string();
+        jitter_core::config::set_active_config(config);
+        db::init_db(Some(&db_path.to_string_lossy())).expect("init");
+        scheduler::start().await.expect("start scheduler");
+
+        let id = format!("pause-plan-{}", uuid());
+        db::create_task(
+            &NewTaskInput {
+                name: "pause plan".to_string(),
+                request: RequestParts {
+                    url: "http://127.0.0.1:1/".to_string(),
+                    method: "GET".to_string(),
+                    headers: Some("{}".to_string()),
+                    body: None,
+                    options: Some("{}".to_string()),
+                },
+                schedule_kind: Some("interval".to_string()),
+                interval_seconds: Some(3600),
+                ..Default::default()
+            },
+            &id,
+            1000,
+        )
+        .expect("create task");
+
+        let now = executor::now_ms();
+        let tomorrow = jitter_core::window::start_of_local_day(now, 1);
+        // 选一个今天内（严格早于明天零点）的计划时刻。
+        let planned = if now + 60_000 < tomorrow {
+            now + 60_000
+        } else {
+            (tomorrow - 1).max(now)
+        };
+        db::update_task_next_run(&id, Some(planned), now).expect("set today's plan");
+
+        let response = pause_task(
+            Path(id.clone()),
+            AxumJson(json!({ "days": 1, "starts_today": false })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let payload: Json = serde_json::from_slice(&body).expect("json");
+        assert_eq!(
+            payload["task"]["next_run_at"].as_i64(),
+            Some(planned),
+            "明天开始暂停不能取消今天的计划"
+        );
+        let paused = db::get_task(&id).expect("read").expect("task");
+        assert_eq!(
+            paused.paused_until,
+            Some(jitter_core::window::start_of_local_day(now, 2)),
+            "从明天开始暂停 1 天覆盖明天一整天"
+        );
+        assert_eq!(paused.next_run_at, Some(planned));
+
+        // 改成今天开始暂停：从暂停结束后的第一个可执行时刻重新规划。
+        let response = pause_task(
+            Path(id.clone()),
+            AxumJson(json!({ "days": 1, "starts_today": true })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let paused = db::get_task(&id).expect("read").expect("task");
+        assert!(
+            paused.next_run_at.is_some_and(|target| target >= tomorrow),
+            "暂停期间不能安排执行，实际 {:?}",
+            paused.next_run_at
+        );
+
+        scheduler::stop().await;
+        db::close_db();
+        jitter_core::config::set_active_config(previous_config);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn restore_cancels_an_in_flight_manual_run_without_waiting_for_its_http_guard() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -5728,32 +5830,91 @@ pub(crate) mod tests {
     #[test]
     fn browser_boundary_rejects_foreign_hosts_and_origins() {
         let none: &[String] = &[];
-        assert!(host_is_allowed("127.0.0.1:3000", "127.0.0.1", 3000, none));
-        assert!(host_is_allowed("localhost:3000", "127.0.0.1", 3000, none));
-        assert!(!host_is_allowed("evil.example:3000", "127.0.0.1", 3000, none));
-        assert!(!host_is_allowed("127.0.0.1:4000", "127.0.0.1", 3000, none));
+        assert!(host_is_allowed("127.0.0.1:3000", "127.0.0.1", 3000, none, false));
+        assert!(host_is_allowed("localhost:3000", "127.0.0.1", 3000, none, false));
+        assert!(!host_is_allowed("evil.example:3000", "127.0.0.1", 3000, none, false));
+        assert!(!host_is_allowed("127.0.0.1:4000", "127.0.0.1", 3000, none, false));
 
         // 绑定通配地址（服务器部署）时：内网 IP 和内网域名都要能访问，
         // 但端口仍然必须精确匹配，且非法主机名不能放行。
         let none: &[String] = &[];
-        assert!(host_is_allowed("10.1.2.3:8080", "0.0.0.0", 8080, none));
-        assert!(host_is_allowed("jitter.corp.local:8080", "0.0.0.0", 8080, none));
-        assert!(host_is_allowed("jitter:8080", "0.0.0.0", 8080, none));
-        assert!(!host_is_allowed("jitter.corp.local:9090", "0.0.0.0", 8080, none));
-        assert!(!host_is_allowed("0.0.0.0:8080", "0.0.0.0", 8080, none));
-        assert!(!host_is_allowed("bad_name*:8080", "0.0.0.0", 8080, none));
+        assert!(host_is_allowed("10.1.2.3:8080", "0.0.0.0", 8080, none, false));
+        assert!(host_is_allowed("jitter.corp.local:8080", "0.0.0.0", 8080, none, false));
+        assert!(host_is_allowed("jitter:8080", "0.0.0.0", 8080, none, false));
+        assert!(!host_is_allowed("jitter.corp.local:9090", "0.0.0.0", 8080, none, false));
+        assert!(!host_is_allowed("0.0.0.0:8080", "0.0.0.0", 8080, none, false));
+        assert!(!host_is_allowed("bad_name*:8080", "0.0.0.0", 8080, none, false));
 
         // 配了白名单就只认白名单（回环始终可用，便于本机排查）。
         let allow = vec!["jitter.corp.local".to_string()];
-        assert!(host_is_allowed("jitter.corp.local:8080", "0.0.0.0", 8080, &allow));
-        assert!(host_is_allowed("127.0.0.1:8080", "0.0.0.0", 8080, &allow));
-        assert!(!host_is_allowed("other.corp.local:8080", "0.0.0.0", 8080, &allow));
+        assert!(host_is_allowed("jitter.corp.local:8080", "0.0.0.0", 8080, &allow, false));
+        assert!(host_is_allowed("127.0.0.1:8080", "0.0.0.0", 8080, &allow, false));
+        assert!(!host_is_allowed("other.corp.local:8080", "0.0.0.0", 8080, &allow, false));
+
+        // 反向代理：trustProxy 时允许标准端口/无端口（443/80），
+        // 白名单主机还允许反代使用自定义外部端口；不信任代理时不放行。
+        assert!(!host_is_allowed(
+            "jitter.corp.local",
+            "0.0.0.0",
+            8080,
+            &allow,
+            false
+        ));
+        assert!(host_is_allowed(
+            "jitter.corp.local",
+            "0.0.0.0",
+            8080,
+            &allow,
+            true
+        ));
+        assert!(host_is_allowed(
+            "jitter.corp.local:443",
+            "0.0.0.0",
+            8080,
+            &allow,
+            true
+        ));
+        assert!(host_is_allowed(
+            "jitter.corp.local:8443",
+            "0.0.0.0",
+            8080,
+            &allow,
+            true
+        ));
+        assert!(!host_is_allowed(
+            "other.corp.local",
+            "0.0.0.0",
+            8080,
+            &allow,
+            true
+        ));
 
         assert!(origin_is_allowed("http://127.0.0.1:3000", "127.0.0.1:3000"));
         assert!(origin_is_allowed("http://localhost:3000", "localhost:3000"));
         assert!(!origin_is_allowed("https://evil.example", "127.0.0.1:3000"));
         assert!(origin_is_allowed("http://127.0.0.1", "127.0.0.1:80"));
         assert!(!origin_is_allowed("null", "127.0.0.1:3000"));
+        // HTTPS 443：浏览器 Origin 与 Host 都不带端口。
+        assert!(origin_is_allowed(
+            "https://jitter.corp.example.com",
+            "jitter.corp.example.com"
+        ));
+        assert!(origin_is_allowed(
+            "https://jitter.corp.example.com:443",
+            "jitter.corp.example.com"
+        ));
+        assert!(origin_is_allowed(
+            "http://jitter.corp.example.com",
+            "jitter.corp.example.com"
+        ));
+        assert!(!origin_is_allowed(
+            "https://jitter.corp.example.com:8443",
+            "jitter.corp.example.com"
+        ));
+        assert!(!origin_is_allowed(
+            "https://jitter.corp.example.com",
+            "jitter.corp.example.com:8443"
+        ));
     }
 
     #[test]

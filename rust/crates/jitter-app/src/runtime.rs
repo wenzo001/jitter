@@ -52,6 +52,35 @@ const EVENT_CHANNEL_CAPACITY: usize = 32;
 // 身份记录与解析
 // ---------------------------------------------------------------------------
 
+fn default_runtime_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn is_default_runtime_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    trimmed.is_empty() || trimmed == "127.0.0.1"
+}
+
+/// 规范化实际可连接的地址：通配监听地址不能作为客户端目标。
+fn normalize_connection_host(host: &str) -> String {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    if trimmed.is_empty() || matches!(trimmed, "0.0.0.0" | "::") {
+        "127.0.0.1".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 根据实际监听 host + 端口拼出可连接的 HTTP 基地址。
+pub fn base_url_for(host: &str, port: u16) -> String {
+    let host = normalize_connection_host(host);
+    if host.contains(':') {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    }
+}
+
 /// runtime v2 完整身份。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +94,19 @@ pub struct RuntimeRecord {
     pub url: String,
     pub db_path: String,
     pub lock_id: String,
+    /// 实际监听地址；老版本 runtime 文件没有这个字段，按 127.0.0.1 处理。
+    #[serde(
+        default = "default_runtime_host",
+        skip_serializing_if = "is_default_runtime_host"
+    )]
+    pub host: String,
+}
+
+impl RuntimeRecord {
+    /// 本地控制/健康探测应连接的地址（通配地址回落到回环）。
+    pub fn base_url(&self) -> String {
+        base_url_for(&self.host, self.port)
+    }
 }
 
 /// runtime 文件的解析结果（v1 可读但不可激活）。
@@ -143,9 +185,22 @@ pub fn runtime_file_path() -> PathBuf {
     jitter_core::system::get_config_dir().join(RUNTIME_FILE_NAME)
 }
 
-/// 按端口 / 数据库路径构建 v2 身份记录。
-pub fn build_runtime_record(port: u16, db_path: &str) -> RuntimeRecord {
+/// 与 systemd `XDG_CONFIG_HOME=/var/lib/jitter` 对齐的兜底路径：
+/// 数据目录下 `<db 目录>/jitter/jitter.runtime.json`。CLI 未继承
+/// `XDG_CONFIG_HOME` 时也能找到服务进程写的运行时文件。
+fn runtime_file_path_beside_db(db_path: &str) -> Option<PathBuf> {
+    let trimmed = db_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parent = Path::new(trimmed).parent()?;
+    Some(parent.join("jitter").join(RUNTIME_FILE_NAME))
+}
+
+/// 按端口 / 数据库路径 / 实际监听地址构建 v2 身份记录。
+pub fn build_runtime_record(port: u16, db_path: &str, host: &str) -> RuntimeRecord {
     let instance = jitter_core::instance::instance_name();
+    let host = normalize_connection_host(host);
     RuntimeRecord {
         schema: RUNTIME_SCHEMA_VERSION,
         instance: instance.clone(),
@@ -153,9 +208,10 @@ pub fn build_runtime_record(port: u16, db_path: &str) -> RuntimeRecord {
         pid: std::process::id(),
         start_time: process_start_ms(),
         nonce: instance_nonce().to_string(),
-        url: format!("http://127.0.0.1:{port}"),
+        url: base_url_for(&host, port),
         db_path: db_path.to_string(),
         lock_id: lock_id_for(&instance, db_path),
+        host,
     }
 }
 
@@ -319,9 +375,27 @@ pub fn read_runtime_file_at(path: &Path) -> ParsedRuntime {
         .unwrap_or(ParsedRuntime::Unreadable)
 }
 
-/// 读当前实例配置目录下的 runtime 文件。
+/// 当前真正可读的 runtime 文件路径：优先配置目录，找不到时退回数据目录兜底路径
+/// （systemd 服务把 XDG_CONFIG_HOME 设成了数据目录）。
+pub fn resolved_runtime_file_path() -> PathBuf {
+    let primary = runtime_file_path();
+    if !matches!(read_runtime_file_at(&primary), ParsedRuntime::Unreadable) {
+        return primary;
+    }
+    let db_path = jitter_core::config::get_active_config().db_path;
+    if let Some(fallback) = runtime_file_path_beside_db(&db_path) {
+        if fallback != primary
+            && !matches!(read_runtime_file_at(&fallback), ParsedRuntime::Unreadable)
+        {
+            return fallback;
+        }
+    }
+    primary
+}
+
+/// 读当前实例的 runtime 文件。
 pub fn read_runtime_file() -> ParsedRuntime {
-    read_runtime_file_at(&runtime_file_path())
+    read_runtime_file_at(&resolved_runtime_file_path())
 }
 
 // ---------------------------------------------------------------------------
@@ -367,9 +441,7 @@ pub fn decide_second_instance_action(
                 Some(live) if identity_matches_file(record, live) => {
                     SecondInstanceAction::ActivateExisting
                 }
-                Some(_) | None => {
-                    SecondInstanceAction::OpenUrl(format!("http://127.0.0.1:{}", record.port))
-                }
+                Some(_) | None => SecondInstanceAction::OpenUrl(record.base_url()),
             }
         }
     }
@@ -681,7 +753,8 @@ async fn control_handler(
         return (axum::http::StatusCode::FORBIDDEN, Json(json!({ "error": "缺少来源地址" })))
             .into_response();
     };
-    if !address.ip().is_loopback() {
+    let bound_ip = crate::ACTUAL_BOUND_IP.get().copied();
+    if !address.ip().is_loopback() && bound_ip != Some(address.ip()) {
         return (
             axum::http::StatusCode::FORBIDDEN,
             Json(json!({ "error": "只接受本机请求" })),
@@ -844,7 +917,7 @@ pub fn activate_existing_instance_blocking(
     let Some(record) = record else {
         return ActivateOutcome::NoRecord;
     };
-    let base = format!("http://127.0.0.1:{}", record.port);
+    let base = record.base_url();
     let Ok(client) = reqwest::blocking::Client::builder().build() else {
         return ActivateOutcome::Unhealthy;
     };
@@ -936,8 +1009,8 @@ pub fn handoff_to_existing_instance(os_open: impl FnOnce(&str)) -> bool {
 }
 
 /// 写入当前身份的 runtime 文件（主实例启动时）。
-pub fn publish_runtime_file(port: u16, db_path: &str) {
-    let record = build_runtime_record(port, db_path);
+pub fn publish_runtime_file(port: u16, db_path: &str, host: &str) {
+    let record = build_runtime_record(port, db_path, host);
     publish_identity(record.clone());
     if let Some(parent) = runtime_file_path().parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -1089,6 +1162,7 @@ mod tests {
             url: "http://127.0.0.1:3457".to_string(),
             db_path: dir.join("app.db").to_string_lossy().to_string(),
             lock_id: dir.join("app.lock").to_string_lossy().to_string(),
+            host: "127.0.0.1".to_string(),
         }
     }
 
@@ -1135,6 +1209,32 @@ mod tests {
             }
             other => panic!("v2 必须解析为 V2，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn runtime_record_persists_non_loopback_host_and_normalizes_wildcard() {
+        let record = build_runtime_record(8080, "data/app.db", "192.168.1.10");
+        assert_eq!(record.host, "192.168.1.10");
+        assert_eq!(record.base_url(), "http://192.168.1.10:8080");
+        let text = serde_json::to_string(&record).expect("serialize");
+        assert!(text.contains("\"host\":\"192.168.1.10\""), "{text}");
+        let parsed = parse_runtime_record(&text);
+        match parsed {
+            ParsedRuntime::V2(parsed) => {
+                assert_eq!(parsed.host, "192.168.1.10");
+                assert_eq!(parsed.base_url(), "http://192.168.1.10:8080");
+            }
+            other => panic!("expected V2, got {other:?}"),
+        }
+
+        let wildcard = build_runtime_record(8080, "data/app.db", "0.0.0.0");
+        assert_eq!(wildcard.host, "127.0.0.1");
+        assert_eq!(wildcard.base_url(), "http://127.0.0.1:8080");
+        assert_eq!(
+            base_url_for("::1", 3000),
+            "http://[::1]:3000",
+            "IPv6 地址必须加方括号"
+        );
     }
 
     #[test]
@@ -1759,6 +1859,7 @@ mod tests {
             url: format!("http://127.0.0.1:{port}"),
             db_path: String::new(),
             lock_id: String::new(),
+            host: "127.0.0.1".to_string(),
         }
     }
 

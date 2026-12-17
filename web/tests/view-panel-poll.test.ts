@@ -76,6 +76,7 @@ function mountPanel(extraProps: Record<string, unknown> = {}) {
 describe('看板刷新策略', () => {
   beforeEach(() => {
     vi.useFakeTimers()
+    localStorage.clear()
     setActivePinia(createPinia())
     getTaskView.mockReset()
     runTask.mockReset()
@@ -151,6 +152,33 @@ describe('看板刷新策略', () => {
     await refreshButton!.trigger('click')
     await flushPromises()
     expect(runTask).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('折叠后切任务/回到前台都不自动查询，手动刷新仍可查询', async () => {
+    localStorage.setItem('jitter.view.collapsed', 'true')
+    const wrapper = mountPanel()
+    await flushPromises()
+    expect(runTask).not.toHaveBeenCalled()
+
+    await wrapper.setProps({ taskId: 't2', taskName: '另一个任务' })
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(runTask).not.toHaveBeenCalled()
+
+    setVisibility('hidden')
+    setVisibility('visible')
+    await flushPromises()
+    expect(runTask).not.toHaveBeenCalled()
+
+    const refreshButton = wrapper
+      .findAll('button')
+      .find((button) => /刷\s*新/.test(button.text()))
+    expect(refreshButton).toBeTruthy()
+    await refreshButton!.trigger('click')
+    await flushPromises()
+    expect(runTask).toHaveBeenCalledTimes(1)
+    expect(runTask).toHaveBeenCalledWith('t2')
     wrapper.unmount()
   })
 

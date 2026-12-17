@@ -246,6 +246,24 @@ fn requires_proxy_when_proxy_user_is_used_and_strips_proxy_url_credentials() {
 }
 
 #[test]
+fn replacing_the_proxy_drops_credentials_from_the_previous_proxy() {
+    let spec = json!(parse_curl_command(
+        "curl -x http://old:secret@proxy-a.example:8080 -x http://proxy-b.example:9090 https://example.com"
+    )
+    .expect("parse"));
+    let options = options(&spec);
+    assert_eq!(
+        options.get("proxy").and_then(|v| v.as_str()),
+        Some("http://proxy-b.example:9090/")
+    );
+    assert_eq!(
+        options.get("proxyAuthorization"),
+        None,
+        "新代理不带凭据时不得沿用旧代理账号密码"
+    );
+}
+
+#[test]
 fn explicit_headers_win_over_convenience_flags() {
     let first = json!(parse_curl_command(
         "curl -H 'Authorization: Custom' -u user:pass -H 'User-Agent: Explicit' -A Agent https://example.com"

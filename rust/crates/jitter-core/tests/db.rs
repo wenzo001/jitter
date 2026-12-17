@@ -1029,6 +1029,83 @@ fn prune_logs_respects_per_task_retention() {
 }
 
 #[test]
+fn prune_logs_keeps_real_task_rows_when_notify_rows_are_newer() {
+    let dir = temp_dir();
+    let _db_guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = format!("{dir}\\app.db");
+    let _ = fs::remove_file(&path);
+    init_db(Some(&path)).expect("init");
+    create_task(&task_input("notify-prune"), "t1", 1000).expect("create");
+
+    let task_log = insert_log(&NewLogInput {
+        task_id: "t1".into(),
+        executed_at: 1000,
+        kind: Some(LogKind::Task),
+        ..Default::default()
+    })
+    .expect("task log");
+    let notify_log = insert_log(&NewLogInput {
+        task_id: "t1".into(),
+        executed_at: 2000,
+        kind: Some(LogKind::Notify),
+        parent_log_id: Some(task_log),
+        ..Default::default()
+    })
+    .expect("notify log");
+
+    // 每任务只留 1 条：保留的必须是可见任务日志，而不是隐藏通知。
+    let outcome = prune_logs(10_000, 0, 1).expect("prune");
+    assert_eq!(outcome.by_count, 0, "只有一条可见任务日志，不该删它");
+    let task_logs = list_logs("t1", 100, None).expect("list task logs");
+    assert!(
+        task_logs
+            .iter()
+            .any(|row| row.id == task_log && row.kind == "task"),
+        "可见任务日志必须保留，不能被隐藏通知挤掉：{task_logs:?}"
+    );
+    assert!(
+        get_log(notify_log).expect("notify detail").is_some(),
+        "父日志还在时，附属通知不应被误删"
+    );
+
+    // 父日志被删除后，附属通知也要一起清掉，不能留下孤儿行。
+    let parent_deleted = insert_log(&NewLogInput {
+        task_id: "t1".into(),
+        executed_at: 3000,
+        kind: Some(LogKind::Task),
+        ..Default::default()
+    })
+    .expect("second task log");
+    let orphan = insert_log(&NewLogInput {
+        task_id: "t1".into(),
+        executed_at: 4000,
+        kind: Some(LogKind::Notify),
+        parent_log_id: Some(parent_deleted),
+        ..Default::default()
+    })
+    .expect("second notify");
+    with_connection(|conn| {
+        conn.execute(
+            "DELETE FROM logs WHERE id = ?1",
+            rusqlite::params![parent_deleted],
+        )?;
+        Ok(())
+    })
+    .expect("delete parent");
+    let outcome = prune_logs(10_000, 1, 1).expect("prune orphan");
+    assert!(outcome.deleted >= 1);
+    assert!(
+        get_log(orphan).expect("orphan lookup").is_none(),
+        "父日志不存在的通知行必须被清理"
+    );
+
+    cleanup(&path);
+    close_db();
+}
+
+#[test]
 fn settings_override_the_config_default() {
     let dir = temp_dir();
     let _db_guard = DB_LOCK

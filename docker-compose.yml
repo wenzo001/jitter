@@ -6,11 +6,12 @@ services:
     restart: unless-stopped
     ports:
       # 对外端口由 JITTER_PORT 控制（默认 3000）：JITTER_PORT=8080 docker compose up -d
+      # 容器内外端口保持一致，Host 校验才能通过。
       # 注意不要写成 "127.0.0.1:…"：那样只有本机能访问，内网同事打不开。
-      - "${JITTER_PORT:-3000}:3000"
+      - "${JITTER_PORT:-3000}:${JITTER_PORT:-3000}"
     environment:
       HOST: 0.0.0.0
-      PORT: "3000"
+      PORT: "${JITTER_PORT:-3000}"
       JITTER_CONFIG: /app/jitter.config.json
       JITTER_DB_PATH: /app/data/app.db
     volumes:

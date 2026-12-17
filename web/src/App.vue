@@ -565,6 +565,14 @@ watch(visibility, (state) => {
     pauseMetrics()
     return
   }
+  // 登录门盖着时（会话过期后切回前台等）不能恢复轮询，否则会持续发 401。
+  if (auth.gateOpen) {
+    pauseTick()
+    pausePoll()
+    pauseMetrics()
+    diagnostics.stopHealthPolling()
+    return
+  }
   resumeTick()
   resumePoll()
   resumeMetrics()
@@ -578,7 +586,9 @@ watch(visibility, (state) => {
 
 /** 首屏数据加载：只有过了登录门才执行（未登录时一个业务请求都不发）。 */
 async function bootstrap(): Promise<void> {
+  if (auth.gateOpen) return
   await app.loadConfig()
+  if (auth.gateOpen) return
   try {
     await tasks.load()
   } catch (error) {
@@ -586,6 +596,13 @@ async function bootstrap(): Promise<void> {
     diagnostics.reportError(t('diagnostics.sourceTaskListFailed'), error)
   }
   await app.loadSystem()
+  if (auth.gateOpen) {
+    pauseTick()
+    pausePoll()
+    pauseMetrics()
+    diagnostics.stopHealthPolling()
+    return
+  }
   void app.refreshMetrics()
   void app.loadHoliday()
   if (visibility.value !== 'hidden') {

@@ -86,8 +86,8 @@ async function queryOnce(manual = false): Promise<void> {
     if (manual) manualQueued = true
     return
   }
-  // 停用/暂停的任务不做自动查询（避免"明明暂停了却每 10 秒跑一次"）。
-  if (!manual && props.autoQuery === false) return
+  // 折叠状态、停用/暂停的任务不做自动查询（避免"明明折叠/暂停了却还在跑"）。
+  if (!manual && (collapsed.value || props.autoQuery === false)) return
   // 页面不可见时绝不发上游请求（用户明确要求：后台零请求）。
   if (visibility.value !== 'visible') return
   if (!manual && id === lastQueryId && Date.now() - lastQueryAt < QUERY_DEDUPE_MS) return

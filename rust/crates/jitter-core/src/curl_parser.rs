@@ -1377,9 +1377,9 @@ fn apply_value(
         "-x" | "--proxy" => {
             let validated = validate_proxy(value)?;
             *proxy = Some(validated.url);
-            if let Some(authorization) = validated.authorization {
-                *proxy_authorization = Some(authorization);
-            }
+            // 每次指定代理都替换代理凭据：新代理 URL 里没有凭据时，
+            // 必须清掉上一个代理的 Authorization，不能把旧凭据发给新代理。
+            *proxy_authorization = validated.authorization;
             Ok(())
         }
         "--noproxy" => {
