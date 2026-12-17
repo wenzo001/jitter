@@ -419,6 +419,18 @@ cd D:/fwd/code/Jitter
 
 ## 六、本轮已经做完的事（可以直接接手）
 
+### 6.0.34 v2.1.53 发布记录（第二轮审计全量修复：数据迁移 / 备份恢复 / 鉴权部署 / 暂停调度 / 前端竞态）
+
+发布：tag `v2.1.53`（2026-12-17 22:03 CST），Release 非 draft、非 prerelease，5 平台资产齐（共 10 个 ZIP + `.sha256`）。抽查 windows-x64：ZIP SHA-256 `6b0707fa79d8fdb514bbe2f98c01208083a985dd875b89e732be78ac2621fd72` 与旁车一致，ZIP 内只有 `jitter.exe`（10,030,080 字节，SHA-256 `d181ff1ff27e844ce7472f52489ff6e1c01519c3e4ae02cd9e09bc5e56b47a7b`）。主分支 CI #50069114735 全绿，发布流水线 #50069660522 全绿。
+提交：`d534fbb`（fix：全量修复第二轮审计问题并补齐回归测试）、`746badf`（chore(release)：prepare v2.1.53）；annotated tag `v2.1.53`。
+
+- **数据与恢复**：迁移重试只处理无内容引用的失败行，已有引用但被误标失败的行深度校验后恢复状态，不再用空旧列覆盖 V2 正文；缺失正文改用空串标记并兼容旧哨兵哈希；保留清理按任务条数排除 `notify` 并清理孤儿通知；恢复证据增加 replace 后提交标记，启动恢复只在已提交且现场库有效时 finalize，其余回滚旧库/WAL 并清理 staging。
+- **调度与执行**：暂停从明天开始时保留今天计划；恢复按已算好的目标时刻直接排期；启动恢复跳过暂停日；暂停/恢复写库错误不再吞掉；显式 `insecure:false` 生效；重复 `-x/--proxy` 清空旧代理凭据；`$json` 支持标量、属性与 JSON `null`；测试请求超时上限压过 curl 显式超时。
+- **安全与部署**：首次开启访问密码仅允许本机（回环或绑定地址本机来源），新增 `jitter auth set --password-stdin`；登录并发尝试原子限额，改密/关密码复用限速；登录门打开时不恢复 401 轮询；systemd 增加 `XDG_CONFIG_HOME=/var/lib/jitter` 并支持 CLI 兜底读取，绑定具体地址时 CLI 控制与健康探测走实际地址；Docker Compose 内外端口统一为 `JITTER_PORT`；修复 HTTPS 443 / 反代无端口 Host 与 Origin 校验；安装脚本强制 SHA-256 校验并等待健康检查，失败打印日志返回非 0；release 流水线增加 tag 与 Cargo/web 版本一致 gate；脚本补可执行位与 `.gitattributes`。
+- **前端**：清理日志弹窗范围切换加请求序号并绑定预览范围；数据看板折叠后不再自动查询；日志 store 清理详情缓存并使在途详情响应失效，切换任务立即清旧错误；健康检查关闭默认 GET 重试且旧轮次失败仍计入连续失败；任务排序乐观更新并串行请求、旧响应不回滚新顺序。
+- **测试**：`cargo test --workspace` 688 项全绿；前端 `vue-tsc --noEmit`、Vite production build、`vitest` 39 文件 291 项全绿；`bash -n deploy/install-linux.sh` 通过；主分支 CI 与发布流水线全绿。
+- **生产实例**：未改动用户正式安装目录，需用户自行替换安装新版。
+
 ### 6.0.33 v2.1.52 发布记录（审计修复：鉴权 / 更新重启 / 调度边界 / 前端竞态）
 
 发布：tag `v2.1.52`（2026-12-17 13:49 CST），Release 非 draft、非 prerelease，5 平台资产齐（共 10 个 ZIP + `.sha256`）。抽查 windows-x64：ZIP SHA-256 `0022c114908e236ae4704c8e093498a4cd5024be654013c4706836b9a77e590c` 与旁车一致，ZIP 内只有 `jitter.exe`（10,020,864 字节，SHA-256 `4586b52ac2db330f86c450383bbfb0e04d0a1324f4802b6d92efd087034f1af6`）。主分支 CI #49986150332 全绿，发布流水线 #49986158731 全绿。
