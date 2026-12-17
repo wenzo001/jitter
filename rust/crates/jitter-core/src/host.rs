@@ -472,7 +472,7 @@ fn is_useful_ipv4(ip: &str) -> bool {
 /// 虚拟网卡 / 隧道 / 回环：它们「有地址」不代表真的连着网，一律不算。
 fn is_virtual_adapter(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    const VIRTUAL_HINTS: [&str; 13] = [
+    const VIRTUAL_HINTS: [&str; 17] = [
         "virtual",
         "vmware",
         "virtualbox",
@@ -483,11 +483,19 @@ fn is_virtual_adapter(name: &str) -> bool {
         "tap-",
         "wsl",
         "docker",
+        "veth",
+        "cni",
         "bluetooth",
         "vpn",
         "tailscale",
+        "virbr",
+        "bridge",
     ];
+    const VIRTUAL_PREFIXES: [&str; 5] = ["br-", "wg", "tun", "ppp", "tap"];
     VIRTUAL_HINTS.iter().any(|hint| lower.contains(hint))
+        || VIRTUAL_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
 }
 
 // ---------------------------------------------------------------------------
@@ -1005,5 +1013,20 @@ mod platform {
 
     pub fn apply_keep_awake(_keep: bool) -> Result<(), String> {
         Err("当前平台没有防休眠机制".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_virtual_adapter;
+
+    #[test]
+    fn virtual_adapters_are_filtered_but_physical_names_are_not() {
+        for name in ["virbr0", "br-1234", "veth9a", "docker0", "wg0", "tun0", "ppp0"] {
+            assert!(is_virtual_adapter(name), "{name} 应视为虚拟网卡");
+        }
+        for name in ["eth0", "en0", "wlan0"] {
+            assert!(!is_virtual_adapter(name), "{name} 不应被过滤");
+        }
     }
 }

@@ -1,6 +1,5 @@
 //! 运行统计：每任务最近 N 次成功率与全局概览。
 
-use chrono::{DateTime, Local};
 use serde::Serialize;
 
 use crate::db::{count_runs_since, list_recent_task_logs, list_tasks};
@@ -44,15 +43,7 @@ pub struct MetricsReport {
 }
 
 fn start_of_local_day(now: i64) -> i64 {
-    let datetime = DateTime::from_timestamp_millis(now)
-        .unwrap_or_else(|| DateTime::from_timestamp_millis(0).expect("epoch"))
-        .with_timezone(&Local);
-    datetime
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .and_then(|naive| naive.and_local_timezone(Local).earliest())
-        .map(|value| value.timestamp_millis())
-        .unwrap_or(now)
+    crate::window::start_of_local_day(now, 0)
 }
 
 fn rate(ok: i64, runs: i64) -> Option<f64> {
@@ -60,6 +51,20 @@ fn rate(ok: i64, runs: i64) -> Option<f64> {
         return None;
     }
     Some(((ok as f64 / runs as f64) * 1000.0).round() / 1000.0)
+}
+
+fn log_succeeded(row: &crate::db::LogSummary) -> bool {
+    match row.matched {
+        Some(matched) => matched != 0,
+        // 旧记录没有 matched：沿用「无错误且 2xx」。
+        None => {
+            row.error.is_none()
+                && row
+                    .response_status
+                    .map(|status| (200..300).contains(&status))
+                    .unwrap_or(false)
+        }
+    }
 }
 
 /// 每个任务最近几次执行的健康度（每任务一次有界索引扫描）。
@@ -72,9 +77,7 @@ pub fn get_task_metrics(window: i64) -> Result<Vec<TaskMetrics>, crate::db::DbEr
         let mut duration_total = 0i64;
         let mut duration_count = 0i64;
         for row in &rows {
-            let success = row.error.is_none()
-                && row.response_status.map(|status| (200..300).contains(&status)).unwrap_or(false);
-            if success {
+            if log_succeeded(row) {
                 ok += 1;
             }
             if let Some(duration) = row.duration_ms {

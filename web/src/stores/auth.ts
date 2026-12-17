@@ -70,7 +70,9 @@ export const useAuthStore = defineStore('auth', () => {
 
   /** 任意接口返回 401 时调用：立刻回到登录页，不再等下一次轮询。 */
   function onUnauthorized(): void {
-    if (mode.value !== 'enabled') return
+    // 缓存可能是旧的（刚恢复带密码的备份、或另一个标签页开启了密码），
+    // 这时必须按「服务端已开启密码且当前未登录」处理，否则登录门永远不出现。
+    mode.value = 'enabled'
     authenticated.value = false
     session.value = null
   }

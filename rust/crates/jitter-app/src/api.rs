@@ -711,10 +711,11 @@ fn last_run_view(row: &db::LogSummary) -> Json {
             .response_status
             .map(|status| (200..300).contains(&status))
             .unwrap_or(false);
-    let outcome = if !request_ok {
-        "failed"
-    } else if row.matched.unwrap_or(0) != 0 {
+    let succeeded = row.matched == Some(1) || (row.matched.is_none() && request_ok);
+    let outcome = if succeeded {
         "success"
+    } else if !request_ok {
+        "failed"
     } else {
         "condition_miss"
     };
@@ -3352,7 +3353,7 @@ where
     C: FnOnce() -> CF,
     CF: std::future::Future<Output = updater::UpdateInfo>,
     A: FnOnce(updater::UpdateInfo) -> AF + Send + 'static,
-    AF: std::future::Future<Output = (bool, String)> + Send + 'static,
+    AF: std::future::Future<Output = (bool, bool, String)> + Send + 'static,
     S: FnOnce() + Send + 'static,
 {
     if body.confirm != Some(true) {
@@ -3361,25 +3362,31 @@ where
     let info = check().await;
     // 文件替换一旦开始，请求断开不能撤回安装或撤销随后的进程退出。
     let result = tokio::spawn(async move {
-        let (ok, message) = apply(info).await;
-        if ok {
+        let (installed, should_shutdown, message) = apply(info).await;
+        if should_shutdown {
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 tracing::info!("升级完成，开始优雅关停");
                 shutdown();
             });
         }
-        (ok, message)
+        (installed, should_shutdown, message)
     })
     .await;
-    let (ok, message) = match result {
+    let (installed, should_shutdown, message) = match result {
         Ok(result) => result,
         Err(error) => (
+            false,
             false,
             format!("升级任务异常终止，请检查程序文件状态：{error}"),
         ),
     };
-    AxumJson(json!({ "ok": ok, "message": message })).into_response()
+    AxumJson(json!({
+        "ok": should_shutdown,
+        "installed": installed,
+        "message": message
+    }))
+    .into_response()
 }
 
 fn uuid() -> String {
@@ -3948,7 +3955,7 @@ pub(crate) mod tests {
                     error: None,
                 })
             },
-            |_| async { (true, "升级完成，正在重启…".into()) },
+            |_| async { (true, true, "升级完成，正在重启…".into()) },
             move || {
                 let _ = shutdown_tx.send(());
             },
@@ -3960,6 +3967,51 @@ pub(crate) mod tests {
             .await
             .expect("升级成功后必须触发关停")
             .expect("关停通知");
+    }
+
+    #[tokio::test]
+    async fn installed_update_with_failed_restart_does_not_shut_down() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let response = update_apply_using(
+            UpdateApplyBody {
+                confirm: Some(true),
+            },
+            || {
+                std::future::ready(updater::UpdateInfo {
+                    current: "1.0.0".into(),
+                    latest: Some("1.1.0".into()),
+                    available: true,
+                    notes: None,
+                    url: None,
+                    published_at: None,
+                    asset: None,
+                    error: None,
+                })
+            },
+            |_| async {
+                (
+                    true,
+                    false,
+                    "升级已安装，但自动重启失败，请手动重启".into(),
+                )
+            },
+            move || {
+                let _ = shutdown_tx.send(());
+            },
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let payload: Json = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["installed"], true);
+        tokio::time::timeout(std::time::Duration::from_millis(200), shutdown_rx)
+            .await
+            .expect("检查关停信号超时")
+            .expect_err("重启失败时不能发出关停信号");
     }
 
     #[tokio::test]
@@ -3989,7 +4041,7 @@ pub(crate) mod tests {
                 let _ = started_tx.send(());
                 let _ = release_rx.await;
                 let _ = finished_tx.send(());
-                (false, "fixture complete".into())
+                (false, false, "fixture complete".into())
             },
             || {},
         ));

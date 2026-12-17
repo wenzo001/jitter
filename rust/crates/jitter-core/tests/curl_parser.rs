@@ -310,6 +310,16 @@ fn maps_data_urlencode_and_url_query() {
     ).expect("parse"));
     assert_eq!(body(&data), Some("q=hello%20world".to_string()));
 
+    let apostrophe = json!(parse_curl_command(
+        "curl --data-urlencode \"q=it's\" https://example.com"
+    )
+    .expect("parse"));
+    assert_eq!(
+        body(&apostrophe),
+        Some("q=it's".to_string()),
+        "encodeURIComponent 不转义单引号"
+    );
+
     let query = json!(parse_curl_command(
         "curl --url-query 'a=1' --url-query '+b=hello world' https://example.com/path"
     ).expect("parse"));

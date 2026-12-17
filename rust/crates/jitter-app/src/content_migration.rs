@@ -66,8 +66,9 @@ async fn run_content_migration_step(
     }
     let status = db::blocking(|| db::content_storage_status()).await?;
 
-    // 第一步：把旧日志迁到内容寻址结构（正文按需拆块）。
-    if status.pending > 0 {
+    // 第一步：把旧日志迁到内容寻址结构（正文按需拆块）；失败行也要定期重试，
+    // 否则 pending 归零后它们永远不会再被处理。
+    if status.pending > 0 || status.failed > 0 {
         let batch = db::blocking(move || db::content_backfill_batch(Some(batch_size))).await?;
         if batch.processed > 0 {
             progress.reconcile = None;

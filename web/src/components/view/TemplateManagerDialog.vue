@@ -5,7 +5,7 @@
  * 预览走 `POST /api/tasks/:id/view/preview`，用当前选中的任务最近一次成功响应渲染；
  * 没有选中任务时只能编辑 JSON，不能预览。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   createViewTemplate,
@@ -208,6 +208,7 @@ async function infer(): Promise<void> {
 /* ---------------- 实时预览 ---------------- */
 
 let previewTimer: number | undefined
+let previewSeq = 0
 
 function schedulePreview(): void {
   window.clearTimeout(previewTimer)
@@ -215,14 +216,18 @@ function schedulePreview(): void {
 }
 
 async function runPreview(): Promise<void> {
+  const seq = ++previewSeq
   previewError.value = ''
   if (!props.taskId || !json.value.trim()) {
     preview.value = null
     return
   }
   try {
-    preview.value = await previewTaskView(props.taskId, { template: json.value })
+    const result = await previewTaskView(props.taskId, { template: json.value })
+    if (seq !== previewSeq) return
+    preview.value = result
   } catch (error) {
+    if (seq !== previewSeq) return
     preview.value = null
     previewError.value = error instanceof Error ? error.message : String(error)
   }
@@ -231,9 +236,19 @@ async function runPreview(): Promise<void> {
 watch(
   () => props.open,
   (open) => {
-    if (open) void reload()
+    if (open) {
+      void reload()
+    } else {
+      window.clearTimeout(previewTimer)
+      previewSeq += 1
+    }
   },
 )
+
+onBeforeUnmount(() => {
+  window.clearTimeout(previewTimer)
+  previewSeq += 1
+})
 
 watch([json, () => props.taskId], () => {
   if (props.open) schedulePreview()

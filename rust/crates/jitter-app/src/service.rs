@@ -228,7 +228,8 @@ pub fn spawn_replacement() -> Result<u32, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // 继承标准输出：systemd / journald 下重启后日志还能接到原来的流里，
     // 而不是从这一刻起只剩文件日志。
-    spawn_detached(&exe, &args, None, true)
+    let db_path = jitter_core::config::get_active_config().db_path;
+    spawn_detached(&exe, &args, Some(&db_path), None, true)
 }
 
 /// 后台启动一个 Jitter（`jitter start` 用）：参数是命令行剩下的部分。
@@ -237,7 +238,7 @@ fn spawn_background(config: &AppConfig, args: &[String]) -> Result<u32, String> 
     let log_dir = jitter_core::logging::log_dir(&config.db_path);
     let _ = std::fs::create_dir_all(&log_dir);
     let console = log_dir.join("console.log");
-    spawn_detached(&exe, args, Some(console), false)
+    spawn_detached(&exe, args, Some(&config.db_path), Some(console), false)
 }
 
 /// 统一的「脱离式」启动。
@@ -247,6 +248,7 @@ fn spawn_background(config: &AppConfig, args: &[String]) -> Result<u32, String> 
 fn spawn_detached(
     exe: &std::path::Path,
     args: &[String],
+    db_path: Option<&str>,
     console: Option<std::path::PathBuf>,
     inherit_stdio: bool,
 ) -> Result<u32, String> {
@@ -258,6 +260,9 @@ fn spawn_detached(
             jitter_core::updater::startup_handoff_ms().to_string(),
         )
         .stdin(Stdio::null());
+    if let Some(db_path) = db_path.map(str::trim).filter(|path| !path.is_empty()) {
+        command.env(jitter_core::config::DB_PATH_ENV, db_path);
+    }
 
     if inherit_stdio {
         command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
@@ -319,6 +324,11 @@ fn spawn_detached(
                             jitter_core::updater::startup_handoff_ms().to_string(),
                         )
                         .stdin(Stdio::null());
+                    if let Some(db_path) =
+                        db_path.map(str::trim).filter(|path| !path.is_empty())
+                    {
+                        retry.env(jitter_core::config::DB_PATH_ENV, db_path);
+                    }
                     if inherit_stdio {
                         retry.stdout(Stdio::inherit()).stderr(Stdio::inherit());
                     } else {

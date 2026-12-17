@@ -6,7 +6,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use chrono::{DateTime, Local};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as Json};
@@ -736,18 +735,7 @@ fn ensure_column(
 
 /// 本地零点，可按整自然日偏移（DST 安全）。
 pub fn local_day_start(timestamp: i64, offset_days: i64) -> i64 {
-    let datetime = DateTime::from_timestamp_millis(timestamp)
-        .unwrap_or_else(|| DateTime::from_timestamp_millis(0).expect("epoch"))
-        .with_timezone(&Local);
-    let date = if offset_days >= 0 {
-        datetime.date_naive() + chrono::Days::new(offset_days as u64)
-    } else {
-        datetime.date_naive() - chrono::Days::new((-offset_days) as u64)
-    };
-    date.and_hms_opt(0, 0, 0)
-        .and_then(|naive| naive.and_local_timezone(Local).earliest())
-        .map(|value| value.timestamp_millis())
-        .unwrap_or(timestamp)
+    crate::window::start_of_local_day(timestamp, offset_days)
 }
 
 /// 旧版只存 `paused_until`，会让「明天开始暂停」变成「立即开始」；
@@ -3977,8 +3965,9 @@ pub fn count_runs_since(cutoff: i64) -> Result<RunTotals, DbError> {
     with_db(|conn, _| {
         let row = conn.query_row(
             "SELECT COUNT(*) AS runs,
-                    SUM(CASE WHEN error IS NULL AND response_status IS NOT NULL
-                              AND response_status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) AS ok,
+                    SUM(CASE WHEN matched = 1
+                               OR (matched IS NULL AND error IS NULL
+                                   AND response_status BETWEEN 200 AND 299) THEN 1 ELSE 0 END) AS ok,
                     AVG(duration_ms) AS avg_ms
                FROM logs
               WHERE kind = 'task' AND executed_at >= ?1",

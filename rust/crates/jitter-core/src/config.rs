@@ -107,7 +107,19 @@ pub fn merge_config(base: &AppConfig, file: &Json) -> Result<AppConfig, ConfigEr
     };
     for (key, value) in fields {
         match key.as_str() {
-            "port" => merged.port = value.as_u64().unwrap_or(merged.port as u64) as u16,
+            "port" => {
+                let port = value
+                    .as_u64()
+                    .and_then(|raw| u16::try_from(raw).ok())
+                    .filter(|port| *port > 0);
+                match port {
+                    Some(port) => merged.port = port,
+                    None => tracing::warn!(
+                        "配置项 \"port\" 无效（必须是 1–65535 的整数），已沿用 {}",
+                        merged.port
+                    ),
+                }
+            }
             "host" => {
                 if let Some(text) = value.as_str() {
                     merged.host = text.to_string();
@@ -275,6 +287,30 @@ mod tests {
     /// 跨平台的可临时目录（Windows / Linux 上都是绝对路径）。
     fn temp_base(name: &str) -> PathBuf {
         std::env::temp_dir().join(name)
+    }
+
+    #[test]
+    fn invalid_port_keeps_other_config_fields() {
+        for port in [
+            serde_json::json!(0),
+            serde_json::json!(65536),
+            serde_json::json!(70000),
+            serde_json::json!(-1),
+            serde_json::json!("8080"),
+        ] {
+            let file = serde_json::json!({
+                "port": port,
+                "host": "0.0.0.0",
+                "dbPath": "/data/custom.db"
+            });
+            let merged = merge_config(&AppConfig::default(), &file).expect("config remains usable");
+            assert_eq!(merged.port, AppConfig::default().port);
+            assert_eq!(merged.host, "0.0.0.0");
+            assert_eq!(merged.db_path, "/data/custom.db");
+        }
+        let ok = merge_config(&AppConfig::default(), &serde_json::json!({ "port": 8080 }))
+            .expect("valid port");
+        assert_eq!(ok.port, 8080);
     }
 
     #[test]

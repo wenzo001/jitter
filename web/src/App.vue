@@ -94,6 +94,7 @@ const formMounted = ref(false)
 /** 弹窗标题由「新建 / 复制 / 编辑」和任务名拼出来，随语言实时变化。 */
 const formMode = ref<'create' | 'copy' | 'edit'>('create')
 const formTaskName = ref('')
+let taskActionSeq = 0
 
 const pauseOpen = ref(false)
 const pauseTarget = ref<Task | null>(null)
@@ -268,34 +269,41 @@ function selectTask(id: string) {
 }
 
 function openCreate() {
+  taskActionSeq += 1
   formMode.value = 'create'
   formTaskName.value = ''
   void openFormAfterMount(() => taskFormRef.value?.startCreate())
 }
 
 async function editTask(task: Task) {
+  const seq = ++taskActionSeq
   try {
     const data = await getTask(task.id)
-    if (!data?.task) return
+    if (!data?.task || seq !== taskActionSeq) return
     formMode.value = 'edit'
     formTaskName.value = data.task.name
     await openFormAfterMount(() => taskFormRef.value?.loadTask(data.task))
+    if (seq !== taskActionSeq) return
     app.setStatus(t('task.editingStatus', { name: task.name }))
   } catch (error) {
+    if (seq !== taskActionSeq) return
     app.setStatus(error instanceof Error ? error.message : String(error), true)
   }
 }
 
 /** 复制任务：把已有任务的整份配置复制一份，作为新任务创建。 */
 async function copyTask(task: Task) {
+  const seq = ++taskActionSeq
   try {
     const data = await getTask(task.id)
-    if (!data?.task) return
+    if (!data?.task || seq !== taskActionSeq) return
     formMode.value = 'copy'
     formTaskName.value = ''
     await openFormAfterMount(() => taskFormRef.value?.loadDraft(data.task))
+    if (seq !== taskActionSeq) return
     app.setStatus(t('task.copiedStatus', { name: task.name }))
   } catch (error) {
+    if (seq !== taskActionSeq) return
     app.setStatus(error instanceof Error ? error.message : String(error), true)
   }
 }
@@ -320,9 +328,10 @@ async function openFormAfterMount(prepare: () => void): Promise<void> {
 }
 
 async function testTask(task: Task) {
+  const seq = ++taskActionSeq
   try {
     const data = await getTask(task.id)
-    if (!data?.task) return
+    if (!data?.task || seq !== taskActionSeq) return
     const full = data.task
     const config: TestBenchConfig = {
       curl: curlOf(full),
@@ -342,16 +351,19 @@ async function testTask(task: Task) {
     globalTestOpen.value = true
     testRef.value?.openWith(config)
   } catch (error) {
+    if (seq !== taskActionSeq) return
     app.setStatus(error instanceof Error ? error.message : String(error), true)
   }
 }
 
 function openGlobalTest() {
+  taskActionSeq += 1
   globalTestOpen.value = true
   testRef.value?.openWith()
 }
 
 function applyGlobalTest(config: TestBenchConfig) {
+  taskActionSeq += 1
   formMode.value = 'create'
   formTaskName.value = ''
   void openFormAfterMount(() => {

@@ -119,13 +119,11 @@ fn minutes_to_hhmm(minutes: i64) -> String {
 /// 精确时间任务的有效窗口：`[T-N, T+N]`，截断在同一天内，
 /// 这样执行永远不会漏到相邻的日子（那会改变暂停归属）。`N = 0` 得到瞬时窗口。
 fn exact_time_window(time: &str, jitter_minutes: i64) -> Result<WindowSpec, ScheduleError> {
+    let base = parse_window(time, time)?;
     if jitter_minutes <= 0 {
-        return Ok(parse_window(time, time)?);
+        return Ok(base);
     }
-    let parts: Vec<&str> = time.split(':').collect();
-    let hours: i64 = parts.first().and_then(|part| part.parse().ok()).unwrap_or(0);
-    let minutes: i64 = parts.get(1).and_then(|part| part.parse().ok()).unwrap_or(0);
-    let center = hours * 60 + minutes;
+    let center = base.start_minutes;
     Ok(parse_window(
         &minutes_to_hhmm(center - jitter_minutes),
         &minutes_to_hhmm(center + jitter_minutes),

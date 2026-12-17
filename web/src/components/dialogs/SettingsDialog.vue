@@ -378,7 +378,7 @@ async function runConfirm() {
     await action()
     confirmOpen.value = false
   } catch (err) {
-    confirmBusy.value = false
+    confirmOpen.value = false
     app.setStatus(err instanceof Error ? err.message : String(err), true)
   } finally {
     confirmBusy.value = false
@@ -411,7 +411,12 @@ function askRestore(name: string) {
     true,
     async () => {
       await restoreBackup(name)
+      // 恢复会整个换库：密码模式可能跟着变了，先刷新登录状态再拉数据。
+      await auth.load()
       app.setStatus(t('backup.statusRestored'))
+      // 新库要求登录时不要再发受保护请求（401 会把“已恢复”误覆盖成失败），
+      // 登录成功后由 LoginGate 的 authenticated 事件统一 bootstrap。
+      if (auth.gateOpen) return
       await Promise.all([tasks.load(), app.loadConfig()])
       await logs.load(tasks.selectedId, { reset: true, pageSize: app.config.logsPageSize })
       await loadBackups()

@@ -204,6 +204,7 @@ mod imp {
         };
         let mut command = Command::new(&current);
         command
+            .args(std::env::args().skip(1))
             .env(
                 jitter_core::updater::STARTUP_HANDOFF_ENV,
                 jitter_core::updater::startup_handoff_ms().to_string(),
@@ -211,6 +212,10 @@ mod imp {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
+        let db_path = jitter_core::config::get_active_config().db_path;
+        if !db_path.trim().is_empty() {
+            command.env(jitter_core::config::DB_PATH_ENV, db_path);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

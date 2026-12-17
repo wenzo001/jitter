@@ -83,13 +83,21 @@ pub fn asset_name() -> String {
 pub fn compare_versions(a: &str, b: &str) -> i32 {
     struct Parsed {
         parts: Vec<i64>,
-        prerelease: String,
+        prerelease: Vec<String>,
     }
     fn parse(value: &str) -> Parsed {
         let cleaned = value.trim().trim_start_matches(['v', 'V']);
-        let (core, prerelease) = match cleaned.find('-') {
-            Some(index) => (&cleaned[..index], cleaned[index + 1..].to_string()),
-            None => (cleaned, String::new()),
+        // 构建元数据（+build）不参与版本新旧比较。
+        let without_build = cleaned.split('+').next().unwrap_or(cleaned);
+        let (core, prerelease) = match without_build.find('-') {
+            Some(index) => (
+                &without_build[..index],
+                without_build[index + 1..]
+                    .split('.')
+                    .map(str::to_string)
+                    .collect(),
+            ),
+            None => (without_build, Vec::new()),
         };
         let parts = core
             .split('.')
@@ -108,21 +116,50 @@ pub fn compare_versions(a: &str, b: &str) -> i32 {
             return if l > r { 1 } else { -1 };
         }
     }
-    if left.prerelease == right.prerelease {
+    // 正式版比同版本的任何预发布版都新。
+    if left.prerelease.is_empty() && right.prerelease.is_empty() {
         return 0;
     }
-    // 正式版比同版本的任何预发布版都新。
     if left.prerelease.is_empty() {
         return 1;
     }
     if right.prerelease.is_empty() {
         return -1;
     }
-    if left.prerelease > right.prerelease {
-        1
-    } else {
-        -1
+    let length = left.prerelease.len().max(right.prerelease.len());
+    for index in 0..length {
+        let (Some(l), Some(r)) = (left.prerelease.get(index), right.prerelease.get(index)) else {
+            return if left.prerelease.len() > right.prerelease.len() {
+                1
+            } else {
+                -1
+            };
+        };
+        if l == r {
+            continue;
+        }
+        match (l.parse::<i64>(), r.parse::<i64>()) {
+            (Ok(l), Ok(r)) => {
+                if l > r {
+                    return 1;
+                }
+                if l < r {
+                    return -1;
+                }
+                continue;
+            }
+            // 数字标识符优先级低于字母标识符。
+            (Ok(_), Err(_)) => return -1,
+            (Err(_), Ok(_)) => return 1,
+            (Err(_), Err(_)) => {
+                if l > r {
+                    return 1;
+                }
+                return -1;
+            }
+        }
     }
+    0
 }
 
 fn client(timeout: Duration) -> Result<reqwest::Client, String> {
@@ -983,39 +1020,85 @@ fn spawn_successor(exe: &std::path::Path) -> Result<(), String> {
     // 交接时把当前数据库路径显式传给新进程：新进程即使因为工作目录/配置文件
     // 探测结果不同，也不会换到另一个库（数据目录切换保护的第二道保险）。
     let db_path = crate::config::get_active_config().db_path;
+    let args: Vec<String> = std::env::args().skip(1).collect();
     spawn_successor_using(
         exe,
         Some(db_path.as_str()),
+        &args,
         |command| spawn_detached(command).map(|_| ()),
     )
+}
+
+fn configure_detached(command: &mut Command, breakaway: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: pre_exec 里只调用 async-signal-safe 的 setsid()。
+        unsafe {
+            command.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
+        let _ = breakaway;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP (| CREATE_BREAKAWAY_FROM_JOB)
+        let mut flags = 0x0000_0008 | 0x0000_0200;
+        if breakaway {
+            flags |= 0x0100_0000;
+        }
+        command.creation_flags(flags);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (command, breakaway);
+    }
 }
 
 fn spawn_successor_using(
     exe: &std::path::Path,
     db_path: Option<&str>,
-    spawn: impl FnOnce(Command) -> Result<(), String>,
+    args: &[String],
+    mut spawn: impl FnMut(Command) -> io::Result<()>,
 ) -> Result<(), String> {
-    let mut command = Command::new(exe);
-    command
-        .env(STARTUP_HANDOFF_ENV, STARTUP_HANDOFF_MS.to_string())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    if let Some(db_path) = db_path.map(str::trim).filter(|path| !path.is_empty()) {
-        command.env(crate::config::DB_PATH_ENV, db_path);
-    }
-    spawn(command)
-}
-
-/// 启动一个比本进程活得久的进程。
-fn spawn_detached(mut command: Command) -> Result<std::process::Child, String> {
+    let build = |breakaway: bool| {
+        let mut command = Command::new(exe);
+        // 沿用当前进程的命令行参数（--port / --host 等），避免重启后换端口。
+        command
+            .args(args)
+            .env(STARTUP_HANDOFF_ENV, STARTUP_HANDOFF_MS.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Some(db_path) = db_path.map(str::trim).filter(|path| !path.is_empty()) {
+            command.env(crate::config::DB_PATH_ENV, db_path);
+        }
+        configure_detached(&mut command, breakaway);
+        command
+    };
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        // DETACHED_PROCESS：脱离控制台。
-        command.creation_flags(0x0000_0008);
+        match spawn(build(true)) {
+            Ok(()) => Ok(()),
+            // 5 = ERROR_ACCESS_DENIED：当前 job 不允许 breakaway，去掉该标志重试。
+            Err(error) if error.raw_os_error() == Some(5) => {
+                spawn(build(false)).map_err(|error| error.to_string())
+            }
+            Err(error) => Err(error.to_string()),
+        }
     }
-    command.spawn().map_err(|error| error.to_string())
+    #[cfg(not(windows))]
+    {
+        spawn(build(false)).map_err(|error| error.to_string())
+    }
+}
+
+/// 启动一个比本进程活得久的进程（脱离标志已由调用方配置）。
+fn spawn_detached(mut command: Command) -> io::Result<std::process::Child> {
+    command.spawn()
 }
 
 static APPLY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -1039,8 +1122,11 @@ impl From<Result<(), String>> for InstallOutcome {
     }
 }
 
-/// 下载并安装最新 Release；调用方在返回成功后让本进程退出。
-pub async fn apply_update(info: &UpdateInfo) -> (bool, String) {
+/// 下载并安装最新 Release。
+///
+/// 返回 `(installed, should_shutdown, message)`：安装成功但重启失败时
+/// `installed = true`、`should_shutdown = false`，调用方不得退出旧进程。
+pub async fn apply_update(info: &UpdateInfo) -> (bool, bool, String) {
     apply_update_using(
         info,
         || download_and_extract(info.asset.as_ref().unwrap()),
@@ -1053,7 +1139,7 @@ async fn apply_update_using<F, Fut, I, R>(
     info: &UpdateInfo,
     prepare: F,
     install_new: I,
-) -> (bool, String)
+) -> (bool, bool, String)
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<PathBuf, String>>,
@@ -1064,11 +1150,13 @@ where
     if UPDATE_APPLIED.load(Ordering::SeqCst) {
         return (
             false,
+            false,
             "升级已经安装，请确认程序已重启（自动重启失败时请手动重启）".to_string(),
         );
     }
     if info.asset.is_none() {
         return (
+            false,
             false,
             info.error
                 .clone()
@@ -1076,7 +1164,7 @@ where
         );
     }
     if !info.available {
-        return (false, "当前已经是最新版本".to_string());
+        return (false, false, "当前已经是最新版本".to_string());
     }
     let result: InstallOutcome = match prepare().await {
         Ok(new_binary) => match tokio::task::spawn_blocking(move || install_new(&new_binary)).await
@@ -1086,19 +1174,20 @@ where
         },
         Err(message) => InstallOutcome::Failed(message),
     };
-    let message = match result {
-        InstallOutcome::Installed => "升级完成，正在重启…".to_string(),
-        InstallOutcome::InstalledRestartFailed(error) => {
-            format!("升级已安装，但自动重启失败，请手动重启：{error}")
-        }
+    let (should_shutdown, message) = match result {
+        InstallOutcome::Installed => (true, "升级完成，正在重启…".to_string()),
+        InstallOutcome::InstalledRestartFailed(error) => (
+            false,
+            format!("升级已安装，但自动重启失败，请手动重启：{error}"),
+        ),
         InstallOutcome::Failed(message) => {
             set_progress_error(&message);
-            return (false, message);
+            return (false, false, message);
         }
     };
     UPDATE_APPLIED.store(true, Ordering::SeqCst);
     set_progress("done", 100, &message);
-    (true, message)
+    (true, should_shutdown, message)
 }
 
 #[doc(hidden)]
@@ -1106,7 +1195,7 @@ pub async fn apply_update_with_for_test<F, Fut, I, R>(
     info: &UpdateInfo,
     prepare: F,
     install_new: I,
-) -> (bool, String)
+) -> (bool, bool, String)
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<PathBuf, String>>,
@@ -1114,11 +1203,6 @@ where
     R: Into<InstallOutcome> + Send + 'static,
 {
     apply_update_using(info, prepare, install_new).await
-}
-
-/// 测试辅助：下载的更新会落在的目录。
-pub fn get_update_work_dir() -> PathBuf {
-    std::env::temp_dir().join("jitter-update")
 }
 
 #[cfg(test)]
@@ -1400,8 +1484,14 @@ mod tests {
     #[test]
     fn successor_launch_does_not_wait_for_old_process_release() {
         let mut called = false;
-        spawn_successor_using(Path::new("unused-successor"), None, |command| {
+        let args = vec!["--port".to_string(), "8080".to_string()];
+        spawn_successor_using(Path::new("unused-successor"), None, &args, |command| {
             called = true;
+            let seen: Vec<String> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(seen, vec!["--port", "8080"], "重启必须沿用原命令行参数");
             let expected: std::ffi::OsString = STARTUP_HANDOFF_MS.to_string().into();
             assert_eq!(
                 command
@@ -1427,6 +1517,7 @@ mod tests {
         spawn_successor_using(
             Path::new("unused-successor"),
             Some("D:\\data\\app.db"),
+            &[],
             |command| {
                 assert_eq!(
                     command
@@ -1442,7 +1533,7 @@ mod tests {
         )
         .expect("spawn success is sufficient");
         // 空路径不写环境变量，避免把未初始化的默认相对路径传给新进程。
-        spawn_successor_using(Path::new("unused-successor"), Some("   "), |command| {
+        spawn_successor_using(Path::new("unused-successor"), Some("   "), &[], |command| {
             assert_eq!(
                 command
                     .get_envs()
@@ -1472,14 +1563,18 @@ mod tests {
         UPDATE_APPLIED.store(false, Ordering::SeqCst);
         let info = available_update();
 
-        let (ok, message) = apply_update_with_for_test(
+        let (installed, should_shutdown, message) = apply_update_with_for_test(
             &info,
             || async { Ok(PathBuf::from("unused-update-binary")) },
             |_| InstallOutcome::InstalledRestartFailed("自动重启失败：拒绝访问".to_string()),
         )
         .await;
 
-        assert!(ok, "文件已替换，重启失败不应被当成未安装：{message}");
+        assert!(installed, "文件已替换，重启失败不应被当成未安装：{message}");
+        assert!(
+            !should_shutdown,
+            "重启失败时旧进程不能退出，否则整机服务会消失：{message}"
+        );
         assert!(
             message.contains("手动重启"),
             "应明确要求手动重启：{message}"
@@ -1489,13 +1584,14 @@ mod tests {
             "已安装状态必须阻止重复安装"
         );
 
-        let (second_ok, second_message) = apply_update_with_for_test(
+        let (second_ok, second_shutdown, second_message) = apply_update_with_for_test(
             &info,
             || async { panic!("第二次 apply 不得再次下载") },
             |_| -> InstallOutcome { panic!("第二次 apply 不得再次替换文件") },
         )
         .await;
         assert!(!second_ok, "已安装的更新必须被幂等拒绝：{second_message}");
+        assert!(!second_shutdown);
         assert!(
             second_message.contains("已经安装"),
             "应说明拒绝原因：{second_message}"

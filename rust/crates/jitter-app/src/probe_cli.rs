@@ -39,6 +39,12 @@ pub fn run(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if let Some(usage) = options.help {
+        let mut out = Out::new();
+        out.line(format_args!("{usage}"));
+        out.finish();
+        return 0;
+    }
 
     let db_path = PathBuf::from(&options.db_path);
     let conn = match probe::open_readonly(&db_path) {
@@ -65,6 +71,7 @@ struct Options {
     db_path: String,
     logs_dir: Option<String>,
     limit: i64,
+    help: Option<&'static str>,
 }
 
 /// 解析命令行参数。
@@ -72,6 +79,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut db_path: Option<String> = None;
     let mut logs_dir: Option<String> = None;
     let mut limit: i64 = 20;
+    let mut help = None;
 
     let mut index = 0;
     while index < args.len() {
@@ -90,9 +98,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     .clamp(1, 500);
             }
             "--help" | "-h" => {
-                return Err(
-                    "用法：jitter probe --db <数据库路径> [--logs <运行日志目录>] [--limit <条数>]"
-                        .into(),
+                help = Some(
+                    "用法：jitter probe --db <数据库路径> [--logs <运行日志目录>] [--limit <条数>]",
                 );
             }
             other => return Err(format!("未知参数：{other}")),
@@ -100,10 +107,20 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         index += 1;
     }
 
+    if help.is_some() {
+        return Ok(Options {
+            db_path: String::new(),
+            logs_dir: None,
+            limit,
+            help,
+        });
+    }
+
     Ok(Options {
         db_path: db_path.ok_or("缺少 --db <数据库路径>")?,
         logs_dir,
         limit,
+        help: None,
     })
 }
 

@@ -15,7 +15,9 @@ const tables = ref<DatabaseTable[]>([])
 const current = ref<string>('')
 const rows = ref<DatabaseRows | null>(null)
 const page = ref(1)
-const loading = ref(false)
+const tablesLoading = ref(false)
+const rowsLoading = ref(false)
+const loading = computed(() => tablesLoading.value || rowsLoading.value)
 const error = ref('')
 
 const tableOptions = computed(() =>
@@ -58,43 +60,66 @@ function cellValue(record: unknown, column: { dataIndex?: unknown }): unknown {
 const total = computed(() => rows.value?.total ?? 0)
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
 
+let tablesSeq = 0
+
 async function loadTables(): Promise<void> {
-  loading.value = true
+  const seq = ++tablesSeq
+  tablesLoading.value = true
   error.value = ''
   try {
     const data = await listDatabaseTables()
+    if (seq !== tablesSeq) return
     tables.value = data.tables ?? []
     if (!current.value && tables.value.length) current.value = tables.value[0].name
   } catch (e) {
+    if (seq !== tablesSeq) return
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
-    loading.value = false
+    if (seq === tablesSeq) tablesLoading.value = false
   }
 }
 
+let rowsSeq = 0
+
 async function loadRows(): Promise<void> {
+  const seq = ++rowsSeq
   if (!current.value) {
     rows.value = null
+    rowsLoading.value = false
     return
   }
-  loading.value = true
+  rowsLoading.value = true
   error.value = ''
+  const table = current.value
+  const requestedPage = page.value
   try {
-    rows.value = await getDatabaseRows(current.value, PAGE_SIZE, (page.value - 1) * PAGE_SIZE)
+    const result = await getDatabaseRows(table, PAGE_SIZE, (requestedPage - 1) * PAGE_SIZE)
+    if (seq !== rowsSeq) return
+    rows.value = result
   } catch (e) {
+    if (seq !== rowsSeq) return
     error.value = e instanceof Error ? e.message : String(e)
     rows.value = null
   } finally {
-    loading.value = false
+    if (seq === rowsSeq) rowsLoading.value = false
   }
 }
 
 watch(
   () => props.open,
-  (open) => {
+  async (open) => {
     if (!open) return
     page.value = 1
-    void loadTables().then(loadRows)
+    const hadCurrent = Boolean(current.value)
+    await loadTables()
+    if (!props.open) return
+    if (!tables.value.length) {
+      rows.value = null
+      return
+    }
+    // current 为空时 loadTables 会设置首张表，由 watch(current) 拉一次；
+    // 已经有选中表时不会触发 watch(current)，这里补拉。
+    if (hadCurrent && current.value) void loadRows()
   },
 )
 

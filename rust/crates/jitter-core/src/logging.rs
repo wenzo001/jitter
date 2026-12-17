@@ -159,8 +159,32 @@ pub fn read_file(
         .map_err(|error| format!("读取日志失败：{error}"))?;
     buffer.truncate(read);
     // 末尾可能是被切断的 UTF-8 字符（中文一行会被 64KB 的分页切在中间）。
-    // 这几个字节留给下一段读，否则界面会显示成乱码（U+FFFD）。
-    let valid = utf8_complete_prefix(&buffer);
+    // 这几个字节留给下一段读，否则界面会显示成乱码（U+FFFD）；到了文件尾就直接按 lossy 读完。
+    let mut at_eof = offset as u64 + read as u64 >= size;
+    let mut valid = if at_eof {
+        buffer.len()
+    } else {
+        utf8_complete_prefix(&buffer)
+    };
+    // limit 小于一个多字节字符（如 limit=1）：补读到 4 字节把当前字符读完整，保证有进展。
+    if valid == 0 && !buffer.is_empty() && !at_eof && buffer.len() < 4 {
+        let remaining = (size - offset as u64 - buffer.len() as u64) as usize;
+        let want = remaining.min(4 - buffer.len());
+        let mut extra = [0u8; 3];
+        let extra_read = file
+            .read(&mut extra[..want])
+            .map_err(|error| format!("读取日志失败：{error}"))?;
+        buffer.extend_from_slice(&extra[..extra_read]);
+        at_eof = offset as u64 + buffer.len() as u64 >= size;
+        valid = if at_eof {
+            buffer.len()
+        } else {
+            utf8_complete_prefix(&buffer)
+        };
+    }
+    if valid == 0 && !buffer.is_empty() {
+        valid = buffer.len();
+    }
     Ok(LogFileChunk {
         name: name.to_string(),
         content: String::from_utf8_lossy(&buffer[..valid]).to_string(),
@@ -396,6 +420,43 @@ mod tests {
 
         // 非法文件名直接拒绝。
         assert!(read_file(&dir, "../app.db", 0, 10).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reading_always_advances_even_on_split_or_truncated_utf8() {
+        let dir = std::env::temp_dir().join(format!("jitter-log-utf8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+
+        // 文件末尾是一个被截断的三字节字符。
+        let name = file_name_for("2026-12-17");
+        let mut bytes = "中".as_bytes().to_vec();
+        bytes.truncate(1);
+        fs::write(dir.join(&name), &bytes).expect("write");
+        let chunk = read_file(&dir, &name, 0, 1024).expect("read eof");
+        assert_eq!(chunk.next_offset as u64, chunk.size, "到文件尾必须推进到 size");
+
+        // ASCII 文件 limit=1 时仍然只返回 1 个字节。
+        fs::write(dir.join(&name), b"abcd").expect("write ascii");
+        let ascii = read_file(&dir, &name, 0, 1).expect("read ascii tiny");
+        assert_eq!(ascii.content, "a");
+        assert_eq!(ascii.next_offset, 1);
+
+        // limit=1 读中文开头也不能原地不动。
+        let text = "中文测试".as_bytes();
+        fs::write(dir.join(&name), text).expect("write text");
+        let mut offset = 0usize;
+        for _ in 0..10 {
+            let chunk = read_file(&dir, &name, offset, 1).expect("read tiny");
+            if offset >= text.len() {
+                break;
+            }
+            assert!(chunk.next_offset > offset, "每次读取都必须有进展");
+            offset = chunk.next_offset;
+        }
+        assert_eq!(offset, text.len());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -39,6 +39,8 @@ use tokio::sync::{broadcast, oneshot, watch};
 
 pub const RUNTIME_SCHEMA_VERSION: u8 = 2;
 pub const RUNTIME_FILE_NAME: &str = "jitter.runtime.json";
+/// 第二实例核对身份时携带 runtime 文件里的 nonce，避免未登录的本机请求读到令牌。
+pub const RUNTIME_NONCE_HEADER: &str = "x-jitter-nonce";
 /// 激活 ack 等待预算（服务端与页面侧的约定窗口）。
 pub const ACK_BUDGET_MS: u64 = 800;
 /// pending 激活状态上限（有界，防泄漏）。
@@ -405,7 +407,7 @@ pub fn published_identity() -> Option<RuntimeRecord> {
     identity_slot().read().ok().and_then(|slot| slot.clone())
 }
 
-fn current_nonce() -> String {
+pub(crate) fn current_nonce() -> String {
     published_identity()
         .map(|record| record.nonce)
         .unwrap_or_else(|| instance_nonce().to_string())
@@ -553,6 +555,7 @@ impl ActivationHub {
         drain_expired_locked(&mut pending)
     }
 
+    #[cfg(test)]
     pub fn pending_count(&self) -> usize {
         self.pending.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
@@ -634,11 +637,6 @@ fn drain_expired_locked(pending: &mut HashMap<String, PendingActivation>) -> usi
 
 pub fn expire_pending() -> usize {
     global_hub().expire_pending()
-}
-
-#[allow(dead_code)]
-pub fn pending_activation_count() -> usize {
-    global_hub().pending_count()
 }
 
 /// 主实例内直接唤醒已有页面（托盘用）：广播 + 等待 ack，返回是否被页面接住。
@@ -863,6 +861,7 @@ pub fn activate_existing_instance_blocking(
     // 2) 完整身份核对（绝不按默认端口猜测）。
     let live: Value = match client
         .get(format!("{base}/api/runtime/identity"))
+        .header(RUNTIME_NONCE_HEADER, &record.nonce)
         .timeout(Duration::from_millis(1500))
         .send()
     {

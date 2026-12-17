@@ -258,7 +258,11 @@ fn local_day_anchor(config: &LocalGuardConfig, now: i64) -> i64 {
         let end_minutes = to_minutes(end);
         let minutes = (datetime.hour() * 60 + datetime.minute()) as i64;
         if end_minutes < start_minutes && minutes < end_minutes {
-            return (datetime - chrono::Duration::days(1)).timestamp_millis();
+            let yesterday = datetime.date_naive() - chrono::Days::new(1);
+            let naive = yesterday.and_time(datetime.time());
+            if let Some(anchor) = crate::window::resolve_local(naive) {
+                return anchor.timestamp_millis();
+            }
         }
     }
     now

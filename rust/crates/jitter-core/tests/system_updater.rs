@@ -151,7 +151,13 @@ fn linux_autostart_entry_writes_desktop_file() {
         .content
         .contains("\"/opt/jitter/jitter\" --background"));
     assert!(entry.content.contains("Path=/opt/jitter"));
-    assert!(entry.content.contains("Terminal=false"));
+    assert!(entry.content.contains("\nTerminal=false"));
+    assert!(
+        !entry
+            .content
+            .contains("JITTER_INSTANCE=\"prod\" Terminal=false"),
+        "Terminal=false 必须是独立键，不能和环境变量粘在同一行"
+    );
 }
 
 #[test]
@@ -296,6 +302,13 @@ fn compares_versions_with_semver_prerelease_rules() {
     assert_eq!(updater::compare_versions("1.2.3", "1.2.3-beta"), 1);
     assert_eq!(updater::compare_versions("1.2.3-beta", "1.2.3"), -1);
     assert_eq!(updater::compare_versions("1.2.3-beta", "1.2.3-alpha"), 1);
+    assert_eq!(updater::compare_versions("1.2.3-rc.10", "1.2.3-rc.9"), 1);
+    assert_eq!(updater::compare_versions("1.2.3-rc.9", "1.2.3-rc.10"), -1);
+    assert_eq!(updater::compare_versions("1.2.3-rc.2", "1.2.3-rc.10"), -1);
+    assert_eq!(updater::compare_versions("1.2.3-01", "1.2.3-1"), 0);
+    assert_eq!(updater::compare_versions("1.2.3-01", "1.2.3-2"), -1);
+    assert_eq!(updater::compare_versions("1.2.3+build.5", "1.2.3"), 0);
+    assert_eq!(updater::compare_versions("1.2.3+build.5", "1.2.4"), -1);
     // 宽松解析：缺位按 0 处理。
     assert_eq!(updater::compare_versions("1.2", "1.2.0"), 0);
 }

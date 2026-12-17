@@ -77,14 +77,20 @@ function silentReload(): void {
  *
  * 静默：不弹确认、不写全局状态行；失败保留旧数据，下一轮再试。
  */
+let manualQueued = false
+
 async function queryOnce(manual = false): Promise<void> {
   const id = props.taskId
-  if (!id || querying.value) return
+  if (!id) return
+  if (querying.value) {
+    if (manual) manualQueued = true
+    return
+  }
   // 停用/暂停的任务不做自动查询（避免"明明暂停了却每 10 秒跑一次"）。
   if (!manual && props.autoQuery === false) return
   // 页面不可见时绝不发上游请求（用户明确要求：后台零请求）。
   if (visibility.value !== 'visible') return
-  if (id === lastQueryId && Date.now() - lastQueryAt < QUERY_DEDUPE_MS) return
+  if (!manual && id === lastQueryId && Date.now() - lastQueryAt < QUERY_DEDUPE_MS) return
   lastQueryId = id
   lastQueryAt = Date.now()
   querying.value = true
@@ -95,9 +101,16 @@ async function queryOnce(manual = false): Promise<void> {
   } finally {
     querying.value = false
   }
-  // 查询期间用户可能已经切到别的任务：不要用旧任务的结果覆盖当前看板。
-  if (props.taskId === id) {
-    await store.load(id, { silent: true })
+  try {
+    // 查询期间用户可能已经切到别的任务：不要用旧任务的结果覆盖当前看板。
+    if (props.taskId === id) {
+      await store.load(id, { silent: true })
+    }
+  } finally {
+    if (manualQueued) {
+      manualQueued = false
+      void queryOnce(true)
+    }
   }
 }
 
@@ -119,6 +132,7 @@ watch(
 watch(
   () => props.taskId,
   (id) => {
+    manualQueued = false
     if (id) {
       // 先显示本地已有结果（毫秒级），再执行一次查询拿最新数字。
       void store.load(id)

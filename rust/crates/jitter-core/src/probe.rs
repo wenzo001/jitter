@@ -109,13 +109,25 @@ pub fn collect_report(
     db_path: &Path,
     recent_limit: i64,
 ) -> Result<ProbeReport, ProbeError> {
-    let task_count: i64 = conn.query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))?;
-    let log_count: i64 = conn.query_row("SELECT COUNT(*) FROM logs", [], |row| row.get(0))?;
-    let error_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM logs WHERE error IS NOT NULL AND error <> ''",
-        [],
-        |row| row.get(0),
-    )?;
+    let task_count: i64 = if table_exists(conn, "tasks")? {
+        conn.query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))?
+    } else {
+        0
+    };
+    let log_count: i64 = if table_exists(conn, "logs")? {
+        conn.query_row("SELECT COUNT(*) FROM logs", [], |row| row.get(0))?
+    } else {
+        0
+    };
+    let error_count: i64 = if table_exists(conn, "logs")? {
+        conn.query_row(
+            "SELECT COUNT(*) FROM logs WHERE error IS NOT NULL AND error <> ''",
+            [],
+            |row| row.get(0),
+        )?
+    } else {
+        0
+    };
 
     let settings = read_settings(conn)?;
     let tasks = read_tasks(conn)?;
@@ -141,8 +153,19 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool, ProbeError> {
     )?)
 }
 
+/// 表的列名集合（旧库可能没有迁移后的新列）。
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, ProbeError> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+    Ok(rows.filter_map(|result| result.ok()).collect())
+}
+
 /// 读全局设置（键值对）。
-pub fn read_settings(conn: &Connection) -> Result<Vec<(String, String)>, ProbeError> {    let mut statement = conn.prepare("SELECT key, value FROM settings ORDER BY key")?;
+pub fn read_settings(conn: &Connection) -> Result<Vec<(String, String)>, ProbeError> {
+    if !table_exists(conn, "settings")? {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn.prepare("SELECT key, value FROM settings ORDER BY key")?;
     let rows = statement.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
@@ -151,18 +174,52 @@ pub fn read_settings(conn: &Connection) -> Result<Vec<(String, String)>, ProbeEr
 
 /// 读任务摘要（含各自的日志条数与最近一次执行）。
 pub fn read_tasks(conn: &Connection) -> Result<Vec<TaskSummary>, ProbeError> {
-    let mut statement = conn.prepare(
+    if !table_exists(conn, "tasks")? {
+        return Ok(Vec::new());
+    }
+    let columns = table_columns(conn, "tasks")?;
+    let has = |name: &str| columns.iter().any(|column| column == name);
+    let column_or = |name: &str, fallback: &str| {
+        if has(name) {
+            format!("COALESCE(t.{name}, {fallback})")
+        } else {
+            fallback.to_string()
+        }
+    };
+    let has_logs = table_exists(conn, "logs")?;
+    let log_count = if has_logs {
+        "(SELECT COUNT(*) FROM logs l WHERE l.task_id = t.id)"
+    } else {
+        "0"
+    };
+    let last_at = if has_logs {
+        "(SELECT MAX(l.executed_at) FROM logs l WHERE l.task_id = t.id)"
+    } else {
+        "NULL"
+    };
+    let last_error = if has_logs {
+        "(SELECT l.error FROM logs l
+           WHERE l.task_id = t.id AND l.error IS NOT NULL AND l.error <> ''
+           ORDER BY l.executed_at DESC LIMIT 1)"
+    } else {
+        "NULL"
+    };
+    let sql = format!(
         "SELECT t.id, t.name, t.status, t.request_method, t.request_url,
-                t.schedule_kind, t.window_start, t.window_end, t.interval_seconds,
-                t.log_retention_days,
-                (SELECT COUNT(*) FROM logs l WHERE l.task_id = t.id) AS log_count,
-                (SELECT MAX(l.executed_at) FROM logs l WHERE l.task_id = t.id) AS last_at,
-                (SELECT l.error FROM logs l
-                  WHERE l.task_id = t.id AND l.error IS NOT NULL AND l.error <> ''
-                  ORDER BY l.executed_at DESC LIMIT 1) AS last_error
+                {}, {}, {}, {},
+                {},
+                {log_count}, {last_at}, {last_error}
            FROM tasks t
-          ORDER BY t.sort_order, t.created_at",
-    )?;
+          ORDER BY {}, {}",
+        column_or("schedule_kind", "'daily'"),
+        column_or("window_start", "''"),
+        column_or("window_end", "''"),
+        column_or("interval_seconds", "NULL"),
+        column_or("log_retention_days", "NULL"),
+        column_or("sort_order", "t.rowid"),
+        column_or("created_at", "t.rowid"),
+    );
+    let mut statement = conn.prepare(&sql)?;
     let rows = statement.query_map([], |row| {
         let schedule_kind: String = row.get(5)?;
         let window_start: String = row.get(6)?;
@@ -194,12 +251,25 @@ pub fn read_tasks(conn: &Connection) -> Result<Vec<TaskSummary>, ProbeError> {
 
 /// 读最近的执行记录（新的在前）。
 pub fn read_recent_logs(conn: &Connection, limit: i64) -> Result<Vec<LogSummary>, ProbeError> {
+    if !table_exists(conn, "logs")? {
+        return Ok(Vec::new());
+    }
     let limit = limit.clamp(1, 500);
     // 请求地址优先取内容寻址里的请求版本：新模式的日志行不再存正文副本，
     // 旧列可能已经为空，直接读列会看不到地址。
     // 旧版本数据库没有这张表，探测要照样能跑。
-    let version_join = if table_exists(conn, "request_versions")? {
+    let has_tasks = table_exists(conn, "tasks")?;
+    let has_request_version_column = table_columns(conn, "logs")?
+        .iter()
+        .any(|column| column == "request_version_id");
+    let version_join = if has_request_version_column && table_exists(conn, "request_versions")? {
         "LEFT JOIN request_versions rv ON rv.id = l.request_version_id"
+    } else {
+        ""
+    };
+    let task_name_expr = if has_tasks { "COALESCE(t.name, '')" } else { "''" };
+    let task_join = if has_tasks {
+        "LEFT JOIN tasks t ON t.id = l.task_id"
     } else {
         ""
     };
@@ -214,12 +284,12 @@ pub fn read_recent_logs(conn: &Connection, limit: i64) -> Result<Vec<LogSummary>
         "COALESCE(rv.url, l.request_url)"
     };
     let mut statement = conn.prepare(&format!(
-        "SELECT l.id, l.task_id, COALESCE(t.name, ''), l.executed_at,
+        "SELECT l.id, l.task_id, {task_name_expr}, l.executed_at,
                 {method_expr}, {url_expr},
                 l.response_status, l.duration_ms,
                 l.kind, l.error
            FROM logs l
-           LEFT JOIN tasks t ON t.id = l.task_id
+           {task_join}
            {version_join}
           ORDER BY l.executed_at DESC, l.id DESC
           LIMIT ?1"
@@ -321,6 +391,45 @@ mod tests {
         assert_eq!(report.tasks[0].log_count, 1);
         assert_eq!(report.tasks[0].log_retention_days, Some(30));
         assert_eq!(report.recent_logs[0].task_name, "任务一");
+    }
+
+    #[test]
+    fn legacy_database_without_new_columns_still_reports() {
+        let dir = temp_dir("legacy");
+        let path = dir.join("legacy.db");
+        let conn = Connection::open(&path).expect("create");
+        conn.execute_batch(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, name TEXT, status TEXT,
+                    request_method TEXT, request_url TEXT, window_start TEXT,
+                    window_end TEXT, created_at INTEGER);
+             CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT,
+                    executed_at INTEGER, request_method TEXT, request_url TEXT,
+                    response_status INTEGER, duration_ms INTEGER, kind TEXT, error TEXT);",
+        )
+        .expect("schema");
+        conn.execute(
+            "INSERT INTO tasks VALUES ('t1','旧任务','active','GET','http://x',
+                    '09:00','10:00',100)",
+            [],
+        )
+        .expect("task");
+        conn.execute(
+            "INSERT INTO logs (task_id, executed_at, request_method, request_url,
+                    response_status, duration_ms, kind, error)
+             VALUES ('t1', 1700000000000, 'GET', 'http://x', 200, 12, 'task', NULL)",
+            [],
+        )
+        .expect("log");
+        drop(conn);
+
+        let ro = open_readonly(&path).expect("open");
+        let report = collect_report(&ro, &path, 10).expect("legacy report");
+        assert_eq!(report.task_count, 1);
+        assert_eq!(report.log_count, 1);
+        assert!(report.settings.is_empty());
+        assert_eq!(report.tasks[0].log_count, 1);
+        assert_eq!(report.tasks[0].schedule, "每天 09:00–10:00");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

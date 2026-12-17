@@ -5,7 +5,7 @@
 //! - 暂停是**整自然日**的半开区间 `[from, until)`。
 //! - 精确时间（start === end）是一个宽��为 60 秒的“瞬时窗口”。
 
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Timelike};
+use chrono::{DateTime, Datelike, Duration, Local, LocalResult, NaiveDate, NaiveDateTime};
 
 /// 最长可暂停的天数。
 pub const MAX_PAUSE_DAYS: i64 = 15;
@@ -130,12 +130,30 @@ pub fn validate_window(start: &str, end: &str) -> Option<String> {
     parse_window(start, end).err().map(|error| error.0)
 }
 
+/// 解析本地挂钟时间；夏令时跳过的时段落到跳完后第一个有效时刻。
+pub(crate) fn resolve_local(naive: NaiveDateTime) -> Option<DateTime<Local>> {
+    match naive.and_local_timezone(Local) {
+        LocalResult::Single(datetime) => Some(datetime),
+        LocalResult::Ambiguous(earliest, _) => Some(earliest),
+        LocalResult::None => {
+            let mut probe = naive;
+            for _ in 0..(24 * 60) {
+                probe += Duration::minutes(1);
+                if let Some(datetime) = probe.and_local_timezone(Local).earliest() {
+                    return Some(datetime);
+                }
+            }
+            None
+        }
+    }
+}
+
 /// 本地时间的零点，可按整自然日偏移。
 pub fn start_of_local_day(now: i64, offset_days: i64) -> i64 {
     let date = to_local(now).date_naive();
     let date = shift_days(date, offset_days);
     date.and_hms_opt(0, 0, 0)
-        .and_then(|naive| naive.and_local_timezone(Local).earliest())
+        .and_then(resolve_local)
         .map(|value| value.timestamp_millis())
         .unwrap_or(now)
 }
@@ -174,26 +192,16 @@ fn shift_days(date: NaiveDate, days: i64) -> NaiveDate {
     }
 }
 
-fn local_at(now: i64, minutes: i64) -> i64 {
-    let datetime = to_local(now);
+fn local_at_date(date: NaiveDate, minutes: i64) -> Option<i64> {
     let hours = minutes.div_euclid(60) as u32;
     let rest = minutes.rem_euclid(60) as u32;
-    datetime
-        .date_naive()
-        .and_hms_opt(hours, rest, 0)
-        .and_then(|naive| naive.and_local_timezone(Local).earliest())
+    date.and_hms_opt(hours, rest, 0)
+        .and_then(resolve_local)
         .map(|value| value.timestamp_millis())
-        .unwrap_or(now)
 }
 
-fn add_days(timestamp: i64, days: i64) -> i64 {
-    let datetime = to_local(timestamp);
-    let naive = datetime.naive_local();
-    shift_days(naive.date(), days)
-        .and_hms_opt(naive.hour(), naive.minute(), naive.second())
-        .and_then(|value| value.and_local_timezone(Local).earliest())
-        .map(|value| value.timestamp_millis())
-        .unwrap_or(timestamp)
+fn local_at(now: i64, minutes: i64) -> i64 {
+    local_at_date(to_local(now).date_naive(), minutes).unwrap_or(now)
 }
 
 fn add_minutes(timestamp: i64, minutes: i64) -> i64 {
@@ -215,6 +223,7 @@ fn instance_end_of(start: i64, spec: &WindowSpec) -> i64 {
 
 /// 包含 `now` 的窗口实例。按开始日归属，跨午夜时午夜后仍属于前一天。
 pub fn window_instance_at(now: i64, spec: &WindowSpec) -> Option<WindowInstance> {
+    let today = to_local(now).date_naive();
     let start_today = local_at(now, spec.start_minutes);
     let end_today = instance_end_of(start_today, spec);
     if now >= start_today && now < end_today {
@@ -223,7 +232,7 @@ pub fn window_instance_at(now: i64, spec: &WindowSpec) -> Option<WindowInstance>
             end: end_today,
         });
     }
-    let start_yesterday = add_days(start_today, -1);
+    let start_yesterday = local_at_date(shift_days(today, -1), spec.start_minutes).unwrap_or(now);
     let end_yesterday = instance_end_of(start_yesterday, spec);
     if now >= start_yesterday && now < end_yesterday {
         return Some(WindowInstance {
@@ -236,11 +245,12 @@ pub fn window_instance_at(now: i64, spec: &WindowSpec) -> Option<WindowInstance>
 
 /// 下一个窗口的开始时刻（今天或明天）。
 pub fn next_window_start_after(now: i64, spec: &WindowSpec) -> i64 {
-    let start_today = local_at(now, spec.start_minutes);
+    let today = to_local(now).date_naive();
+    let start_today = local_at_date(today, spec.start_minutes).unwrap_or(now);
     if start_today > now {
         start_today
     } else {
-        add_days(start_today, 1)
+        local_at_date(shift_days(today, 1), spec.start_minutes).unwrap_or(now)
     }
 }
 

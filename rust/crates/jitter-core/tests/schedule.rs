@@ -90,6 +90,18 @@ fn daily_validates_the_jitter() {
     assert!(!window.instant);
 
     assert!(build_schedule(&map(json!({
+        "window_start": "25:99",
+        "window_end": "25:99",
+        "daily_jitter_minutes": 5,
+    })))
+    .is_err(), "精确时间带抖动也必须校验 HH:mm");
+    assert!(build_schedule(&map(json!({
+        "window_start": "abc",
+        "window_end": "abc",
+        "daily_jitter_minutes": 5,
+    })))
+    .is_err());
+    assert!(build_schedule(&map(json!({
         "window_start": "10:00",
         "window_end": "10:00",
         "daily_jitter_minutes": 61,

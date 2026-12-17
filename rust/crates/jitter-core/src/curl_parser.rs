@@ -509,8 +509,7 @@ const ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'`')
     .add(b'{')
     .add(b'|')
-    .add(b'}')
-    .add(b'\'');
+    .add(b'}');
 
 fn encode_uri_component(value: &str) -> String {
     utf8_percent_encode(value, ENCODE_SET).to_string()

@@ -1226,9 +1226,18 @@ fn run_totals_count_successes() {
         })
         .expect("log");
     }
+    insert_log(&NewLogInput {
+        task_id: "t1".into(),
+        executed_at: 2000,
+        response_status: Some(404),
+        matched: Some(1),
+        duration_ms: Some(150),
+        ..Default::default()
+    })
+    .expect("matched log");
     let totals = count_runs_since(0).expect("totals");
-    assert_eq!(totals.runs, 4);
-    assert_eq!(totals.ok, 2);
+    assert_eq!(totals.runs, 5);
+    assert_eq!(totals.ok, 3, "自定义条件匹配（matched=1）的 404 也算成功");
     assert!(totals.avg_duration_ms.unwrap_or(0.0) > 100.0);
     cleanup(&path);
     close_db();

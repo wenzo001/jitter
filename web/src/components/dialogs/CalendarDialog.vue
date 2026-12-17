@@ -71,16 +71,22 @@ const summary = computed(() => {
   }
 })
 
+let loadSeq = 0
+
 async function load(date: Dayjs): Promise<void> {
+  const seq = ++loadSeq
   loading.value = true
   error.value = ''
   try {
-    data.value = await getHolidayMonth(date.year(), date.month() + 1)
+    const result = await getHolidayMonth(date.year(), date.month() + 1)
+    if (seq !== loadSeq) return
+    data.value = result
   } catch (e) {
+    if (seq !== loadSeq) return
     error.value = e instanceof Error ? e.message : String(e)
     data.value = null
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 

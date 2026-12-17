@@ -282,6 +282,19 @@ fn is_loopback(ip: &str) -> bool {
     ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// 请求头里带的 runtime nonce 是否等于给定 nonce。
+fn header_nonce_matches(headers: &HeaderMap, expected: &str) -> bool {
+    let Some(value) = headers
+        .get(crate::runtime::RUNTIME_NONCE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    value == expected
+}
+
 /// 不需要登录就能访问的路径。
 fn is_public_path(path: &str) -> bool {
     matches!(
@@ -307,10 +320,19 @@ pub async fn require_session(
     }
     let config = get_active_config();
     let ip = peer_ip(peer, request.headers(), config.trust_proxy);
-    // 第二实例交接（`handoff_to_existing_instance`）走的是本机回环、且不带 Cookie；
-    // 这些接口只做「唤起页面」这类无数据动作，放行它不会泄露任何东西。
+    // 第二实例交接（`handoff_to_existing_instance`）走的是本机回环、且不带 Cookie：
+    // - control / ack / activate 自己会校验 nonce 或只做无数据动作，可以放行；
+    // - identity 会返回 nonce，只有携带正确 nonce 的交接方才能读；
+    // - events 要求正常登录会话。
     if path.starts_with("/api/runtime/") && ip.as_deref().is_some_and(is_loopback) {
-        return next.run(request).await;
+        let self_authorized = matches!(
+            path,
+            "/api/runtime/control" | "/api/runtime/ack" | "/api/runtime/activate"
+        ) || (path == "/api/runtime/identity"
+            && header_nonce_matches(request.headers(), &crate::runtime::current_nonce()));
+        if self_authorized {
+            return next.run(request).await;
+        }
     }
     let Some(token) = cookie_value(request.headers(), COOKIE_NAME) else {
         return unauthorized("auth_required", "需要登录", "请在登录页输入访问密码");
@@ -778,6 +800,7 @@ mod tests {
 
         let router = Router::new()
             .route("/api/probe", get(|| async { "ok" }))
+            .route("/api/runtime/identity", get(|| async { "identity" }))
             .merge(auth_router())
             .layer(middleware::from_fn(require_session));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -815,6 +838,75 @@ mod tests {
             .filter_map(|value| value.to_str().ok())
             .find(|value| value.starts_with(COOKIE_NAME))
             .map(|value| value.split(';').next().unwrap_or_default().to_string())
+    }
+
+    #[test]
+    fn runtime_nonce_header_matches_only_the_expected_nonce() {
+        let mut headers = HeaderMap::new();
+        assert!(!header_nonce_matches(&headers, "nonce-ok"));
+        headers.insert(
+            crate::runtime::RUNTIME_NONCE_HEADER,
+            HeaderValue::from_str("not-the-nonce").expect("header"),
+        );
+        assert!(!header_nonce_matches(&headers, "nonce-ok"));
+        headers.insert(
+            crate::runtime::RUNTIME_NONCE_HEADER,
+            HeaderValue::from_str("nonce-ok").expect("header"),
+        );
+        assert!(header_nonce_matches(&headers, "nonce-ok"));
+        assert!(!header_nonce_matches(&headers, "another-nonce"));
+    }
+
+    #[tokio::test]
+    async fn runtime_identity_requires_session_or_matching_nonce() {
+        let _serial = crate::api::tests::TEST_CONFIG_LOCK.lock().await;
+        let fixture = fixture().await;
+        jitter_core::auth::set_password("abcd1234").expect("password");
+        jitter_core::auth::invalidate_mode_cache();
+        let http = client();
+        let url = format!("{}/api/runtime/identity", fixture.base);
+
+        let anonymous = http.get(&url).send().await.expect("identity");
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let wrong_nonce = http
+            .get(&url)
+            .header(crate::runtime::RUNTIME_NONCE_HEADER, "wrong")
+            .send()
+            .await
+            .expect("identity wrong");
+        assert_eq!(wrong_nonce.status(), StatusCode::UNAUTHORIZED);
+
+        // 正确 nonce 放行（发布身份可能被并行测试替换，失败时用最新值重试一次）。
+        let mut passed = false;
+        for _ in 0..3 {
+            let nonce = crate::runtime::current_nonce();
+            let response = http
+                .get(&url)
+                .header(crate::runtime::RUNTIME_NONCE_HEADER, nonce)
+                .send()
+                .await
+                .expect("identity nonce");
+            if response.status() == StatusCode::OK {
+                passed = true;
+                break;
+            }
+        }
+        assert!(passed, "携带当前实例 nonce 必须能读 identity");
+
+        let login = http
+            .post(format!("{}/api/auth/login", fixture.base))
+            .json(&json!({ "password": "abcd1234" }))
+            .send()
+            .await
+            .expect("login");
+        let cookie = set_cookie_value(&login).expect("cookie");
+        let with_session = http
+            .get(&url)
+            .header(header::COOKIE, cookie)
+            .send()
+            .await
+            .expect("identity session");
+        assert_eq!(with_session.status(), StatusCode::OK);
     }
 
     #[tokio::test]

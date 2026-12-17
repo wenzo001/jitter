@@ -91,7 +91,12 @@ function stepClass(status: string): string {
 const envText = computed(() => describeHostEnvironment(app.environment, t))
 const networkText = computed(() => describeHostNetwork(app.environment, t))
 
+let historySeq = 0
+let runSeq = 0
+
 function openWith(config?: Partial<TestBenchConfig>) {
+  historySeq += 1
+  runSeq += 1
   curl.value = config?.curl ?? ''
   precheckEnabled.value = config?.precheckEnabled ?? false
   conditions.value = config?.conditions
@@ -125,11 +130,15 @@ function close() {
 }
 
 async function loadHistory() {
-  if (!taskId.value) return
+  const id = taskId.value
+  if (!id) return
+  const seq = ++historySeq
   try {
-    const data = await listTestRuns(taskId.value)
+    const data = await listTestRuns(id)
+    if (seq !== historySeq || taskId.value !== id) return
     history.value = data.runs ?? []
   } catch {
+    if (seq !== historySeq || taskId.value !== id) return
     history.value = []
   }
 }
@@ -240,13 +249,16 @@ async function send() {
 }
 
 async function showRun(id: number) {
+  const seq = ++runSeq
   try {
     const data = await getTestRun(id)
+    if (seq !== runSeq) return
     if (data.run) {
       result.value = { steps: data.run.steps, summary: data.run.summary }
       app.setStatus(t('testbench.statusView', { time: formatTime(data.run.created_at) }))
     }
   } catch (err) {
+    if (seq !== runSeq) return
     app.setStatus(err instanceof Error ? err.message : String(err), true)
   }
 }

@@ -90,6 +90,8 @@ fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 }
                 options.host = Some(host);
             }
+            // 开机自启模板（Windows / macOS / Linux）会带上这个兼容参数。
+            "--background" if inline.is_none() => {}
             other => return Err(format!("未知参数：{other}")),
         }
         index += 1;
@@ -423,6 +425,9 @@ where
     }
 }
 
+/// 升级/重启拉起的新进程等待旧进程退出并释放锁的上限。
+const SUCCESSOR_LOCK_WAIT_MS: u64 = 10 * 60 * 1000;
+
 async fn acquire_instance_with_handoff<F, Fut, H, HF>(
     handoff_ms: u64,
     mut acquire: F,
@@ -435,19 +440,50 @@ where
     HF: std::future::Future<Output = bool>,
 {
     if handoff_ms > 0 {
-        tracing::info!("升级交接：等待旧实例释放锁（最多 {handoff_ms} ms）");
+        let wait_ms = handoff_ms.max(SUCCESSOR_LOCK_WAIT_MS);
+        tracing::info!("升级/重启交接：等待旧实例退出并释放锁（最多 {wait_ms} ms）");
+        // 旧实例正在关停时绝不能走「唤醒已有实例」：那会让新进程直接退出，
+        // 随后旧进程也退出，最终没有任何进程在跑。
+        return acquire_instance_with_retry(wait_ms, &mut acquire).await;
     }
-    if acquire_instance_with_retry(handoff_ms, &mut acquire).await? {
+    if acquire().await? {
         return Ok(true);
     }
     if handoff().await {
         return Ok(false);
     }
-    tracing::warn!("已有实例交接失败，重新尝试获取实例锁");
-    if handoff_ms > 0 && acquire_instance_with_retry(1_000, acquire).await? {
-        return Ok(true);
-    }
     Ok(false)
+}
+
+/// 清理升级留下的旧程序副本（`<exe>.<pid>.<op>.<nonce>.old` 与旧式 `<exe>.old`）。
+/// 必须在拿到单实例锁之后调用，避免删到仍在运行的旧进程镜像。
+fn cleanup_old_update_backups(exe: &std::path::Path) {
+    let (Some(dir), Some(name)) = (exe.parent(), exe.file_name()) else {
+        return;
+    };
+    let name = name.to_string_lossy();
+    let legacy = format!("{name}.old");
+    let prefix = format!("{name}.");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let text = file_name.to_string_lossy();
+        let is_backup = text == legacy || (text.starts_with(&prefix) && text.ends_with(".old"));
+        if !is_backup {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("清理旧版本程序副本失败（{}）：{error}", path.display());
+            }
+        }
+    }
 }
 
 /// 读取指定路径的配置文件。
@@ -503,13 +539,26 @@ fn run_auth_command(args: &[String], config: &jitter_core::config::AppConfig) ->
                 print_auth_usage();
                 return 2;
             }
-            other => action = Some(other),
+            other => {
+                if action.is_some() {
+                    eprintln!("多余的参数：{other}");
+                    print_auth_usage();
+                    return 2;
+                }
+                action = Some(other);
+            }
         }
         index += 1;
     }
-    if let Some(action) = action {
-        if action != "reset" {
+    match action {
+        Some("reset") => {}
+        Some(action) => {
             eprintln!("未知子命令：auth {action}");
+            print_auth_usage();
+            return 2;
+        }
+        None => {
+            eprintln!("缺少子命令");
             print_auth_usage();
             return 2;
         }
@@ -733,11 +782,6 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(0);
 
-    // 清理上次升级遗留的 .old（旧进程已退出，文件锁已释放）。
-    if let Some(exe) = jitter_core::system::get_binary_path() {
-        let _ = std::fs::remove_file(format!("{}.old", exe.to_string_lossy()));
-    }
-
     // 清理超过一天的升级下载临时目录（每次升级约 2MB，不清理会慢慢堆积）。
     cleanup_stale_update_dirs();
 
@@ -768,6 +812,9 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
         {
             Ok(true) => locked_file,
             Ok(false) => {
+                if handoff_ms > 0 {
+                    return Err(anyhow::anyhow!("等待旧实例退出超时，升级/重启交接未完成"));
+                }
                 tracing::info!("检测到已有 Jitter 实例，激活它的界面后退出");
                 std::process::exit(0);
             }
@@ -789,6 +836,9 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
         {
             Ok(true) => {}
             Ok(false) => {
+                if handoff_ms > 0 {
+                    return Err(anyhow::anyhow!("等待旧实例退出超时，升级/重启交接未完成"));
+                }
                 tracing::info!("检测到已有 Jitter 实例，激活它的界面后退出");
                 std::process::exit(0);
             }
@@ -796,6 +846,11 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
                 return Err(anyhow::anyhow!("无法创建单实例锁，已停止启动：{error}"));
             }
         }
+    }
+
+    // 清理升级留下的旧程序副本（此时已拿到单实例锁，旧进程已退出）。
+    if let Some(exe) = jitter_core::system::get_binary_path() {
+        cleanup_old_update_backups(&exe);
     }
 
     // 数据库。
@@ -863,12 +918,12 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
     let app = api::build_router();
     let host = config.host.clone();
     let mut port = config.port;
+    let max_port = (config.port as u32 + config.port_max_attempts as u32).min(65535) as u16;
     let listener = loop {
         match tokio::net::TcpListener::bind((host.as_str(), port)).await {
             Ok(listener) => break listener,
             Err(error)
-                if config.auto_increment_port
-                    && port < config.port + config.port_max_attempts as u16 =>
+                if config.auto_increment_port && port < max_port && port < u16::MAX =>
             {
                 tracing::warn!("端口 {port} 被占用（{error}），尝试 {}", port + 1);
                 port += 1;
@@ -909,6 +964,18 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_accepts_the_autostart_background_flag() {
+        let args = vec![
+            "--background".to_string(),
+            "--port".to_string(),
+            "8080".to_string(),
+        ];
+        let options = parse_cli_options(&args).expect("--background 必须被接受");
+        assert_eq!(options.port, Some(8080));
+        assert!(parse_cli_options(&["--background=x".to_string()]).is_err());
+    }
 
     #[tokio::test]
     async fn startup_handoff_retries_until_the_instance_lock_is_released() {
@@ -952,8 +1019,32 @@ mod tests {
         assert_eq!(attempts, 4, "等待预算耗尽后必须停止重试");
     }
 
+    #[test]
+    fn startup_cleanup_removes_every_old_update_backup() {
+        let dir = std::env::temp_dir().join(format!("jitter-old-backups-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let exe = dir.join("jitter.exe");
+        for name in [
+            "jitter.exe.old",
+            "jitter.exe.123.2.abc.old",
+            "jitter.exe.456.3.def.old",
+            "jitter.exe.789.4.ghi.new",
+            "other.exe.1.2.3.old",
+        ] {
+            std::fs::write(dir.join(name), b"x").expect("write fixture");
+        }
+        cleanup_old_update_backups(&exe);
+        assert!(!dir.join("jitter.exe.old").exists());
+        assert!(!dir.join("jitter.exe.123.2.abc.old").exists());
+        assert!(!dir.join("jitter.exe.456.3.def.old").exists());
+        assert!(dir.join("jitter.exe.789.4.ghi.new").exists());
+        assert!(dir.join("other.exe.1.2.3.old").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
-    async fn failed_handoff_retries_the_instance_lock_before_giving_up() {
+    async fn successor_waits_for_the_lock_and_never_wakes_the_old_instance() {
         tokio::time::pause();
         let mut attempts = 0;
         let mut handoffs = 0;
@@ -965,14 +1056,14 @@ mod tests {
             },
             || {
                 handoffs += 1;
-                std::future::ready(false)
+                std::future::ready(true)
             },
         )
         .await
-        .expect("acquire instance after failed handoff");
-        assert!(acquired, "旧实例退出后必须重新抢锁并继续启动");
-        assert_eq!(handoffs, 1, "只尝试一次已有实例交接");
-        assert_eq!(attempts, 5, "交接失败后必须再次获取实例锁");
+        .expect("acquire instance after old process exits");
+        assert!(acquired, "旧实例退出后必须继续抢锁并启动");
+        assert_eq!(handoffs, 0, "升级交接绝不能唤醒正在关停的旧实例后退出");
+        assert_eq!(attempts, 5);
     }
 
     #[tokio::test]

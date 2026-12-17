@@ -409,7 +409,7 @@ Type=Application\n\
 Name={APP_NAME}\n\
 Exec=env {env_text}\"{binary_path}\" --background\n\
 Path={work_dir}\n\
-{env_text}Terminal=false\n\
+Terminal=false\n\
 X-GNOME-Autostart-enabled=true\n"
     );
     AutostartEntry { path, content }
