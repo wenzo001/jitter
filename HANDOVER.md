@@ -419,6 +419,18 @@ cd D:/fwd/code/Jitter
 
 ## 六、本轮已经做完的事（可以直接接手）
 
+### 6.0.33 v2.1.52 发布记录（审计修复：鉴权 / 更新重启 / 调度边界 / 前端竞态）
+
+发布：tag `v2.1.52`（2026-12-17 13:49 CST），Release 非 draft、非 prerelease，5 平台资产齐（共 10 个 ZIP + `.sha256`）。抽查 windows-x64：ZIP SHA-256 `0022c114908e236ae4704c8e093498a4cd5024be654013c4706836b9a77e590c` 与旁车一致，ZIP 内只有 `jitter.exe`（10,020,864 字节，SHA-256 `4586b52ac2db330f86c450383bbfb0e04d0a1324f4802b6d92efd087034f1af6`）。主分支 CI #49986150332 全绿，发布流水线 #49986158731 全绿。
+提交：`915620e`（fix(ui)：小开关滑块垂直居中并收紧分段控件选中描边）、`04c1c86`（fix：修复鉴权/更新重启/调度与前端竞态并补齐回归测试）、`b28a79c`（chore(release)：prepare v2.1.52）；annotated tag `v2.1.52`。
+
+- **鉴权与自启**：`/api/runtime/identity` 不再对回环请求无条件放行，需已登录会话或正确 nonce（第二实例交接自动携带），`events` 需登录；`jitter auth` 必须显式 `reset`；开机自启模板带的 `--background` 参数被 CLI 接受。
+- **更新与重启**：升级安装成功但重启失败返回 `should_shutdown=false`，旧进程不退出；后继进程等锁上限延长到 10 分钟且不再唤醒旧实例后退出；升级后继补 `setsid`/脱离 job 对象；重启/升级沿用原命令行参数与 `JITTER_DB_PATH`；启动后清理所有旧 `.old` 程序副本。
+- **调度与数据**：成功判定统一按 `matched`（旧数据 `matched IS NULL` 回退 2xx）；精确时间抖动校验 `HH:mm`；DST 跳过时段解析到之后第一个有效时刻且窗口开始按自然日重新计算；内容迁移重试失败行且持续失败不再空跑 VACUUM；日志 UTF-8 分页保证推进且 `limit` 不被放大；版本比较按 semver 处理预发布数字段与构建元数据；`probe` 兼容缺列旧库且 `--help` 退出 0；非法 `port` 仅忽略该字段不再丢弃整个配置；容器/虚拟网桥网络判定修正。
+- **前端**：401 必定进入登录门，恢复带密码备份后先回登录门不再误报失败；弹窗确认失败关闭并显示错误；数据展示手动刷新排队且不被 3 秒去重吞掉；日历、数据库浏览、模板预览、测试台历史/详情、任务编辑/复制/试跑加入请求序号保护；数据库浏览首开不再双请求。
+- **测试**：`cargo test --workspace` 672 项全绿；`cargo check --workspace --all-targets` 通过；前端 `vue-tsc --noEmit`、Vite production build、`vitest` 38 文件 283 项全绿（jsdom 冷启动较慢，30s 超时下全绿）；主分支 CI 与发布流水线全绿。
+- **生产实例**：未改动用户正式安装目录，需用户自行替换安装新版。
+
 ### 6.0.32 v2.1.51 发布记录（默认直连 + TLS 异常断开兼容 + 日志迁移卡死修复）
 
 发布：tag `v2.1.51`（2026-12-17 11:36 CST），Release 非 draft、非 prerelease，5 平台资产齐（共 10 个 ZIP + `.sha256`）。抽查 windows-x64：ZIP SHA-256 `5447bf6d4fd8b01193b40bb989a0eba127c6a84457a7a279dd9dbcd1ac807762` 与旁车一致，ZIP 内只有 `jitter.exe`（10,009,600 字节）。主分支 CI #49968010943 全绿，发布流水线 #49968336220 全绿（macos-arm64 首次被 runner 取消，`gh run rerun --failed` 后五平台全绿）。
