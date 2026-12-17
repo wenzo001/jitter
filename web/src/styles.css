@@ -1579,7 +1579,11 @@ body {
 
 .ant-segmented-item-selected {
   border-radius: 8px;
-  box-shadow: var(--shadow-xs);
+}
+/* 选中滑块只保留对称细描边，不要向下偏移的投影（否则视觉上整体靠下）。 */
+.ant-segmented .ant-segmented-item.ant-segmented-item-selected,
+.ant-segmented .ant-segmented-group > .ant-segmented-thumb {
+  box-shadow: 0 0 0 0.5px var(--glass-border);
 }
 
 /* 输入框 / 选择器：焦点用系统式柔和光环（token 已给出光环颜色）。 */

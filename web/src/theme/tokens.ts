@@ -545,7 +545,8 @@ export function antThemeFor(
         trackMinWidth: 42,
         trackMinWidthSM: 36,
         handleSize: 18,
-        handleSizeSM: 15,
+        // 小开关轨道高 20、上下 padding 各 3，滑块需要 14 才能严格上下居中（15 会偏下 1px）。
+        handleSizeSM: 14,
         trackPadding: 3,
         handleBg: '#FFFFFF',
         handleShadow: '0 1px 3px rgba(0, 0, 0, 0.25)',

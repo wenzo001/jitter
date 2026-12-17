@@ -46,6 +46,14 @@ describe('Apple 风格设计令牌', () => {
     expect(dark.components?.Button?.defaultBg).toBe('#1C1C1E')
   })
 
+  it('开关滑块在大小两种轨道里都严格上下居中', () => {
+    const sw = antThemeFor('light').components?.Switch
+    expect(sw).toBeTruthy()
+    const padding = Number(sw?.trackPadding)
+    expect(Number(sw?.trackHeight) - Number(sw?.handleSize)).toBe(padding * 2)
+    expect(Number(sw?.trackHeightSM) - Number(sw?.handleSizeSM)).toBe(padding * 2)
+  })
+
   it('减少动态效果时关闭组件库内置动画', () => {
     expect(antThemeFor('light').token?.motion).toBe(true)
     expect(antThemeFor('light', { reducedMotion: true }).token?.motion).toBe(false)
