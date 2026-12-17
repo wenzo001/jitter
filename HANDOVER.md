@@ -419,6 +419,17 @@ cd D:/fwd/code/Jitter
 
 ## 六、本轮已经做完的事（可以直接接手）
 
+### 6.0.32 v2.1.51 发布记录（默认直连 + TLS 异常断开兼容 + 日志迁移卡死修复）
+
+发布：tag `v2.1.51`（2026-12-17 11:36 CST），Release 非 draft、非 prerelease，5 平台资产齐（共 10 个 ZIP + `.sha256`）。抽查 windows-x64：ZIP SHA-256 `5447bf6d4fd8b01193b40bb989a0eba127c6a84457a7a279dd9dbcd1ac807762` 与旁车一致，ZIP 内只有 `jitter.exe`（10,009,600 字节）。主分支 CI #49968010943 全绿，发布流水线 #49968336220 全绿（macos-arm64 首次被 runner 取消，`gh run rerun --failed` 后五平台全绿）。
+提交：`1c7d655`（fix(net)：默认直连并兼容 TLS 异常断开；修复日志迁移卡死）、`088a5e8`（chore(release)：prepare v2.1.51）；annotated tag `v2.1.51`。
+
+- **默认直连**：未配置代理的任务不再读取 `HTTP_PROXY` / `HTTPS_PROXY`，全部直连；需要代理时在对应 curl 显式写 `-x/--proxy`（主请求、通知、前置条件各自独立），`--noproxy '*'` 强制直连；`request_options.proxy = "env"` 仅作为显式跟随环境代理的内部入口保留。
+- **TLS 不规范连接兼容**：对端未发送 TLS `close_notify` 就断开（rustls `unexpected-eof`）时，幂等请求（通知 GET 等）自动重试 2 次并带退避；响应正文已完整（`Content-Length` 满足或 `Connection: close` 定界）时按正常结束读取；最终仍失败时错误信息明确提示请求可能已送达。
+- **日志迁移卡死修复**：`content_backfill_batch` 在 `id > 游标` 为空时会回头从 0 重扫游标前遗留的待迁移行，并排除 `content_state = 2`；`content_migration` 的 `Ready` 分支不再永久等待，切读写后自动继续压缩历史旧列与回收空间。生产库 4668 条日志已完成压缩，旧正文列清空，WAL 从约 4 MB 降到约 90 KB，每分钟告警消失。
+- **测试**：`cargo test -p jitter-core --jobs 1` 全绿；`cargo test -p jitter-app --jobs 1` 155 项全绿；`cargo check --workspace --all-targets` 通过；主分支 CI 与发布流水线全绿。
+- **生产实例**：已升级为官方 v2.1.51 构建（pid 94372，`dbOk=true`，12 个任务、10 个 active），升级前备份 `jitter-20261217-115548.db`；「一般联网」「刁钻联网」保留 `--noproxy '*'` 与直连选项，通知默认直连。
+
 ### 6.0.31 v2.1.50 发布记录（弹窗单层内边距 + 任务表单延迟挂载）
 
 发布：tag `v2.1.50`（2026-12-16 13:56 CST），Release 非 draft、非 prerelease，
