@@ -727,6 +727,69 @@ fn failed_backfill_rows_are_retried_after_the_transient_error_is_removed() {
 }
 
 #[test]
+fn backfill_rescans_pending_rows_left_behind_the_cursor() {
+    let _guard = DB_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = temp_dir();
+    let path = format!("{dir}/stuck-cursor.db");
+    seed_legacy(
+        &path,
+        &[
+            LegacyLogSeed {
+                executed_at: 1000,
+                response_status: Some(200),
+                response_body: Some("left behind 1".into()),
+                ..Default::default()
+            },
+            LegacyLogSeed {
+                executed_at: 2000,
+                response_status: Some(200),
+                response_body: Some("left behind 2".into()),
+                ..Default::default()
+            },
+            LegacyLogSeed {
+                executed_at: 3000,
+                response_status: Some(200),
+                response_body: Some("left behind 3".into()),
+                ..Default::default()
+            },
+        ],
+    );
+    init_db(Some(&path)).expect("upgrade");
+    // 模拟生产库里的卡死状态：游标已经越过所有待迁移行，且旧行被标成 content_state=1。
+    with_connection(|conn| {
+        conn.execute(
+            "UPDATE logs SET content_state = 1",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('contentStorageBackfillCursor', '999999')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("inject stuck cursor");
+
+    assert_eq!(content_storage_status().expect("status").pending, 3);
+    let first = content_backfill_batch(Some(2)).expect("rescan batch 1");
+    assert_eq!((first.processed, first.failed), (2, 0));
+    assert_eq!(first.pending, 1);
+    let second = content_backfill_batch(Some(2)).expect("rescan batch 2");
+    assert_eq!((second.processed, second.failed), (1, 0));
+    assert_eq!(second.pending, 0);
+    let status = content_storage_status().expect("status");
+    assert_eq!(status.pending, 0);
+    assert_eq!(status.backfilled, 3);
+    let again = content_backfill_batch(Some(10)).expect("idempotent");
+    assert_eq!((again.processed, again.failed, again.pending), (0, 0, 0));
+
+    cleanup(&path);
+    close_db();
+}
+
+#[test]
 fn reconciliation_rehashes_previously_verified_blobs() {
     let _guard = DB_LOCK
         .lock()

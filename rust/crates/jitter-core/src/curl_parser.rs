@@ -52,7 +52,7 @@ const LONG_FLAGS: [&str; 8] = [
     // curl 8.x 新名：与 --location 等价，跟随重定向。
     "follow",
 ];
-const LONG_MAPPED: [&str; 23] = [
+const LONG_MAPPED: [&str; 24] = [
     "request",
     "header",
     "data",
@@ -73,6 +73,7 @@ const LONG_MAPPED: [&str; 23] = [
     "connect-timeout",
     "proxy",
     "proxy-user",
+    "noproxy",
     // 限制可用协议；只允许 http/https，其余协议报错。
     // curl 里 --proto 是「只允许这些协议」、--proto-redir 是「重定向只允许这些协议」、
     // --proto-default 是「URL 缺协议时用它」，三者语义并不等价，这里统一近似成
@@ -238,7 +239,7 @@ const LONG_NOOP_WITH_VALUE: [&str; 54] = [
     "upload-flags",
     "vlan-priority",
 ];
-const LONG_REJECT: [&str; 107] = [
+const LONG_REJECT: [&str; 106] = [
     "form",
     "form-string",
     "upload-file",
@@ -276,7 +277,6 @@ const LONG_REJECT: [&str; 107] = [
     "proxy-cert-type",
     "proxy-key-type",
     "proxy-crlfile",
-    "noproxy",
     "request-target",
     "next",
     "dns-interface",
@@ -365,7 +365,6 @@ fn reject_message(flag: &str) -> Option<&'static str> {
         "--interface" => "不支持指定网络接口",
         "--unix-socket" | "--abstract-unix-socket" => "不支持 Unix socket",
         "--digest" | "--ntlm" | "--negotiate" => "只支持 Basic 认证（-u/--user）",
-        "--noproxy" => "暂不支持 --noproxy",
         "--ca-native" | "--proxy-ca-native" => "本程序使用内置 CA 证书，不支持系统证书库",
         "--delegation" => "暂不支持 GSS-API 委派",
         "--ech" => "暂不支持 Encrypted Client Hello",
@@ -1026,6 +1025,7 @@ pub fn parse_curl_command(input: &str) -> Result<RequestSpec, CurlParseError> {
     let mut proxy: Option<String> = None;
     let mut proxy_authorization: Option<String> = None;
     let mut proxy_user: Option<String> = None;
+    let mut noproxy_all = false;
     let mut json_mode = false;
     let mut explicit_headers: Vec<String> = Vec::new();
     let mut header_map = HeaderMap::default();
@@ -1116,6 +1116,7 @@ pub fn parse_curl_command(input: &str) -> Result<RequestSpec, CurlParseError> {
                     &mut proxy,
                     &mut proxy_authorization,
                     &mut proxy_user,
+                    &mut noproxy_all,
                 )?;
                 i += 1;
                 continue;
@@ -1183,6 +1184,7 @@ pub fn parse_curl_command(input: &str) -> Result<RequestSpec, CurlParseError> {
                         &mut proxy,
                         &mut proxy_authorization,
                         &mut proxy_user,
+                        &mut noproxy_all,
                     )?;
                     break;
                 }
@@ -1244,18 +1246,24 @@ pub fn parse_curl_command(input: &str) -> Result<RequestSpec, CurlParseError> {
     if let Some(timeout_ms) = timeout_ms {
         options.timeout_ms = Some(timeout_ms);
     }
-    if proxy_user.is_some() {
-        if proxy.is_none() {
-            return err(
-                "使用 -U/--proxy-user 时必须同时提供 -x/--proxy（环境代理暂不支持自定义代理认证）",
-            );
+    if noproxy_all {
+        // --noproxy '*' 优先级最高：它明确要求本次请求绕过所有代理（包括环境代理）。
+        options.proxy = Some("direct".to_string());
+        options.proxy_authorization = None;
+    } else {
+        if proxy_user.is_some() {
+            if proxy.is_none() {
+                return err(
+                    "使用 -U/--proxy-user 时必须同时提供 -x/--proxy（环境代理暂不支持自定义代理认证）",
+                );
+            }
+            options.proxy_authorization = Some(basic_auth(&proxy_user.unwrap_or_default()));
+        } else if let Some(authorization) = proxy_authorization {
+            options.proxy_authorization = Some(authorization);
         }
-        options.proxy_authorization = Some(basic_auth(&proxy_user.unwrap_or_default()));
-    } else if let Some(authorization) = proxy_authorization {
-        options.proxy_authorization = Some(authorization);
-    }
-    if let Some(proxy) = proxy {
-        options.proxy = Some(proxy);
+        if let Some(proxy) = proxy {
+            options.proxy = Some(proxy);
+        }
     }
 
     assemble(
@@ -1315,6 +1323,7 @@ fn apply_value(
     proxy: &mut Option<String>,
     proxy_authorization: &mut Option<String>,
     proxy_user: &mut Option<String>,
+    noproxy_all: &mut bool,
 ) -> Result<(), CurlParseError> {
     match flag {
         "-X" | "--request" => {
@@ -1373,6 +1382,14 @@ fn apply_value(
                 *proxy_authorization = Some(authorization);
             }
             Ok(())
+        }
+        "--noproxy" => {
+            if value.trim() == "*" {
+                *noproxy_all = true;
+                Ok(())
+            } else {
+                err("暂不支持按主机列表绕过代理；--noproxy 目前仅支持 *（强制直连）")
+            }
         }
         "-r" | "--range" => {
             set_convenience_header(header_map, explicit_headers, "Range", value);

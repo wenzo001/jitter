@@ -357,6 +357,21 @@ fn accepts_a_bare_host_port_proxy() {
 }
 
 #[test]
+fn maps_noproxy_star_to_forced_direct_and_rejects_host_lists() {
+    let spec = json!(parse_curl_command(
+        "curl --noproxy '*' -x http://proxy.example:8080 https://example.com"
+    )
+    .expect("parse"));
+    assert_eq!(options(&spec), json!({ "proxy": "direct" }));
+    let with_user = json!(parse_curl_command(
+        "curl -x http://proxy.example:8080 -U proxy:pass --noproxy '*' https://example.com"
+    )
+    .expect("parse"));
+    assert_eq!(options(&with_user), json!({ "proxy": "direct" }));
+    assert!(error_of("curl --noproxy localhost https://example.com").contains("--noproxy"));
+}
+
+#[test]
 fn accepts_common_output_and_behavior_flags_as_noops() {
     let spec = json!(parse_curl_command(
         "curl -sS -o out.txt -D headers.txt -w '%{http_code}' --retry 3 --max-redirs 5 --http2 --compressed --fail --globoff https://example.com"

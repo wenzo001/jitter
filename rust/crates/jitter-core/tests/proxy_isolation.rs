@@ -563,6 +563,192 @@ async fn spawn_tls_keepalive_server(body: &'static str, accepts: Arc<AtomicUsize
     TestServer { url, task }
 }
 
+async fn spawn_tls_abrupt_close_server(accepts: Arc<AtomicUsize>) -> TestServer {
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::TlsAcceptor;
+
+    let certificate = CertificateDer::from(pem_der(
+        include_str!("fixtures/localhost-cert.pem"),
+        "CERTIFICATE",
+    ));
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pem_der(
+        include_str!("fixtures/localhost-key.pem"),
+        "PRIVATE KEY",
+    )));
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            accepts.fetch_add(1, Ordering::SeqCst);
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(mut socket) = acceptor.accept(socket).await {
+                    let _ = read_headers(&mut socket).await;
+                    let response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    // Drop without sending TLS close_notify: mimics non-compliant servers.
+                }
+            });
+        }
+    });
+    TestServer { url, task }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_server_closing_without_close_notify_after_complete_response() {
+    let _lock = PROXY_ENV_LOCK.lock().await;
+    let _env = ProxyEnvGuard::new(None);
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let server = spawn_tls_abrupt_close_server(accepts.clone()).await;
+    let request = get_request(
+        &format!("{}/tls-close", server.url),
+        RequestOptions {
+            insecure: Some(true),
+            ..options()
+        },
+    );
+    let result = run(&request).await;
+    assert_eq!(result.status, Some(200), "{result:?}");
+    assert_eq!(result.body, "ok");
+    assert!(result.error.is_none(), "{result:?}");
+}
+
+async fn spawn_tls_close_delimited_server(accepts: Arc<AtomicUsize>) -> TestServer {
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::TlsAcceptor;
+
+    let certificate = CertificateDer::from(pem_der(
+        include_str!("fixtures/localhost-cert.pem"),
+        "CERTIFICATE",
+    ));
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pem_der(
+        include_str!("fixtures/localhost-key.pem"),
+        "PRIVATE KEY",
+    )));
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            accepts.fetch_add(1, Ordering::SeqCst);
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(mut socket) = acceptor.accept(socket).await {
+                    let _ = read_headers(&mut socket).await;
+                    // Close-delimited body: no Content-Length and no chunked encoding.
+                    // Drop without TLS close_notify; HTTP framing ends at EOF.
+                    let response = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nclose-delimited";
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                }
+            });
+        }
+    });
+    TestServer { url, task }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_server_closing_without_close_notify_with_close_delimited_body() {
+    let _lock = PROXY_ENV_LOCK.lock().await;
+    let _env = ProxyEnvGuard::new(None);
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let server = spawn_tls_close_delimited_server(accepts.clone()).await;
+    let request = get_request(
+        &format!("{}/tls-close-delimited", server.url),
+        RequestOptions {
+            insecure: Some(true),
+            ..options()
+        },
+    );
+    let result = run(&request).await;
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(result.status, Some(200));
+    assert_eq!(result.body, "close-delimited");
+}
+
+async fn spawn_tls_drop_first_then_keepalive(
+    drops: usize,
+    accepts: Arc<AtomicUsize>,
+) -> TestServer {
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::TlsAcceptor;
+
+    let certificate = CertificateDer::from(pem_der(
+        include_str!("fixtures/localhost-cert.pem"),
+        "CERTIFICATE",
+    ));
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pem_der(
+        include_str!("fixtures/localhost-key.pem"),
+        "PRIVATE KEY",
+    )));
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let mut remaining_drops = drops;
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            accepts.fetch_add(1, Ordering::SeqCst);
+            let acceptor = acceptor.clone();
+            let should_drop = remaining_drops > 0;
+            if should_drop {
+                remaining_drops -= 1;
+            }
+            tokio::spawn(async move {
+                if let Ok(mut socket) = acceptor.accept(socket).await {
+                    let _ = read_headers(&mut socket).await;
+                    if should_drop {
+                        // Drop without any HTTP response or TLS close_notify.
+                        return;
+                    }
+                    let _ = write_response(&mut socket, "200 OK", "", "after-retry", true).await;
+                    let _ = serve_keepalive(socket, "after-retry").await;
+                }
+            });
+        }
+    });
+    TestServer { url, task }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idempotent_request_retries_tls_close_without_notify() {
+    let _lock = PROXY_ENV_LOCK.lock().await;
+    let _env = ProxyEnvGuard::new(None);
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let server = spawn_tls_drop_first_then_keepalive(1, accepts.clone()).await;
+    let request = get_request(
+        &format!("{}/retry-tls", server.url),
+        RequestOptions {
+            insecure: Some(true),
+            ..options()
+        },
+    );
+    let result = run(&request).await;
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(result.status, Some(200));
+    assert_eq!(result.body, "after-retry");
+    assert_eq!(accepts.load(Ordering::SeqCst), 2, "{result:?}");
+}
+
 async fn serve_redirect(mut socket: TcpStream) -> std::io::Result<()> {
     while let Some(headers) = read_headers(&mut socket).await {
         let request_line = String::from_utf8_lossy(&headers)
@@ -623,6 +809,14 @@ fn options() -> RequestOptions {
     }
 }
 
+/// 显式选择“读取环境代理”模式；只有配置了 proxy=env 的任务才会读取 HTTP(S)_PROXY。
+fn env_options() -> RequestOptions {
+    RequestOptions {
+        proxy: Some("env".to_string()),
+        ..options()
+    }
+}
+
 async fn run(request: &RequestSpec) -> jitter_core::executor::ExecutedRequest {
     execute_request(request, &CancellationToken::new(), None).await
 }
@@ -654,8 +848,8 @@ async fn concurrent_env_proxy_requests_do_not_change_process_proxy_state() {
     .await;
     let _env = ProxyEnvGuard::new(Some(&proxy.url));
 
-    let proxied_request = get_request(&format!("{}/proxied", target.url), options());
-    let fallback_request = get_request(&format!("{}/fallback", target.url), options());
+    let proxied_request = get_request(&format!("{}/proxied", target.url), env_options());
+    let fallback_request = get_request(&format!("{}/fallback", target.url), env_options());
     let (proxied, fallback) = tokio::join!(run(&proxied_request), run(&fallback_request));
 
     assert!(
@@ -678,6 +872,58 @@ async fn concurrent_env_proxy_requests_do_not_change_process_proxy_state() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_proxy_option_bypasses_environment_proxy() {
+    let _lock = PROXY_ENV_LOCK.lock().await;
+    let target_accepts = Arc::new(AtomicUsize::new(0));
+    let target = spawn_keepalive_server("direct", target_accepts.clone()).await;
+    let proxy_accepts = Arc::new(AtomicUsize::new(0));
+    let proxy = spawn_proxy_server(
+        "/unused",
+        Arc::new(Mutex::new(Vec::new())),
+        proxy_accepts.clone(),
+    )
+    .await;
+    let _env = ProxyEnvGuard::new(Some(&proxy.url));
+    let request = get_request(
+        &format!("{}/direct", target.url),
+        RequestOptions {
+            proxy: Some("direct".to_string()),
+            ..options()
+        },
+    );
+
+    let result = run(&request).await;
+
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(result.body, "direct");
+    assert_eq!(proxy_accepts.load(Ordering::SeqCst), 0);
+    assert_eq!(target_accepts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unconfigured_proxy_defaults_to_direct_even_with_environment_proxy() {
+    let _lock = PROXY_ENV_LOCK.lock().await;
+    let target_accepts = Arc::new(AtomicUsize::new(0));
+    let target = spawn_keepalive_server("direct", target_accepts.clone()).await;
+    let proxy_accepts = Arc::new(AtomicUsize::new(0));
+    let proxy = spawn_proxy_server(
+        "/unused",
+        Arc::new(Mutex::new(Vec::new())),
+        proxy_accepts.clone(),
+    )
+    .await;
+    let _env = ProxyEnvGuard::new(Some(&proxy.url));
+    let request = get_request(&format!("{}/default-direct", target.url), options());
+
+    let result = run(&request).await;
+
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(result.body, "direct");
+    assert_eq!(proxy_accepts.load(Ordering::SeqCst), 0);
+    assert_eq!(target_accepts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_uppercase_proxy_variable_overrides_lowercase_value() {
     let _lock = PROXY_ENV_LOCK.lock().await;
     let _env = ProxyEnvGuard::new(None);
@@ -691,7 +937,7 @@ async fn empty_uppercase_proxy_variable_overrides_lowercase_value() {
     )
     .await;
     std::env::set_var("http_proxy", &proxy.url);
-    let request = get_request(&format!("{}/empty-override", target.url), options());
+    let request = get_request(&format!("{}/empty-override", target.url), env_options());
 
     let proxied = run(&request).await;
     std::env::set_var("HTTP_PROXY", "");
@@ -725,7 +971,7 @@ async fn environment_proxy_without_scheme_is_used() {
             .unwrap()
             .replacen("127.0.0.1", "localhost", 1);
     std::env::set_var("HTTP_PROXY", proxy_endpoint);
-    let request = get_request(&format!("{}/no-scheme", target.url), options());
+    let request = get_request(&format!("{}/no-scheme", target.url), env_options());
 
     let result = run(&request).await;
 
@@ -750,7 +996,7 @@ async fn environment_proxy_without_scheme_falls_back_when_unreachable() {
         .insert("HTTP_PROXY".to_string(), Some(proxy_endpoint.clone()));
     _env.expected
         .insert("http_proxy".to_string(), Some(proxy_endpoint.clone()));
-    let request = get_request(&format!("{}/no-scheme-fallback", target.url), options());
+    let request = get_request(&format!("{}/no-scheme-fallback", target.url), env_options());
 
     let result = run(&request).await;
     assert!(result.error.is_none(), "{result:?}");
@@ -773,7 +1019,7 @@ async fn all_proxy_is_used_when_scheme_proxy_is_absent() {
     )
     .await;
     std::env::set_var("ALL_PROXY", &proxy.url);
-    let request = get_request(&format!("{}/all-proxy", target.url), options());
+    let request = get_request(&format!("{}/all-proxy", target.url), env_options());
 
     let result = run(&request).await;
 
@@ -796,7 +1042,7 @@ async fn request_method_disables_environment_proxy_even_with_a_cached_client() {
     )
     .await;
     let _env = ProxyEnvGuard::new(Some(&proxy.url));
-    let request = get_request(&format!("{}/cgi", target.url), options());
+    let request = get_request(&format!("{}/cgi", target.url), env_options());
 
     let proxied = run(&request).await;
     std::env::set_var("REQUEST_METHOD", "GET");
@@ -969,7 +1215,7 @@ async fn proxy_body_failure_never_resends_post_directly() {
     let proxy_accepts = Arc::new(AtomicUsize::new(0));
     let proxy = spawn_truncated_proxy(proxy_accepts.clone()).await;
     let _env = ProxyEnvGuard::new(Some(&proxy.url));
-    let mut request = get_request(&format!("{}/truncated", target.url), options());
+    let mut request = get_request(&format!("{}/truncated", target.url), env_options());
     request.method = "POST".to_string();
     request.body = Some("payload".to_string());
 
@@ -995,7 +1241,7 @@ async fn proxy_reset_before_response_headers_never_resends_post() {
     let proxy =
         spawn_reset_after_request_proxy(proxy_accepts.clone(), proxy_requests.clone()).await;
     let _env = ProxyEnvGuard::new(Some(&proxy.url));
-    let mut request = get_request(&format!("{}/reset", target.url), options());
+    let mut request = get_request(&format!("{}/reset", target.url), env_options());
     request.method = "POST".to_string();
     request.body = Some("payload".to_string());
 
@@ -1043,7 +1289,7 @@ async fn post_falls_back_directly_when_proxy_connection_was_never_established() 
     let target_accepts = Arc::new(AtomicUsize::new(0));
     let target = spawn_keepalive_server("direct", target_accepts.clone()).await;
     let _env = ProxyEnvGuard::new(Some(&proxy_url));
-    let mut request = get_request(&format!("{}/connect-refused", target.url), options());
+    let mut request = get_request(&format!("{}/connect-refused", target.url), env_options());
     request.method = "POST".to_string();
     request.body = Some("payload".to_string());
 
@@ -1087,7 +1333,7 @@ async fn no_proxy_direct_failure_is_not_retried_as_proxy_fallback() {
     .await;
     let _env = ProxyEnvGuard::new(Some(&proxy.url));
     std::env::set_var("NO_PROXY", "127.0.0.1");
-    let request = get_request(&format!("{}/direct", target.url), options());
+    let request = get_request(&format!("{}/direct", target.url), env_options());
 
     let result = run(&request).await;
 
@@ -1113,7 +1359,7 @@ async fn proxy_redirect_failure_never_resends_original_post_directly() {
     let _env = ProxyEnvGuard::new(Some(&proxy.url));
     std::env::set_var("NO_PROXY", "127.0.0.1");
     let localhost_target = target.url.replacen("127.0.0.1", "localhost", 1);
-    let mut request = get_request(&format!("{localhost_target}/start"), options());
+    let mut request = get_request(&format!("{localhost_target}/start"), env_options());
     request.method = "POST".to_string();
     request.body = Some("payload".to_string());
 
@@ -1143,7 +1389,7 @@ async fn proxy_redirect_connection_close_never_resends_post() {
     let _env = ProxyEnvGuard::new(Some(&proxy.url));
     std::env::set_var("NO_PROXY", "127.0.0.1");
     let localhost_target = target.url.replacen("127.0.0.1", "localhost", 1);
-    let mut request = get_request(&format!("{localhost_target}/start"), options());
+    let mut request = get_request(&format!("{localhost_target}/start"), env_options());
     request.method = "POST".to_string();
     request.body = Some("payload".to_string());
 
@@ -1184,7 +1430,7 @@ async fn proxy_redirect_timeout_never_resends_original_post_directly() {
         &format!("{}/start", original.url),
         RequestOptions {
             timeout_ms: Some(200),
-            ..options()
+            ..env_options()
         },
     );
     request.method = "POST".to_string();

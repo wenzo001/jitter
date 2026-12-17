@@ -2110,9 +2110,15 @@ pub fn insert_log_with_content(input: &NewLogInput, content: &LogContent) -> Res
 pub fn content_backfill_batch(limit: Option<i64>) -> Result<ContentBackfillBatch, DbError> {
     let limit = limit.unwrap_or(500).clamp(1, 50_000);
     with_db(|conn, _| {
-        let cursor = setting_int(conn, CONTENT_BACKFILL_CURSOR_SETTING).unwrap_or(0);
+        let mut cursor = setting_int(conn, CONTENT_BACKFILL_CURSOR_SETTING).unwrap_or(0);
         let mut rows = select_unmigrated_rows(conn, cursor, limit)?;
         let mut retrying = false;
+        if rows.is_empty() && cursor > 0 {
+            // 游标之前可能还留着没迁完的行（例如历史版本只推进游标、没写 content_set_id）。
+            // 不能因为 id > 游标为空就认定全部迁完，回头从 0 再扫一遍。
+            cursor = 0;
+            rows = select_unmigrated_rows(conn, cursor, limit)?;
+        }
         if rows.is_empty() {
             // 没有待迁移行时回头重试失败行，避免一次失败就永久卡住。
             rows = select_failed_rows(conn, limit)?;
@@ -2184,7 +2190,9 @@ fn select_unmigrated_rows(
         "SELECT id, request_url, request_method, request_headers, request_body,
                 response_headers, response_body
            FROM logs
-          WHERE content_set_id IS NULL AND id > ?1
+          WHERE content_set_id IS NULL
+            AND content_state != 2
+            AND id > ?1
           ORDER BY id ASC
           LIMIT ?2",
     )?;

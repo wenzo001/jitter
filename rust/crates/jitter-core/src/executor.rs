@@ -292,6 +292,9 @@ pub fn classify_notify(
         return (true, None);
     }
     let reason = match error {
+        Some(text) if is_tls_unclean_eof(text) => {
+            format!("对端未发送 TLS close_notify 就断开连接（请求可能已送达，请先确认是否已收到通知）：{text}")
+        }
         Some(text) => text.to_string(),
         None if aborted => "通知请求被中断".to_string(),
         None => match status {
@@ -378,13 +381,28 @@ fn redirect_policy(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect
     reqwest::redirect::Policy::limited(10).redirect(attempt)
 }
 
+fn is_direct_proxy_value(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("direct")
+}
+
+fn is_env_proxy_value(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "env" | "environment"
+    )
+}
+
 fn proxy_config(options: &RequestOptions, env_proxy: BTreeMap<String, String>) -> ProxyConfig {
     match &options.proxy {
+        // 默认直连：任务没有显式配置代理时，不读取 HTTP_PROXY/HTTPS_PROXY 等环境变量。
+        // 这样可以避免本机 Clash 等代理把内网/门户请求带偏。
+        None => ProxyConfig::Direct,
+        Some(value) if is_direct_proxy_value(value) => ProxyConfig::Direct,
+        Some(value) if is_env_proxy_value(value) => ProxyConfig::Environment(env_proxy),
         Some(url) => ProxyConfig::Explicit {
             url: url.clone(),
             authorization: options.proxy_authorization.clone(),
         },
-        None => ProxyConfig::Environment(env_proxy),
     }
 }
 
@@ -593,6 +611,37 @@ fn is_connection_reset_error(message: &str) -> bool {
         || lower.contains("socket connection was closed unexpectedly")
 }
 
+/// 对端没有按 TLS 规范发送 close_notify 就断开连接。
+///
+/// 一些网关/CDN/老旧服务会这样关闭连接：HTTP 层其实已经处理完请求，
+/// 但 rustls 会报 unexpected EOF。对幂等请求值得重试；如果响应正文已经
+/// 按 Content-Length 接收完整，或者本来就是 Connection: close 定界，也可以当作正常结束。
+fn is_tls_unclean_eof(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("close_notify")
+        || lower.contains("unexpected-eof")
+        || lower.contains("unexpected eof")
+}
+
+fn is_retryable_transport_error(message: &str) -> bool {
+    is_connection_reset_error(message) || is_tls_unclean_eof(message)
+}
+
+fn response_body_may_end_at_eof(
+    headers: &serde_json::Map<String, Json>,
+    buffered_len: usize,
+) -> bool {
+    if let Some(value) = headers.get("content-length") {
+        let expected = value
+            .as_str()
+            .map(str::trim)
+            .and_then(|text| text.parse::<u64>().ok());
+        return expected.is_some_and(|length| buffered_len as u64 >= length);
+    }
+    // 没有长度也没分块：HTTP/1.1 由关闭连接定界，EOF 本来就是这个 body 的结尾。
+    !headers.contains_key("transfer-encoding")
+}
+
 /// 0–79ms 的抖动：多个任务同时撞上重置时不要一起重试。
 fn retry_jitter_ms() -> u64 {
     std::time::SystemTime::now()
@@ -629,8 +678,13 @@ async fn perform_request(
     // 任务配置与执行记录里仍然保留中文原样，用户看到的还是自己写的样子。
     let request_url = crate::curl_parser::encode_url_for_request(url);
 
-    // 环境代理探测：用户显式配置的代理绝不改写。
-    let env_proxy = if options.proxy.is_none() {
+    // 只有任务显式配置了 env/environment 代理时才读取环境变量；
+    // 未配置代理的请求一律直连。
+    let use_env_proxy = options
+        .proxy
+        .as_deref()
+        .is_some_and(is_env_proxy_value);
+    let env_proxy = if use_env_proxy {
         env_proxy_snapshot()
     } else {
         BTreeMap::new()
@@ -740,7 +794,7 @@ async fn perform_request(
                         if !repeatable
                             || send_attempt >= FETCH_RESET_RETRIES
                             || redirect_response_seen.load(Ordering::SeqCst)
-                            || !is_connection_reset_error(&message)
+                            || !is_retryable_transport_error(&message)
                         {
                             return Err(message);
                         }
@@ -749,7 +803,7 @@ async fn perform_request(
                         let delay =
                             FETCH_RETRY_BASE_DELAY_MS * send_attempt as u64 + retry_jitter_ms();
                         tracing::warn!(
-                            "[jitter] 连接被重置，{delay} ms 后重试（第 {send_attempt} 次）"
+                            "[jitter] 连接中断，{delay} ms 后重试（第 {send_attempt} 次）"
                         );
                         tokio::select! {
                             _ = cancel.cancelled() => return Err("cancelled".to_string()),
@@ -765,7 +819,7 @@ async fn perform_request(
                     header_map.insert(name.to_string(), Json::String(text.to_string()));
                 }
             }
-            let headers_json_value = Json::Object(header_map).to_string();
+            let headers_json_value = Json::Object(header_map.clone()).to_string();
             status = Some(status_value);
             headers_json = Some(headers_json_value.clone());
 
@@ -773,8 +827,22 @@ async fn perform_request(
             let mut buffer: Vec<u8> = Vec::new();
             let mut stream = response.bytes_stream();
             let mut is_truncated = false;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|error| error_text(&error))?;
+            while let Some(next) = stream.next().await {
+                let chunk = match next {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        let message = error_text(&error);
+                        if is_tls_unclean_eof(&message)
+                            && response_body_may_end_at_eof(&header_map, buffer.len())
+                        {
+                            tracing::warn!(
+                                "[jitter] 对端未发送 TLS close_notify，已按正常结束读取响应"
+                            );
+                            break;
+                        }
+                        return Err(message);
+                    }
+                };
                 let remaining = body_limit.saturating_sub(buffer.len());
                 if chunk.len() > remaining {
                     if remaining > 0 {
@@ -1585,6 +1653,15 @@ mod tests {
         let (sent, reason) = classify_notify(None, Some("请求超时（30000 ms）"), false);
         assert!(!sent);
         assert!(reason.unwrap().contains("请求超时"));
+        let (sent, reason) = classify_notify(
+            None,
+            Some("peer closed connection without sending TLS close_notify: unexpected-eof"),
+            false,
+        );
+        assert!(!sent);
+        let reason = reason.unwrap();
+        assert!(reason.contains("可能已送达"), "{reason}");
+        assert!(reason.contains("close_notify"), "{reason}");
         // 中断 / 无响应。
         let (sent, _) = classify_notify(None, None, true);
         assert!(!sent);

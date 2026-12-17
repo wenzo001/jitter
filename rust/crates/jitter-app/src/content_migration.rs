@@ -189,7 +189,9 @@ async fn run_content_migration_worker(batch_size: i64, cancel: CancellationToken
             ContentMigrationStep::Worked => tokio::task::yield_now().await,
             ContentMigrationStep::Ready => {
                 tracing::info!("日志内容寻址迁移与对账完成，详情读取已切换");
-                wait_for_wakeup(&cancel, None).await;
+                // 切读/切写只是第一步，后面还要压缩历史旧列并回收空间；
+                // 短暂让出后继续下一步，不能在这里等下一次重启才做压缩。
+                wait_for_wakeup(&cancel, Some(Duration::from_millis(20))).await;
             }
             ContentMigrationStep::Idle => wait_for_wakeup(&cancel, Some(IDLE_RECHECK)).await,
             ContentMigrationStep::Blocked => wait_for_wakeup(&cancel, Some(BLOCKED_RETRY)).await,
@@ -517,6 +519,35 @@ mod tests {
                 .expect("reconcile replacement"),
             ContentMigrationStep::Ready
         );
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn worker_continues_from_ready_into_compaction_without_a_restart() {
+        let _serial = crate::api::tests::TEST_CONFIG_LOCK.lock().await;
+        let path = temp_db();
+        seed_pending_log(&path);
+        enable_content_storage_writes()
+            .await
+            .expect("enable dual write");
+        let worker = ContentStorageMigration::spawn(64);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = db::blocking(|| db::content_storage_status())
+                    .await
+                    .expect("status");
+                if status.write_mode == "v2"
+                    && status.pending == 0
+                    && status.uncompacted == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker must finish compaction after switching reads/writes");
+        worker.stop().await;
         cleanup(&path);
     }
 
