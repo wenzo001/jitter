@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-12-17 · v2.1.53 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-12-18 · v2.1.54 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -14,7 +14,7 @@ Jitter 是一个常驻本机的定时 HTTP 请求工具：粘 curl → 定时间
 早期那条 Bun/TypeScript 后端（根目录 `src/`、`bun.lock`、`tsconfig.json`、`ecosystem.config.cjs`）已**彻底删除**，
 Dockerfile / CI / 发布流水线都走 Rust 主线。不要把它捡回来。
 
-**当前版本号：v2.1.53**，改动：全量修复第二轮审计问题（内容迁移、备份恢复、鉴权部署、暂停调度、前端竞态）：<https://github.com/wenzo001/jitter/releases/tag/v2.1.53>。上一版 v2.1.52：<https://github.com/wenzo001/jitter/releases/tag/v2.1.52>；上一版 v2.1.51：<https://github.com/wenzo001/jitter/releases/tag/v2.1.51>；上一版 v2.1.50：<https://github.com/wenzo001/jitter/releases/tag/v2.1.50>；上一版 v2.1.49：<https://github.com/wenzo001/jitter/releases/tag/v2.1.49>；上一版 v2.1.48：<https://github.com/wenzo001/jitter/releases/tag/v2.1.48>；上一版 v2.1.47：<https://github.com/wenzo001/jitter/releases/tag/v2.1.47>；上一版 v2.1.46：<https://github.com/wenzo001/jitter/releases/tag/v2.1.46>；上一版 v2.1.45：<https://github.com/wenzo001/jitter/releases/tag/v2.1.45>；上一版 v2.1.44：<https://github.com/wenzo001/jitter/releases/tag/v2.1.44>。
+**当前版本号：v2.1.54**，改动：修正日志卡片分隔线与详情重复箭头，日志筛选/时间范围/合并设置改为按任务独立保存：<https://github.com/wenzo001/jitter/releases/tag/v2.1.54>。上一版 v2.1.53：<https://github.com/wenzo001/jitter/releases/tag/v2.1.53>；上一版 v2.1.52：<https://github.com/wenzo001/jitter/releases/tag/v2.1.52>；上一版 v2.1.51：<https://github.com/wenzo001/jitter/releases/tag/v2.1.51>；上一版 v2.1.50：<https://github.com/wenzo001/jitter/releases/tag/v2.1.50>；上一版 v2.1.49：<https://github.com/wenzo001/jitter/releases/tag/v2.1.49>；上一版 v2.1.48：<https://github.com/wenzo001/jitter/releases/tag/v2.1.48>；上一版 v2.1.47：<https://github.com/wenzo001/jitter/releases/tag/v2.1.47>；上一版 v2.1.46：<https://github.com/wenzo001/jitter/releases/tag/v2.1.46>；上一版 v2.1.45：<https://github.com/wenzo001/jitter/releases/tag/v2.1.45>；上一版 v2.1.44：<https://github.com/wenzo001/jitter/releases/tag/v2.1.44>。
 发布走 `v*` 标签，标签打在哪一版 README 里就写哪一版。
 接手第一件事：跑一遍第五节的构建与测试，确认基线是绿的，再决定要不要提交。
 
