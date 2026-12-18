@@ -765,8 +765,15 @@ onBeforeUnmount(() => {
                       <Icon name="plus" :size="14" />
                       {{ $t('task.create') }}
                     </a-button>
-                    <a-button size="small" type="text" :loading="tasks.loading" @click="refreshAll">
-                      <Icon v-if="!tasks.loading" name="refresh" :size="13" />
+                    <a-button
+                      size="small"
+                      type="text"
+                      class="refresh-btn"
+                      :disabled="tasks.loading"
+                      :aria-busy="tasks.loading"
+                      @click="refreshAll"
+                    >
+                      <Icon name="refresh" :size="13" :class="{ spinning: tasks.loading }" />
                       {{ $t('common.refresh') }}
                     </a-button>
                   </div>
@@ -880,4 +887,17 @@ onBeforeUnmount(() => {
 
 <style scoped>
 /* 顶栏的次要入口都收在「更多」下拉里，这里没有额外样式。 */
+
+/* 刷新按钮：图标和文字始终占位，加载时只转图标并禁用，避免按钮宽度跳动。 */
+.refresh-btn:disabled {
+  color: var(--text-secondary);
+}
+.refresh-btn :deep(.spinning) {
+  animation: refresh-spin 0.8s linear infinite;
+}
+@keyframes refresh-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
 </style>
