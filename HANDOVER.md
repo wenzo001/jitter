@@ -419,6 +419,17 @@ cd D:/fwd/code/Jitter
 
 ## 六、本轮已经做完的事（可以直接接手）
 
+### 6.0.35 v2.1.54 发布记录（日志面板 UI 与按任务独立筛选/合并设置）
+
+发布：tag `v2.1.54`（2026-12-18 11:48 CST），Release 非 draft、非 prerelease，5 平台资产齐（共 10 个 ZIP + `.sha256`）。抽查 windows-x64：ZIP SHA-256 `7de7ed26f86eab1871018dda183296b21f1e07b55a7aa15bbfc446b07bb26588` 与旁车一致，ZIP 内只有 `jitter.exe`（10,034,176 字节，SHA-256 `323e338af484a205c956dcaf4de907f0f36f4b52cf1be3bddaf1a0f8375be67d`）。主分支 CI #50218865119 全绿，发布流水线 #50219289315 全绿。
+提交：`baff1de`（fix：修正日志卡片分隔线并支持按任务保存筛选与合并设置）、`69126e2`（chore(release)：prepare v2.1.54）；annotated tag `v2.1.54`。
+
+- **日志列表 UI**：顶层日志组之间的分隔线改为行内留白居中展示，卡片与分隔线上下间距对称；「详情」按钮去掉重复渲染的箭头，文案本身只保留一个 `›`。
+- **按任务独立设置**：合并重复记录、结果筛选（全部/成功/失败/跳过）、时间范围按任务 ID 存入 `jitter.logsSettingsByTask`，切换任务自动恢复且互不覆盖；切任务/重置筛选时时间选择器同步显示当前任务范围。旧全局键 `jitter.logsOutcome` / `jitter.mergeLogs` 首次迁移给第一个打开的任务并移除。
+- **存储可靠性**：设置表读取做结构归一化并容忍损坏/不可用 localStorage，写入失败不影响当前内存状态；只在值变化时落盘，避免轮询重复写入。
+- **测试**：新增 `web/tests/logs-task-settings.test.ts` 覆盖任务间隔离、持久化恢复、旧键迁移与面板切换；`cargo test --workspace` 688 项全绿；前端 `vue-tsc --noEmit`、Vite production build、`vitest` 40 文件 295 项全绿；主分支 CI 与发布流水线全绿。
+- **生产实例**：未改动用户正式安装目录，需用户自行替换安装新版。
+
 ### 6.0.34 v2.1.53 发布记录（第二轮审计全量修复：数据迁移 / 备份恢复 / 鉴权部署 / 暂停调度 / 前端竞态）
 
 发布：tag `v2.1.53`（2026-12-17 22:03 CST），Release 非 draft、非 prerelease，5 平台资产齐（共 10 个 ZIP + `.sha256`）。抽查 windows-x64：ZIP SHA-256 `6b0707fa79d8fdb514bbe2f98c01208083a985dd875b89e732be78ac2621fd72` 与旁车一致，ZIP 内只有 `jitter.exe`（10,030,080 字节，SHA-256 `d181ff1ff27e844ce7472f52489ff6e1c01519c3e4ae02cd9e09bc5e56b47a7b`）。主分支 CI #50069114735 全绿，发布流水线 #50069660522 全绿。
