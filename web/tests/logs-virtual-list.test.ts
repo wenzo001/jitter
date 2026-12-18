@@ -81,6 +81,9 @@ async function mountPanel() {
 
 describe('LogsPanel 大列表虚拟渲染', () => {
   beforeEach(() => {
+    localStorage.removeItem('jitter.logsSettingsByTask')
+    localStorage.removeItem('jitter.logsOutcome')
+    localStorage.removeItem('jitter.mergeLogs')
     listTasks.mockReset()
     listLogs.mockReset()
     listTasks.mockResolvedValue({ tasks: [taskFixture()] })
@@ -88,6 +91,7 @@ describe('LogsPanel 大列表虚拟渲染', () => {
   })
 
   afterEach(() => {
+    localStorage.removeItem('jitter.logsSettingsByTask')
     localStorage.removeItem('jitter.logsOutcome')
     localStorage.removeItem('jitter.mergeLogs')
   })

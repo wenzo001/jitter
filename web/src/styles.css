@@ -1028,10 +1028,21 @@ body {
   min-width: 0;
 }
 
-/* 顶层组之间的间隔与分隔线；虚拟列表下不能依赖相邻选择器，用 is-first-top 标记第一项。 */
+/* 顶层组之间的分隔线：放在行内的上下留白中间，卡片与线的距离保持对称。 */
 .log-row-top:not(.is-first-top) {
-  padding-top: 4px;
-  border-top: 1px solid var(--border);
+  position: relative;
+  padding-top: 12px;
+}
+
+.log-row-top:not(.is-first-top)::before {
+  content: '';
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  left: 6px;
+  height: 1px;
+  background: var(--border);
+  pointer-events: none;
 }
 
 .log-row-top.has-body {

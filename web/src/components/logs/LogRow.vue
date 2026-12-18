@@ -109,7 +109,6 @@ const notifySucceeded = computed(() => {
         @click.stop="emit('select')"
       >
         {{ $t('logs.detailMore') }}
-        <span aria-hidden="true">›</span>
       </button>
     </div>
     <div v-if="log.error" class="log-error">{{ log.error }}</div>

@@ -51,6 +51,9 @@ function logDetailOf(id: number, overrides: Partial<LogDetail> = {}): LogDetail 
 
 describe('stores/logs 错误与重试', () => {
   beforeEach(() => {
+    localStorage.removeItem('jitter.logsSettingsByTask')
+    localStorage.removeItem('jitter.logsOutcome')
+    localStorage.removeItem('jitter.mergeLogs')
     setActivePinia(createPinia())
     listLogs.mockReset()
     getLogDetail.mockReset()

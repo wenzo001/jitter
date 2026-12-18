@@ -1,6 +1,5 @@
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef } from 'vue'
-import { useStorage } from '@vueuse/core'
 import { getLogDetail, listLogs } from '@/api/tasks'
 import { localizeBackendMessage } from '@/api/client'
 import type { LogDetail, LogSummary } from '@/types/task'
@@ -16,6 +15,116 @@ const TIME_RANGE_PAGE_SIZE = 500
 
 /** 结果筛选口径。 */
 export type LogOutcome = 'all' | 'success' | 'failed' | 'skipped'
+
+/** 每个任务独立保存的日志查看设置。 */
+export interface LogTaskSettings {
+  outcome: LogOutcome
+  timeFrom: string | null
+  timeTo: string | null
+  mergeEnabled: boolean
+}
+
+const TASK_SETTINGS_KEY = 'jitter.logsSettingsByTask'
+const LEGACY_OUTCOME_KEY = 'jitter.logsOutcome'
+const LEGACY_MERGE_KEY = 'jitter.mergeLogs'
+
+function isLogOutcome(value: unknown): value is LogOutcome {
+  return value === 'all' || value === 'success' || value === 'failed' || value === 'skipped'
+}
+
+function readLocal(key: string): string | null {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function removeLocal(key: string): void {
+  try {
+    localStorage.removeItem(key)
+  } catch {
+    // 隐私模式写不进去时，仅保留当前内存状态。
+  }
+}
+
+function writeLocal(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value)
+  } catch {
+    // 隐私模式写不进去时，仅保留当前内存状态。
+  }
+}
+
+const DEFAULT_TASK_SETTINGS: LogTaskSettings = {
+  outcome: 'all',
+  timeFrom: null,
+  timeTo: null,
+  mergeEnabled: true,
+}
+
+interface LegacyDefaults {
+  outcome?: LogOutcome
+  mergeEnabled?: boolean
+}
+
+/**
+ * 旧版本只有一个全局筛选/合并设置。首次打开某个任务时把它迁移给该任务，
+ * 随后移除旧键，其它任务仍使用各自独立的默认值。
+ */
+function takeLegacyDefaults(): LegacyDefaults {
+  const legacy: LegacyDefaults = {}
+  const legacyOutcome = readLocal(LEGACY_OUTCOME_KEY)
+  if (isLogOutcome(legacyOutcome)) {
+    legacy.outcome = legacyOutcome
+    removeLocal(LEGACY_OUTCOME_KEY)
+  }
+  const legacyMerge = readLocal(LEGACY_MERGE_KEY)
+  if (legacyMerge !== null) {
+    legacy.mergeEnabled = legacyMerge !== 'false'
+    removeLocal(LEGACY_MERGE_KEY)
+  }
+  return legacy
+}
+
+function normalizeTaskSettings(raw: unknown, fallback: LogTaskSettings): LogTaskSettings {
+  if (!raw || typeof raw !== 'object') return { ...fallback }
+  const value = raw as Partial<Record<keyof LogTaskSettings, unknown>>
+  return {
+    outcome: isLogOutcome(value.outcome) ? value.outcome : fallback.outcome,
+    timeFrom:
+      typeof value.timeFrom === 'string' && value.timeFrom ? value.timeFrom : fallback.timeFrom,
+    timeTo: typeof value.timeTo === 'string' && value.timeTo ? value.timeTo : fallback.timeTo,
+    mergeEnabled:
+      typeof value.mergeEnabled === 'boolean' ? value.mergeEnabled : fallback.mergeEnabled,
+  }
+}
+
+function sameTaskSettings(a: Partial<LogTaskSettings> | undefined, b: LogTaskSettings): boolean {
+  return (
+    Boolean(a) &&
+    a?.outcome === b.outcome &&
+    a?.timeFrom === b.timeFrom &&
+    a?.timeTo === b.timeTo &&
+    a?.mergeEnabled === b.mergeEnabled
+  )
+}
+
+function readTaskSettingsMap(): Record<string, LogTaskSettings> {
+  const raw = readLocal(TASK_SETTINGS_KEY)
+  if (!raw) return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const map: Record<string, LogTaskSettings> = {}
+    for (const [taskId, value] of Object.entries(parsed)) {
+      map[taskId] = normalizeTaskSettings(value, DEFAULT_TASK_SETTINGS)
+    }
+    return map
+  } catch {
+    return {}
+  }
+}
 
 function compareLogsDesc(a: LogSummary, b: LogSummary): number {
   if (b.executed_at !== a.executed_at) return b.executed_at - a.executed_at
@@ -36,11 +145,17 @@ export const useLogsStore = defineStore('logs', () => {
   const error = ref('')
   /** 已经到「最多显示 N 条」的上限，更早的记录不再继续加载。 */
   const capped = ref(false)
-  /** 结果筛选：按成功 / 失败 / 跳过过滤执行记录（记住上次选择）。 */
-  const outcome = useStorage<LogOutcome>('jitter.logsOutcome', 'all')
+  /** 结果筛选：当前选中任务的结果口径。 */
+  const outcome = ref<LogOutcome>('all')
   /** 时间范围使用本地 datetime 字符串，精确到分钟；空串表示不限制。 */
   const timeFrom = ref<string | null>(null)
   const timeTo = ref<string | null>(null)
+  /** 合并连续同型记录：每个任务独立保存。 */
+  const mergeEnabled = ref(true)
+  /** 任务 id -> 该任务的筛选/合并设置；与全局设置隔离，切换任务互不影响。 */
+  const settingsByTask = ref<Record<string, LogTaskSettings>>(readTaskSettingsMap())
+  let settingsTaskId: string | null = null
+  let hasSelectedTask = false
   const searching = computed(() => Boolean(timeFrom.value || timeTo.value))
   const filtering = computed(() => outcome.value !== 'all' || searching.value)
   /** 当前筛选口径下、保留窗口内的匹配总数。 */
@@ -72,6 +187,81 @@ export const useLogsStore = defineStore('logs', () => {
     options: { reset?: boolean; older?: boolean; pageSize?: number; incremental?: boolean }
   } | null = null
 
+  function saveTaskSettings(taskId: string, settings: LogTaskSettings): void {
+    const next = { ...settingsByTask.value, [taskId]: settings }
+    settingsByTask.value = next
+    writeLocal(TASK_SETTINGS_KEY, JSON.stringify(next))
+  }
+
+  function applyTaskSettings(taskId: string): void {
+    const firstTask = !hasSelectedTask
+    hasSelectedTask = true
+    settingsTaskId = taskId
+    const existing = settingsByTask.value?.[taskId]
+    let fallback = DEFAULT_TASK_SETTINGS
+    if (!existing && firstTask) {
+      // 首次加载时允许调用方（以及旧版本直接写入的 ref）先设置初始口径；
+      // 旧全局键若存在，则迁移给第一个打开的任务并随即移除。
+      const legacy = takeLegacyDefaults()
+      fallback = {
+        outcome: legacy.outcome ?? outcome.value,
+        timeFrom: timeFrom.value,
+        timeTo: timeTo.value,
+        mergeEnabled: legacy.mergeEnabled ?? mergeEnabled.value,
+      }
+    } else if (!existing) {
+      const legacy = takeLegacyDefaults()
+      fallback = {
+        outcome: legacy.outcome ?? DEFAULT_TASK_SETTINGS.outcome,
+        timeFrom: DEFAULT_TASK_SETTINGS.timeFrom,
+        timeTo: DEFAULT_TASK_SETTINGS.timeTo,
+        mergeEnabled: legacy.mergeEnabled ?? DEFAULT_TASK_SETTINGS.mergeEnabled,
+      }
+    }
+    const settings = normalizeTaskSettings(existing, fallback)
+    outcome.value = settings.outcome
+    timeFrom.value = settings.timeFrom
+    timeTo.value = settings.timeTo
+    mergeEnabled.value = settings.mergeEnabled
+    if (!sameTaskSettings(existing, settings)) {
+      saveTaskSettings(taskId, settings)
+    }
+  }
+
+  function persistCurrentSettings(): void {
+    if (!settingsTaskId) return
+    const next: LogTaskSettings = {
+      outcome: outcome.value,
+      timeFrom: timeFrom.value,
+      timeTo: timeTo.value,
+      mergeEnabled: mergeEnabled.value,
+    }
+    const current = settingsByTask.value?.[settingsTaskId]
+    if (sameTaskSettings(current, next)) return
+    saveTaskSettings(settingsTaskId, next)
+  }
+
+  function setOutcome(value: LogOutcome): void {
+    if (!isLogOutcome(value) || outcome.value === value) return
+    outcome.value = value
+    persistCurrentSettings()
+  }
+
+  function setTimeRange(from: string | null, to: string | null): void {
+    const nextFrom = from || null
+    const nextTo = to || null
+    if (timeFrom.value === nextFrom && timeTo.value === nextTo) return
+    timeFrom.value = nextFrom
+    timeTo.value = nextTo
+    persistCurrentSettings()
+  }
+
+  function setMergeEnabled(value: boolean): void {
+    if (mergeEnabled.value === value) return
+    mergeEnabled.value = value
+    persistCurrentSettings()
+  }
+
   function clear(): void {
     logs.value = []
     loading.value = false
@@ -84,8 +274,11 @@ export const useLogsStore = defineStore('logs', () => {
     currentOutcome = null
     currentTimeFrom = null
     currentTimeTo = null
+    settingsTaskId = null
+    outcome.value = 'all'
     timeFrom.value = null
     timeTo.value = null
+    mergeEnabled.value = true
     error.value = ''
     lastQuery = null
     epoch += 1
@@ -113,9 +306,12 @@ export const useLogsStore = defineStore('logs', () => {
       clear()
       return
     }
+    if (settingsTaskId !== taskId) applyTaskSettings(taskId)
     const requestedOutcome = outcome.value
     const requestedTimeFrom = timeFrom.value
     const requestedTimeTo = timeTo.value
+    // 直接改 store 字段（测试或旧调用方）时也同步到按任务保存的设置里。
+    persistCurrentSettings()
     const from = requestedTimeFrom ? new Date(requestedTimeFrom).getTime() : undefined
     const to = requestedTimeTo ? new Date(requestedTimeTo).getTime() : undefined
     const isSearching = typeof from === 'number' || typeof to === 'number'
@@ -276,10 +472,14 @@ export const useLogsStore = defineStore('logs', () => {
     outcome,
     timeFrom,
     timeTo,
+    mergeEnabled,
     searching,
     filtering,
     matchedTotal,
     maxRows,
+    setOutcome,
+    setTimeRange,
+    setMergeEnabled,
     clear,
     load,
     retry,

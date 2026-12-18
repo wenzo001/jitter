@@ -31,6 +31,9 @@ function summaryOf(id: number): LogSummary {
 
 describe('执行记录的结果筛选', () => {
   beforeEach(() => {
+    localStorage.removeItem('jitter.logsSettingsByTask')
+    localStorage.removeItem('jitter.logsOutcome')
+    localStorage.removeItem('jitter.mergeLogs')
     setActivePinia(createPinia())
     listLogs.mockReset()
     listLogs.mockResolvedValue({ logs: [], has_more: false, retention_days: 30 })

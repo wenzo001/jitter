@@ -2,7 +2,6 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import type { ComponentPublicInstance } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useStorage } from '@vueuse/core'
 import dayjs from 'dayjs'
 import type { LogSummary } from '@/types/task'
 import { useLogsStore } from '@/stores/logs'
@@ -31,8 +30,6 @@ const detailOpen = ref(false)
 const detailId = ref<number | null>(null)
 const rangeValue = ref<[dayjs.Dayjs, dayjs.Dayjs] | null>(null)
 
-/** 合并连续的同型记录（默认开）：省渲染，也更好读。 */
-const mergeEnabled = useStorage('jitter.mergeLogs', true)
 /** 已展开的合并组（存组 key）。 */
 const expandedGroups = ref<string[]>([])
 
@@ -108,20 +105,31 @@ async function reloadLogs() {
 }
 
 function onRangeChange(_dates: unknown, strings: [string, string] | null) {
-  logs.timeFrom = strings?.[0] || null
-  logs.timeTo = strings?.[1] || null
+  logs.setTimeRange(strings?.[0] || null, strings?.[1] || null)
   void reloadLogs()
 }
 
 /** 一键清掉全部查询条件（结果口径 + 时间范围），回到默认检索。 */
 function resetFilters() {
   rangeValue.value = null
-  logs.timeFrom = null
-  logs.timeTo = null
-  if (logs.outcome !== 'all') logs.outcome = 'all'
+  logs.setOutcome('all')
+  logs.setTimeRange(null, null)
   void reloadLogs()
 }
 
+function onMergeChange(value: unknown) {
+  logs.setMergeEnabled(Boolean(value))
+  expandedGroups.value = []
+}
+
+/** 切换任务或重置筛选后，时间选择器要显示当前任务保存的范围。 */
+function syncRangeValue() {
+  const from = logs.timeFrom ? dayjs(logs.timeFrom) : null
+  const to = logs.timeTo ? dayjs(logs.timeTo) : null
+  rangeValue.value = from?.isValid() && to?.isValid() ? [from, to] : null
+}
+
+watch([() => logs.timeFrom, () => logs.timeTo], syncRangeValue, { immediate: true })
 watch(
   () => logs.searching,
   (active) => {
@@ -155,14 +163,14 @@ function openDetail(log: LogSummary) {
 function onOutcomeChange(value: unknown) {
   if (value === 'all' || value === 'success' || value === 'failed' || value === 'skipped') {
     if (value === logs.outcome) return
-    logs.outcome = value
+    logs.setOutcome(value)
     void reloadLogs()
   }
 }
 
 /** 合并后的分组：关掉合并时每条记录自成一组。 */
 const groups = computed(() =>
-  mergeEnabled.value
+  logs.mergeEnabled
     ? groupLogs(logs.logs)
     : logs.logs.map((log) => ({ key: String(log.id), items: [log] })),
 )
@@ -242,7 +250,13 @@ function rememberHeight(key: string, height: number): void {
 // 行高缓存只服务于当前这次查询；换任务 / 切筛选 / 改时间范围时清掉，
 // 避免旧列表留下的 key 越积越多，也避免把旧滚动位置带进新结果。
 watch(
-  [() => tasks.selectedId, () => logs.outcome, () => logs.timeFrom, () => logs.timeTo],
+  [
+    () => tasks.selectedId,
+    () => logs.outcome,
+    () => logs.timeFrom,
+    () => logs.timeTo,
+    () => logs.mergeEnabled,
+  ],
   () => {
     measuredHeights.clear()
     scrollTop.value = 0
@@ -417,7 +431,7 @@ const emptyText = computed(() => {
       </div>
       <div class="panel-actions panel-actions-end">
         <label class="logs-merge-toggle" :title="$t('logs.mergeHint')">
-          <a-switch size="small" :checked="mergeEnabled" @change="mergeEnabled = $event" />
+          <a-switch size="small" :checked="logs.mergeEnabled" @change="onMergeChange" />
           <span class="muted">{{ $t('logs.mergeToggle') }}</span>
         </label>
         <a-button

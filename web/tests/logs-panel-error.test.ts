@@ -77,6 +77,9 @@ async function mountPanel() {
 
 describe('LogsPanel 查询失败', () => {
   beforeEach(() => {
+    localStorage.removeItem('jitter.logsSettingsByTask')
+    localStorage.removeItem('jitter.logsOutcome')
+    localStorage.removeItem('jitter.mergeLogs')
     listTasks.mockReset()
     listLogs.mockReset()
     listTasks.mockResolvedValue({ tasks: [taskFixture()] })

@@ -32,6 +32,8 @@ describe('components/logs/LogRow', () => {
     await wrapper.find('.log-item').trigger('click')
     expect(wrapper.emitted('select')).toBeTruthy()
     expect(wrapper.text()).toContain('详情')
+    const detailText = wrapper.find('.log-detail-btn').text()
+    expect((detailText.match(/›/g) ?? []).length).toBe(1)
     wrapper.unmount()
   })
 
