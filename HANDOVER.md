@@ -419,6 +419,16 @@ cd D:/fwd/code/Jitter
 
 ## 六、本轮已经做完的事（可以直接接手）
 
+### 6.0.36 v2.1.55 发布记录（任务列表刷新按钮防闪烁）
+
+发布：tag `v2.1.55`（2026-12-18 16:51 CST），Release 非 draft、非 prerelease，5 平台资产齐（共 10 个 ZIP + `.sha256`）。抽查 windows-x64：ZIP SHA-256 `f669c1907db45d9db2744620d2699c50f75c6ccf140ae78f11336389314da4c8` 与旁车一致，ZIP 内只有 `jitter.exe`（10,034,176 字节，SHA-256 `98cd65d07ab63dce861c31310832eff5f3f0dd54a2bcd238d0af98b898765ce8`）。主分支 CI #50259364581 全绿，发布流水线 #50259721347 全绿。
+
+提交：`d669361`（fix(ui)：刷新按钮加载时保持宽度稳定）、`dadbc1b`（chore(release)：prepare v2.1.55）；annotated tag `v2.1.55`。
+
+- **刷新按钮**：去掉 `:loading` 图标替换，刷新图标与文字始终占位；加载时按钮禁用并原地旋转图标，禁用态保留原文字颜色，轮询刷新不再改变按钮宽度、不再挤压「新建任务」按钮。
+- **验证**：本机前端 `vue-tsc --noEmit`、Vite production build 通过；`logs-virtual-list.test.ts` 单文件 30s 超时复跑通过；主分支 CI 前端 40 文件 295 项全绿，Rust 工作区测试全绿，发布流水线五平台构建全绿。
+- **影响**：纯前端 UI 改动，无接口、无数据库 schema/数据迁移；Rust 代码未改（仅版本号 bump）；生产实例未动。
+
 ### 6.0.35 v2.1.54 发布记录（日志面板 UI 与按任务独立筛选/合并设置）
 
 发布：tag `v2.1.54`（2026-12-18 11:48 CST），Release 非 draft、非 prerelease，5 平台资产齐（共 10 个 ZIP + `.sha256`）。抽查 windows-x64：ZIP SHA-256 `7de7ed26f86eab1871018dda183296b21f1e07b55a7aa15bbfc446b07bb26588` 与旁车一致，ZIP 内只有 `jitter.exe`（10,034,176 字节，SHA-256 `323e338af484a205c956dcaf4de907f0f36f4b52cf1be3bddaf1a0f8375be67d`）。主分支 CI #50218865119 全绿，发布流水线 #50219289315 全绿。
