@@ -419,6 +419,28 @@ cd D:/fwd/code/Jitter
 
 ## 六、本轮已经做完的事（可以直接接手）
 
+### 6.0.37 v3.0.0 发布记录（接口调试与请求管理工作区 P0）
+
+发布：tag `v3.0.0`（2026-12-23），Release 非 draft、非 prerelease，5 平台资产齐（共 10 个 ZIP + `.sha256`）：
+
+| 资产 | 字节 | ZIP SHA-256（与 sidecar 一致） | ZIP 成员 |
+| --- | --- | --- | --- |
+| `jitter-windows-x64.zip` | 4,533,504 | `d1018fc05d3a7021f7ac3e9084a6e39e7359501902ea296926324ab49fc1ad20` | `jitter.exe` |
+| `jitter-macos-arm64.zip` | 3,974,927 | `d1ae3837056052c7b9f8b5443799a75a70a6b480d1067517b7d7833f69b72c3f` | `jitter` |
+| `jitter-macos-x64.zip` | 4,061,836 | `ee333cde8c1741345514505ad3ab24587ec91a92af41549b149c9e3ece64b435` | `jitter` |
+| `jitter-linux-x64.zip` | 4,245,408 | `f95c6b9d49b538452fc26041664ac111b96effc2b86122a7e4750eebccccf77f` | `jitter` |
+| `jitter-linux-arm64.zip` | 4,214,719 | `aabeb425ac143072cc4a142bd1abd18eceb52cfe2fcd2955a4278e478883a488` | `jitter` |
+
+提交 `aa32fe4`（feat：接口调试与请求管理工作区 P0，含发布前审查修复与 v3.0.0 版本号）；annotated tag `v3.0.0`。
+主分支 CI #51291715349 全绿；发布流水线 #51291900319 全绿（首次 macOS runner 排队超时取消，重试后全部成功）。
+
+- **内容**：完整 P0（统一请求编辑器 / cURL 双向 / 独立调试页 / 参数自由编辑 / 历史置顶与回放 / 接口库分组 / 三层变量与环境 / 任务固定值转换与同步 / 升级恢复验证），详见 `docs/design/2026-12-23-api-debug-workspace-implementation-report.md`。
+- **验证**：前端 `bun run typecheck`、`bun run test` **49 文件 404 项**、`bun run build` 通过；Rust `cargo +1.100.0 test --workspace --jobs 1` **786 项**、release 构建通过；隔离后端验收 **85/85**；真实浏览器（Brave + Playwright）**28/28 + 30/30**；旧库升级 / 新老备份恢复 / 旧版回退读取 **22/22**；5 平台发布包已逐个下载核对 sidecar SHA-256 与 ZIP 成员。
+- **发布前独立审查**：`/ponytail-review` 三路审查确认并修复 23 个真实问题（后端 8、解析核心 8、前端 7；含 pending 历史保护、中断 attempt 409、发送锁竞态、CMD `^"` 解析、变量 fan-out 预算、同步 options 保留等），回归测试已并入最终数字；详见实施报告第 6 节。
+- **兼容/回退**：`SCHEMA_VERSION` 仍为 1，只加法建 5 表；旧库自动升级、旧备份可在新版恢复、旧版二进制可读取升级库（新表忽略）；回退前保留完整 `app.db` 与 `backups/`。
+- **已知限制**：`TaskForm` 内联前置 / 通知仍是 cURL 文本；`TestBenchDialog` 嵌入编辑新 URL 用 cURL 视图；调试正文 4 MiB 上限、无流式 / 外置分片；旧 `test_runs` 无草稿不可重放；Linux / macOS 本机未实跑（由 CI 构建 / 测试覆盖）；Docker 未实跑。
+- 发布资产下载与核验记录在 `.tmp/release-v3/`、`.tmp/v3-release-watch2.log` 等（Git 忽略）；用户生产实例未升级 / 未重启（发布由用户按更新机制决定）。
+
 ### 6.0.36 v2.1.55 发布记录（任务列表刷新按钮防闪烁）
 
 发布：tag `v2.1.55`（2026-12-18 16:51 CST），Release 非 draft、非 prerelease，5 平台资产齐（共 10 个 ZIP + `.sha256`）。抽查 windows-x64：ZIP SHA-256 `f669c1907db45d9db2744620d2699c50f75c6ccf140ae78f11336389314da4c8` 与旁车一致，ZIP 内只有 `jitter.exe`（10,034,176 字节，SHA-256 `98cd65d07ab63dce861c31310832eff5f3f0dd54a2bcd238d0af98b898765ce8`）。主分支 CI #50259364581 全绿，发布流水线 #50259721347 全绿。

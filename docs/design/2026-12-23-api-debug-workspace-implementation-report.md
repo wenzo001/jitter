@@ -101,3 +101,11 @@ node scripts/verify-upgrade-backup.mjs     # 22/22
 - **核心解析（8）**：Windows CMD `^"` / 单行脱字符被 Bash 词法器误剥；number 变量写非法 JSON 仍 ok；变量 fan-out 无输出预算；JSON 模板在非 JSON / 禁用 Content-Type 下再导入丢类型；URL authority 变量端口 / IPv6 被编码坏；`--data-urlencode '=a=b'` 再导入改变正文；旧任务 cURL 分支忽略 `request_options`；`draftBridge` 丢弃 parse errors / 旧任务双花括号未转义（在桥接层修复）。修复：独立 CMD 词法 + MSVC argv 规则；数字规范化并把占位符后的非法 JSON 升级为 error；4 MiB 总展开预算 + `VARIABLE_TOO_LARGE`；JSON 形模板独立识别；authority 保留 `:` `[]`；前导 `=` 模板修正；`legacy_http_draft` 用落库 options 覆盖 cURL 选项。`request_draft` 60→69 项。
 - **前端（7）**：发送锁在预览之后（连点双发 / 预览期间切草稿仍发旧请求）；同步任务清空未勾选组 options；历史详情乱序回填；历史另存后仍沿用 snapshot/taskId；TestBench 发送与历史回看共用可变草稿且旧结果覆盖；行内按钮 Enter/Space 冒泡触发打开；TaskForm/桥接的隐藏 options 与 cURL 编辑不同步。修复：发送在任何 await 前锁定并复核快照 / 代际；三组 options 原样保留；详情代际门控与动作断言；另存后退出回放上下文；TestBench 冻结发送快照、历史按钮 running 禁用、parse errors / 中断任务失败关闭；行键盘 target 判断 + keydown.stop；TaskForm 仅在 cURL 未改时保留旧 options、改了即丢弃并从 cURL 重新解析。前端 378→404 项（49 文件）。
 - 修复后复验：`bun run typecheck` 0；前端 **49 / 404**；Rust **786**；release 后端验收 **85/85**（更新 A10：`next_run_at` 由调度器按同一排期重新 arm，改为断言排期输入/启停不变）；浏览器 **28/28 + 30/30**；升级/备份/回退 **22/22**。审查临时探针 / `.tmp/review-*` 仅作证据，未进入交付测试。
+
+## 7. 发布结果（2026-12-23）
+
+- 提交：`aa32fe4`（`feat: add API debug workspace and request management`，含 v3.0.0 版本号、文档、测试与审查修复）；annotated tag `v3.0.0`。
+- 主分支 CI #51291715349 全绿；Release 流水线 #51291900319 全绿（macOS runner 首次排队超时后重试成功）。
+- Release：<https://github.com/wenzo001/jitter/releases/tag/v3.0.0>，非 draft、非 prerelease；5 平台 ZIP + 5 个 `.sha256` 共 10 个资产全部下载核对：sidecar SHA-256 与 ZIP 一致，ZIP 仅含单个可执行文件（Windows `jitter.exe`，其余 `jitter`）。
+- 发布包：Windows x64 4,533,504 B（`d1018fc0…`）、macOS arm64 3,974,927 B（`d1ae3837…`）、macOS x64 4,061,836 B（`ee333cde…`）、Linux x64 4,245,408 B（`f95c6b9d…`）、Linux arm64 4,214,719 B（`aabeb425…`）。
+- 本地测试实例都已停止；发布后未改动用户生产实例（若用户要升级，按应用内更新 / 下载新包覆盖到原目录即可；旧数据与旧备份兼容）。
