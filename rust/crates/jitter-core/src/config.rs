@@ -21,6 +21,9 @@ pub struct AppConfig {
     pub port_max_attempts: u32,
     pub db_path: String,
     pub log_body_limit_bytes: usize,
+    /// 接口调试草稿试跑（`/api/test/run` 的 draft 模式）响应体留存上限。
+    /// 独立于正式任务日志的 `logBodyLimitBytes`，默认 4 MiB。
+    pub debug_body_limit_bytes: usize,
     pub logs_page_size: i64,
     pub logs_max_page_size: i64,
     /// 0 表示不设超时（界面会提示）。
@@ -57,6 +60,7 @@ impl Default for AppConfig {
             port_max_attempts: 100,
             db_path: "data/app.db".to_string(),
             log_body_limit_bytes: 100 * 1024,
+            debug_body_limit_bytes: DEFAULT_DEBUG_BODY_LIMIT_BYTES,
             logs_page_size: 50,
             logs_max_page_size: 200,
             request_timeout_ms: 30_000,
@@ -72,6 +76,9 @@ impl Default for AppConfig {
         }
     }
 }
+
+/// 草稿试跑默认响应体留存上限：4 MiB。
+pub const DEFAULT_DEBUG_BODY_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError(pub String);
@@ -137,6 +144,13 @@ pub fn merge_config(base: &AppConfig, file: &Json) -> Result<AppConfig, ConfigEr
             "logBodyLimitBytes" => {
                 merged.log_body_limit_bytes = value.as_u64().unwrap_or(102400) as usize;
             }
+            "debugBodyLimitBytes" => match value.as_u64() {
+                Some(bytes) => merged.debug_body_limit_bytes = bytes as usize,
+                None => tracing::warn!(
+                    "配置项 \"debugBodyLimitBytes\" 无效（必须是非负整数），已沿用 {}",
+                    merged.debug_body_limit_bytes
+                ),
+            },
             "logsPageSize" => merged.logs_page_size = value.as_i64().unwrap_or(50),
             "logsMaxPageSize" => merged.logs_max_page_size = value.as_i64().unwrap_or(200),
             "requestTimeoutMs" => merged.request_timeout_ms = value.as_i64().unwrap_or(30_000),

@@ -2633,3 +2633,586 @@ body {
     padding: 10px 16px calc(16px + env(safe-area-inset-bottom));
   }
 }
+
+/* ============================================================
+ * 接口调试工作区（workspace）
+ *
+ * 设计语言沿用既有 Apple 风格令牌：面板 / 圆角 / 玻璃 / 语义色全部走 var(--*)；
+ * 只补充工作区共享的小控件与页签布局，组件内部布局写在各 SFC 的 scoped 样式中。
+ * ============================================================ */
+
+/* 一级页签（App 顶栏） */
+.topbar-nav {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 10px;
+  background: var(--fill);
+}
+
+.topbar-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out);
+}
+
+.topbar-nav-btn:hover {
+  color: var(--text);
+}
+
+.topbar-nav-btn.is-active {
+  background: var(--panel);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+/* 页签内容容器：保留原两栏布局的 flex 高度链。 */
+.page-pane {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  min-width: 0;
+}
+
+.page-pane > .layout {
+  flex: 1 1 auto;
+  height: auto;
+}
+
+@media (max-width: 980px) {
+  .topbar-nav {
+    order: 2;
+  }
+  .topbar-actions {
+    order: 3;
+  }
+  .topbar-clock {
+    order: 4;
+  }
+  .topbar-status {
+    order: 5;
+    flex: 1 1 100%;
+  }
+}
+
+@keyframes ws-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ws-spin {
+  animation: ws-spin 0.8s linear infinite;
+}
+
+/* ---------- 通用小控件 ---------- */
+
+.ws-check {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.ws-check:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.ws-check.is-switch {
+  width: 16px;
+  height: 16px;
+}
+
+.ws-ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 3px 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition:
+    background var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out);
+}
+
+.ws-ghost-btn:hover:not(:disabled) {
+  background: var(--fill);
+  color: var(--text);
+}
+
+.ws-ghost-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ws-ghost-btn.is-compact {
+  min-height: 24px;
+  padding: 2px 6px;
+  font-size: 11px;
+}
+
+.ws-ghost-btn.is-danger {
+  color: var(--text-secondary);
+}
+
+.ws-ghost-btn.is-danger:hover:not(:disabled) {
+  background: var(--err-soft);
+  color: var(--err);
+}
+
+.ws-ghost-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ws-icon-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition:
+    background var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out);
+}
+
+.ws-icon-btn:hover:not(:disabled) {
+  background: var(--fill);
+  color: var(--text);
+}
+
+.ws-icon-btn.is-danger:hover:not(:disabled) {
+  background: var(--err-soft);
+  color: var(--err);
+}
+
+.ws-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.ws-inline-input {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+  transition:
+    border-color var(--duration-fast) var(--ease-out),
+    background var(--duration-fast) var(--ease-out);
+}
+
+.ws-inline-input.is-mono {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.ws-inline-input:hover:not(:disabled) {
+  border-color: var(--border);
+  background: var(--bg);
+}
+
+.ws-inline-input:focus {
+  border-color: var(--accent);
+  background: var(--panel);
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+
+.ws-inline-input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.ws-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 2px;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.ws-link-btn:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.ws-link-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* 分段胶囊按钮（Body 类型 / 认证方式 / 条件日期类型等共用） */
+.body-kind-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 4px 11px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.body-kind-btn:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.body-kind-btn.is-active {
+  background: var(--panel);
+  color: var(--text);
+  font-weight: 550;
+  box-shadow: var(--shadow-xs);
+}
+
+.body-kind-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* 行 / 页签计数徽标 */
+.http-tab-count {
+  font-size: 10px;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--fill);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  line-height: 16px;
+}
+
+/* ---------- 语义徽标 / 状态条 ---------- */
+
+.ws-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--fill);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 550;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.ws-badge.is-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.ws-badge.is-err {
+  background: var(--err-soft);
+  color: var(--err);
+}
+
+.ws-badge.is-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.ws-badge.is-info {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ws-badge.is-neutral {
+  background: var(--fill);
+  color: var(--text-secondary);
+}
+
+.ws-method-badge {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  min-width: 36px;
+  justify-content: center;
+}
+
+.ws-method-badge.is-GET {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ws-method-badge.is-POST {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.ws-method-badge.is-PUT,
+.ws-method-badge.is-PATCH {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.ws-method-badge.is-DELETE {
+  background: var(--err-soft);
+  color: var(--err);
+}
+
+.ws-method-badge.is-HEAD,
+.ws-method-badge.is-OPTIONS {
+  background: var(--purple-soft);
+  color: var(--purple);
+}
+
+.ws-status-badge {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.ws-mini-meta {
+  font-size: 10px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ws-badge-sm {
+  font-size: 9.5px;
+  padding: 0 5px;
+  line-height: 16px;
+  min-height: 16px;
+}
+
+.ws-method-sm {
+  font-size: 9px;
+  padding: 0 5px;
+  line-height: 16px;
+  min-width: 34px;
+  text-align: center;
+}
+
+.ws-history-item-spacer {
+  flex: 1 1 auto;
+}
+
+.ws-inline-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 8px 10px;
+  border: 1px solid var(--warn);
+  border-radius: var(--radius-md);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 11.5px;
+  line-height: 1.55;
+  min-width: 0;
+}
+
+.ws-inline-warning > :first-child {
+  margin-top: 2px;
+  flex: none;
+}
+
+.ws-inline-warning.is-soft {
+  border-color: var(--border);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+}
+
+.ws-empty-inline {
+  margin: 0;
+  padding: 14px 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  font-size: 12px;
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+/* 左栏 / 弹窗通用空状态与加载 */
+.ws-side-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  text-align: center;
+  padding: 22px 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+}
+
+.ws-side-state p {
+  margin: 0;
+}
+
+.ws-side-state.is-error {
+  color: var(--err);
+  border-color: var(--err);
+  background: var(--err-soft);
+}
+
+.ws-spinner {
+  display: inline-block;
+  flex: none;
+  width: 15px;
+  height: 15px;
+  border: 2px solid var(--fill-strong);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: ws-spin 0.8s linear infinite;
+}
+
+/* ---------- 共享数据展示（响应头表 / 元信息 / 小标题） ----------
+ * 这些类在结果查看器、历史详情与同步弹窗中复用；颜色仍走语义令牌。
+ */
+
+.ws-header-table {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--panel);
+  max-height: 260px;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.ws-header-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 0.55fr) minmax(0, 1.45fr);
+  gap: 8px;
+  padding: 4px 9px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  line-height: 1.5;
+  min-width: 0;
+}
+
+.ws-header-row:last-child {
+  border-bottom: none;
+}
+
+/* 三列变量表（名称 / 值 / 作用域）：结果页与历史详情共用。 */
+.ws-header-row.ws-var-head,
+.ws-header-row.ws-var-row {
+  grid-template-columns: 120px minmax(0, 1fr) 84px;
+  align-items: center;
+}
+
+.ws-header-row.ws-var-head {
+  background: var(--bg-secondary);
+  color: var(--text-tertiary);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.ws-header-row.ws-var-row .ws-meta-chip {
+  justify-self: start;
+}
+
+.ws-header-name {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.ws-header-value {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.ws-resolved-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ws-meta-chip {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--fill);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ws-sub-title {
+  margin: 4px 0 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  letter-spacing: 0.02em;
+}
+
+@media (max-width: 720px) {
+  .topbar-nav-btn {
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }
+  .ws-header-row {
+    grid-template-columns: minmax(76px, 0.55fr) minmax(0, 1.45fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ws-spin,
+  .ws-spinner {
+    animation: none;
+  }
+}

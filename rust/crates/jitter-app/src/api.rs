@@ -26,8 +26,12 @@ use jitter_core::curl_parser::parse_curl_command;
 use jitter_core::db::{self, NewTaskInput, RequestParts};
 use jitter_core::executor;
 use jitter_core::metrics::get_metrics_report;
+use jitter_core::request_draft;
 use jitter_core::schedule::{build_schedule, schedule_of, StoredSchedule};
 use jitter_core::system;
+use jitter_core::testbench::{
+    run_test_bench_resolved, ResolvedBenchRequests, TestBenchResult, TestBenchSummary, TestStep,
+};
 use jitter_core::updater;
 
 use std::sync::atomic::Ordering;
@@ -262,6 +266,40 @@ impl From<&str> for TaskInputError {
     }
 }
 
+/// 解析可选的请求选项对象（camelCase `RequestOptions`：timeoutMs / proxy /
+/// proxyAuthorization / redirect / insecure）。旧客户端不传时完全不参与。
+fn parse_task_request_options(value: &Json) -> Result<jitter_core::types::RequestOptions, String> {
+    if !value.is_object() {
+        return Err("请求选项必须是 JSON 对象".to_string());
+    }
+    let options = serde_json::from_value::<jitter_core::types::RequestOptions>(value.clone())
+        .map_err(|error| format!("请求选项无效：{error}"))?;
+    if options.timeout_ms.is_some_and(|timeout| timeout < 0) {
+        return Err("请求选项 timeoutMs 不能是负数".to_string());
+    }
+    Ok(options)
+}
+
+/// 把可选的新字段（request_options / precheck_options / notify_options）写入构造出的
+/// `RequestSpec.options`；随后 `request_parts` 会序列化进任务列，正式执行沿用同一选项。
+fn apply_task_request_options(
+    spec: &mut jitter_core::types::RequestSpec,
+    object: &JsonMap,
+    key: &str,
+    field: &'static str,
+) -> Result<(), TaskInputError> {
+    let Some(value) = object.get(key) else {
+        return Ok(());
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    let options =
+        parse_task_request_options(value).map_err(|message| TaskInputError::field(field, message))?;
+    spec.options = Some(options);
+    Ok(())
+}
+
 /// 把 API 载荷解析成 NewTaskInput（与 TS 版 parseTaskInput 逐步对齐：
 /// 扁平的 notify_*/precheck_* 字段、文本或对象型 headers、全部校验规则）。
 fn parse_task_input(body: &Json) -> Result<NewTaskInput, TaskInputError> {
@@ -378,7 +416,7 @@ fn parse_task_input(body: &Json) -> Result<NewTaskInput, TaskInputError> {
         }
     };
 
-    let (spec, curl_command): (jitter_core::types::RequestSpec, Option<String>) = if mode == "curl"
+    let (mut spec, curl_command): (jitter_core::types::RequestSpec, Option<String>) = if mode == "curl"
     {
         let curl = object
             .get("curl")
@@ -428,6 +466,8 @@ fn parse_task_input(body: &Json) -> Result<NewTaskInput, TaskInputError> {
             None,
         )
     };
+    // 新前端可选传固定请求选项（camelCase RequestOptions）；旧客户端不传不受影响。
+    apply_task_request_options(&mut spec, object, "request_options", "request_options")?;
 
     // 通知：notify_enabled → 必须填 notify_curl。
     let notify_enabled = to_boolean(object.get("notify_enabled"));
@@ -441,10 +481,15 @@ fn parse_task_input(body: &Json) -> Result<NewTaskInput, TaskInputError> {
             .filter(|text| !text.is_empty())
             .ok_or_else(|| "启用通知时必须填写通知 curl".to_string())?;
         notify_curl = Some(curl.to_string());
-        notify_request = Some(request_parts(
-            &parse_curl_command(curl)
-                .map_err(|error| TaskInputError::field("notifyCurl", error.0))?,
-        ));
+        let mut notify_spec = parse_curl_command(curl)
+            .map_err(|error| TaskInputError::field("notifyCurl", error.0))?;
+        apply_task_request_options(
+            &mut notify_spec,
+            object,
+            "notify_options",
+            "notify_options",
+        )?;
+        notify_request = Some(request_parts(&notify_spec));
     }
 
     // 命中条件与通知无关：决定每次执行记录的「命中」标记。
@@ -491,10 +536,15 @@ fn parse_task_input(body: &Json) -> Result<NewTaskInput, TaskInputError> {
             .filter(|text| !text.is_empty())
         {
             precheck_curl = Some(curl.to_string());
-            precheck_request = Some(request_parts(
-                &parse_curl_command(curl)
-                    .map_err(|error| TaskInputError::field("condCurl", error.0))?,
-            ));
+            let mut precheck_spec = parse_curl_command(curl)
+                .map_err(|error| TaskInputError::field("condCurl", error.0))?;
+            apply_task_request_options(
+                &mut precheck_spec,
+                object,
+                "precheck_options",
+                "precheck_options",
+            )?;
+            precheck_request = Some(request_parts(&precheck_spec));
         } else if let Some(url) = object
             .get("precheck_url")
             .and_then(|value| value.as_str())
@@ -520,10 +570,15 @@ fn parse_task_input(body: &Json) -> Result<NewTaskInput, TaskInputError> {
                     .and_then(|value| value.as_str())
                     .map(str::to_string),
             };
-            precheck_request = Some(request_parts(
-                &jitter_core::curl_parser::normalize_structured(&structured)
-                    .map_err(|error| error.0)?,
-            ));
+            let mut precheck_spec = jitter_core::curl_parser::normalize_structured(&structured)
+                .map_err(|error| error.0)?;
+            apply_task_request_options(
+                &mut precheck_spec,
+                object,
+                "precheck_options",
+                "precheck_options",
+            )?;
+            precheck_request = Some(request_parts(&precheck_spec));
         }
     }
     let precheck_expect_status = if precheck_enabled {
@@ -802,6 +857,17 @@ async fn task_view_response(task: db::TaskRow) -> Response {
     match db::blocking(move || Ok(task_view(&task))).await {
         Ok(view) => AxumJson(json!({ "task": view })).into_response(),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+/// 调度器写回（`next_run_at` / `updated_at`）之后重读任务，保证创建/更新响应里的版本
+/// 就是 DB 当前版本；否则客户端拿响应里的 `updated_at` 立刻做下一次同步会 409。
+/// 回读失败时退回已构造的视图（不因读放大把已成功的写入报成失败）。
+async fn task_view_after_schedule(task_id: &str, fallback: Json) -> Json {
+    let read_id = task_id.to_string();
+    match db::blocking(move || Ok(db::get_task(&read_id)?.map(|task| task_view(&task)))).await {
+        Ok(Some(view)) => view,
+        _ => fallback,
     }
 }
 
@@ -1564,8 +1630,8 @@ async fn create_task(AxumJson(body): AxumJson<Json>) -> Response {
     task_transition(id.clone(), move || async move {
         let schedule_id = id.clone();
         let create_id = id.clone();
-        // 写入与视图读放在同一个闭包：`task_view` 序列化的是本次插入的行，
-        // 排期（`schedule_new_task`）之后不再重读，响应内容与旧实现一致。
+        // 写入与首次视图读放在同一个闭包；排期（`schedule_new_task`）写回后再重读一次，
+        // 响应返回的是调度器写回后的当前 DB 版本。
         let view = match db::blocking(move || {
             let task = db::create_task(&input, &create_id, executor::now_ms())?;
             Ok(task_view(&task))
@@ -1578,6 +1644,8 @@ async fn create_task(AxumJson(body): AxumJson<Json>) -> Response {
         #[cfg(test)]
         crate::api::tests::lifecycle_test_gate().await;
         scheduler::schedule_new_task(&schedule_id).await;
+        // 排期写回后重读，响应的 updated_at/next_run_at 必须等于 DB 当前值（B3）。
+        let view = task_view_after_schedule(&schedule_id, view).await;
         (StatusCode::CREATED, AxumJson(json!({ "task": view }))).into_response()
     })
     .await
@@ -1669,25 +1737,60 @@ async fn update_task(Path(id): Path<String>, AxumJson(body): AxumJson<Json>) -> 
         }
     };
     attach_view_snapshot(&mut input).await;
+    // 可选乐观锁：客户端先 GET 比较，再带 expected_updated_at 提交；不传保持旧行为。
+    let expected_updated_at = match body.get("expected_updated_at") {
+        None | Some(Json::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(timestamp) => Some(timestamp),
+            None => {
+                return workspace_bad_request(
+                    "INVALID_EXPECTED_UPDATED_AT",
+                    "expected_updated_at 必须是数字（任务 updated_at）",
+                    Some("expected_updated_at"),
+                )
+            }
+        },
+    };
     task_transition(id.clone(), move || async move {
         let transition_id = id.clone();
-        let updated = db::blocking(move || {
+        let outcome = db::blocking(move || {
             Ok(
-                match db::update_task_config(&id, &input, executor::now_ms())? {
-                    Some(task) => Some(task_view(&task)),
-                    None => None,
+                match db::update_task_config_checked(
+                    &id,
+                    &input,
+                    executor::now_ms(),
+                    expected_updated_at,
+                )? {
+                    db::TaskUpdateOutcome::Updated(task) => {
+                        TaskUpdateResult::Updated(task_view(&task))
+                    }
+                    db::TaskUpdateOutcome::NotFound => TaskUpdateResult::NotFound,
+                    db::TaskUpdateOutcome::VersionConflict(task) => {
+                        TaskUpdateResult::Conflict(task_view(&task))
+                    }
                 },
             )
         })
         .await;
         #[cfg(test)]
         crate::api::tests::lifecycle_test_gate().await;
-        match updated {
-            Ok(Some(view)) => {
+        match outcome {
+            Ok(TaskUpdateResult::Updated(view)) => {
                 scheduler::schedule_new_task(&transition_id).await;
+                // 排期写回后重读，避免响应返回排期前的旧 updated_at（B3）。
+                let view = task_view_after_schedule(&transition_id, view).await;
                 AxumJson(json!({ "task": view })).into_response()
             }
-            Ok(None) => not_found(),
+            Ok(TaskUpdateResult::NotFound) => not_found(),
+            Ok(TaskUpdateResult::Conflict(current)) => (
+                StatusCode::CONFLICT,
+                AxumJson(json!({
+                    "code": "TASK_VERSION_CONFLICT",
+                    "error": "任务已被其他操作修改，请重新比较后再同步",
+                    "current": current,
+                })),
+            )
+                .into_response(),
             Err(error) => {
                 scheduler::schedule_new_task(&transition_id).await;
                 bad_request(error.0)
@@ -2732,6 +2835,11 @@ async fn test_bench_run(AxumJson(body): AxumJson<Json>) -> Response {
     if !body.is_object() {
         return bad_request("请求体必须是 JSON 对象");
     }
+    // 新协议：显式 draft 模式（幂等 attemptId + 独立历史 + debug 限额）。
+    // 旧载荷（无 mode:'draft'）完全走下面原有的解析/留档逻辑。
+    if body.get("mode").and_then(Json::as_str) == Some("draft") {
+        return test_bench_run_draft(body).await;
+    }
     let result = jitter_core::testbench::run_test_bench(&body).await;
 
     let mut test_run_id: Option<i64> = None;
@@ -3658,6 +3766,56 @@ pub fn build_router() -> Router {
         .route("/api/test/run", post(test_bench_run))
         .route("/api/tasks/:id/test-runs", get(task_test_runs))
         .route("/api/test-runs/:id", get(test_run_detail))
+        // ---- 接口调试工作区（2026-12-21）：解析/预览/历史/接口库/环境变量 ----
+        .route("/api/requests/parse", post(request_parse))
+        .route("/api/requests/preview", post(request_preview))
+        .route("/api/requests/task-draft/:taskId", get(request_task_draft))
+        .route("/api/tasks/:id/request-history", get(task_request_history))
+        .route(
+            "/api/request-history/cleanup/preview",
+            post(request_history_cleanup_preview),
+        )
+        .route("/api/request-history/cleanup", post(request_history_cleanup))
+        .route(
+            "/api/request-history/:id",
+            get(request_history_detail)
+                .patch(request_history_patch)
+                .delete(request_history_delete),
+        )
+        .route("/api/request-history", get(request_history_list))
+        .route(
+            "/api/request-collections",
+            get(request_collections_list).post(request_collection_create),
+        )
+        .route(
+            "/api/request-collections/:id",
+            put(request_collection_update).delete(request_collection_delete),
+        )
+        .route(
+            "/api/saved-requests",
+            get(saved_requests_list).post(saved_request_create),
+        )
+        .route(
+            "/api/saved-requests/:id",
+            get(saved_request_detail)
+                .put(saved_request_update)
+                .delete(saved_request_delete),
+        )
+        .route(
+            "/api/request-environments",
+            get(request_environments_list).post(request_environment_create),
+        )
+        .route(
+            "/api/request-environments/:id",
+            put(request_environment_update).delete(request_environment_delete),
+        )
+        .route(
+            "/api/request-variables",
+            get(request_variables_get)
+                .put(request_variables_put)
+                // 前端现有客户端用 POST 调同一保存入口；PUT 是契约主路径，两者等价。
+                .post(request_variables_put),
+        )
         .route("/api/system", get(system_info))
         .route("/api/system/environment", get(system_environment))
         .route("/api/system/logs", get(system_logs))
@@ -3687,6 +3845,1905 @@ pub fn build_router() -> Router {
         // 顺序：local_boundary（最外层，最便宜）→ 鉴权 → 路由。
         .layer(middleware::from_fn(crate::auth::require_session))
         .layer(middleware::from_fn(local_boundary_middleware))
+}
+
+// ===========================================================================
+// 接口调试工作区 API（2026-12-21）：解析/预览、历史、接口库、环境与变量
+// ===========================================================================
+
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+const REQUEST_HISTORY_DEFAULT_KEEP_DAYS: i64 = 180;
+const WORKSPACE_SOURCES: [&str; 6] = ["curl", "manual", "history", "saved", "task", "debug"];
+
+fn workspace_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    let message = message.into();
+    record_by_status(status, &message);
+    (status, AxumJson(json!({ "code": code, "error": message }))).into_response()
+}
+
+fn workspace_bad_request(code: &str, message: impl Into<String>, field: Option<&str>) -> Response {
+    let message = message.into();
+    record_by_status(StatusCode::BAD_REQUEST, &message);
+    let mut body = json!({ "code": code, "error": message });
+    if let Some(field) = field {
+        if let Some(object) = body.as_object_mut() {
+            object.insert("field".to_string(), Json::String(field.to_string()));
+        }
+    }
+    (StatusCode::BAD_REQUEST, AxumJson(body)).into_response()
+}
+
+fn workspace_not_found(message: &str) -> Response {
+    workspace_error(StatusCode::NOT_FOUND, "NOT_FOUND", message)
+}
+
+fn workspace_object<'a>(body: &'a Json, what: &str) -> Result<&'a JsonMap, Response> {
+    body.as_object()
+        .ok_or_else(|| workspace_bad_request("INVALID_BODY", format!("{what}必须是 JSON 对象"), None))
+}
+
+fn required_name(value: Option<&Json>, field: &str, label: &str) -> Result<String, Response> {
+    let text = value.and_then(Json::as_str).map(str::trim).unwrap_or_default();
+    if text.is_empty() {
+        return Err(workspace_bad_request(
+            "NAME_REQUIRED",
+            format!("{label}不能为空"),
+            Some(field),
+        ));
+    }
+    if text.chars().count() > 200 {
+        return Err(workspace_bad_request(
+            "NAME_TOO_LONG",
+            format!("{label}不能超过 200 个字符"),
+            Some(field),
+        ));
+    }
+    Ok(text.to_string())
+}
+
+fn optional_string_field(object: &JsonMap, key: &str, field: &str) -> Result<Option<String>, Response> {
+    match object.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(workspace_bad_request(
+            "INVALID_FIELD",
+            format!("{field} 必须是字符串"),
+            Some(field),
+        )),
+    }
+}
+
+fn optional_id_field(object: &JsonMap, key: &str) -> Result<Option<String>, Response> {
+    match object.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::String(text)) => {
+            let trimmed = text.trim();
+            Ok(if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            })
+        }
+        Some(_) => Err(workspace_bad_request(
+            "INVALID_FIELD",
+            format!("{key} 必须是字符串或 null"),
+            Some(key),
+        )),
+    }
+}
+
+/// 解析 JSON 文本用于详情输出：空/损坏一律给明确空值（`null`），不崩溃。
+fn parse_json_or_null(raw: &str) -> Json {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Json::Null;
+    }
+    serde_json::from_str::<Json>(trimmed).unwrap_or(Json::Null)
+}
+
+fn parse_json_text_or_null(raw: Option<&str>) -> Json {
+    raw.map(parse_json_or_null).unwrap_or(Json::Null)
+}
+
+fn parse_json_or_default(raw: &str, fallback: Json) -> Json {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return fallback;
+    }
+    serde_json::from_str::<Json>(trimmed).unwrap_or(fallback)
+}
+
+fn is_truthy_param(params: &std::collections::HashMap<String, String>, key: &str) -> bool {
+    matches!(
+        params.get(key).map(|value| value.trim()),
+        Some("true") | Some("1") | Some("yes")
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 接口分组
+// ---------------------------------------------------------------------------
+
+fn collection_json(row: &db::RequestCollectionRow) -> Json {
+    json!({
+        "id": row.id.clone(),
+        "name": row.name.clone(),
+        "sortOrder": row.sort_order,
+        "requestCount": row.request_count,
+        "createdAt": row.created_at,
+        "updatedAt": row.updated_at,
+    })
+}
+
+async fn request_collections_list() -> Response {
+    match db::blocking(|| db::list_request_collections()).await {
+        Ok(rows) => AxumJson(json!({
+            "collections": rows.iter().map(collection_json).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn request_collection_create(AxumJson(body): AxumJson<Json>) -> Response {
+    let object = match workspace_object(&body, "请求体") {
+        Ok(object) => object,
+        Err(response) => return response,
+    };
+    let name = match required_name(object.get("name"), "name", "分组名称") {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    let id = uuid();
+    let now = executor::now_ms();
+    match db::blocking(move || db::create_request_collection(&id, &name, now)).await {
+        Ok(row) => AxumJson(json!({ "collection": collection_json(&row) })).into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn request_collection_update(
+    Path(id): Path<String>,
+    AxumJson(body): AxumJson<Json>,
+) -> Response {
+    let object = match workspace_object(&body, "请求体") {
+        Ok(object) => object,
+        Err(response) => return response,
+    };
+    let name = match object.get("name") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return workspace_bad_request("NAME_REQUIRED", "分组名称不能为空", Some("name"));
+            }
+            if trimmed.chars().count() > 200 {
+                return workspace_bad_request(
+                    "NAME_TOO_LONG",
+                    "分组名称不能超过 200 个字符",
+                    Some("name"),
+                );
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => {
+            return workspace_bad_request("INVALID_FIELD", "分组名称必须是字符串", Some("name"))
+        }
+    };
+    let sort_order = match object.get("sortOrder") {
+        None | Some(Json::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(order) => Some(order),
+            None => {
+                return workspace_bad_request(
+                    "INVALID_FIELD",
+                    "sortOrder 必须是整数",
+                    Some("sortOrder"),
+                )
+            }
+        },
+    };
+    let now = executor::now_ms();
+    match db::blocking(move || {
+        db::update_request_collection(&id, name.as_deref(), sort_order, now)
+    })
+    .await
+    {
+        Ok(Some(row)) => AxumJson(json!({ "collection": collection_json(&row) })).into_response(),
+        Ok(None) => workspace_not_found("接口分组不存在"),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn request_collection_delete(Path(id): Path<String>) -> Response {
+    let now = executor::now_ms();
+    match db::blocking(move || db::delete_request_collection(&id, now)).await {
+        Ok(Some(moved)) => {
+            AxumJson(json!({ "ok": true, "movedRequests": moved })).into_response()
+        }
+        Ok(None) => workspace_not_found("接口分组不存在"),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 已保存接口
+// ---------------------------------------------------------------------------
+
+fn saved_request_summary_json(row: &db::SavedRequestSummaryRow) -> Json {
+    json!({
+        "id": row.id.clone(),
+        "collectionId": row.collection_id.clone(),
+        "name": row.name.clone(),
+        "notes": row.notes.clone(),
+        "method": row.method.clone(),
+        "url": row.url.clone(),
+        "version": row.version,
+        "createdAt": row.created_at,
+        "updatedAt": row.updated_at,
+    })
+}
+
+fn saved_request_json(row: &db::SavedRequestRow) -> Json {
+    let mut value = saved_request_summary_json(&row.summary);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("draft".to_string(), parse_json_or_null(&row.draft_json));
+    }
+    value
+}
+
+fn saved_draft_environment_not_found() -> Response {
+    workspace_bad_request(
+        "ENVIRONMENT_NOT_FOUND",
+        "请求草稿引用的环境不存在，请重新选择环境后再保存",
+        Some("draft.http.environmentId"),
+    )
+}
+
+async fn saved_requests_list(
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let q = params
+        .get("q")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let collection = params
+        .get("collectionId")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    match db::blocking(move || db::list_saved_requests(q.as_deref(), collection.as_deref())).await {
+        Ok(rows) => AxumJson(json!({
+            "items": rows.iter().map(saved_request_summary_json).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn saved_request_detail(Path(id): Path<String>) -> Response {
+    match db::blocking(move || db::get_saved_request(&id)).await {
+        Ok(Some(row)) => AxumJson(json!({ "item": saved_request_json(&row) })).into_response(),
+        Ok(None) => workspace_not_found("已保存接口不存在"),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn saved_request_create(AxumJson(body): AxumJson<Json>) -> Response {
+    let object = match workspace_object(&body, "请求体") {
+        Ok(object) => object,
+        Err(response) => return response,
+    };
+    let name = match required_name(object.get("name"), "name", "接口名称") {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    let notes = match optional_string_field(object, "notes", "notes") {
+        Ok(value) => value.unwrap_or_default(),
+        Err(response) => return response,
+    };
+    let collection_id = match optional_id_field(object, "collectionId") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let draft_value = match object.get("draft") {
+        Some(value) if !value.is_null() => value,
+        _ => {
+            return workspace_bad_request("DRAFT_REQUIRED", "请提供请求草稿 draft", Some("draft"))
+        }
+    };
+    let draft = match request_draft::normalize_draft_json(draft_value) {
+        Ok(draft) => draft,
+        Err(message) => {
+            return workspace_bad_request("DRAFT_INVALID", format!("请求草稿无效：{message}"), Some("draft"))
+        }
+    };
+    let draft_json = match serde_json::to_string(&draft) {
+        Ok(text) => text,
+        Err(error) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("草稿序列化失败：{error}"),
+            )
+        }
+    };
+    let method = draft.http.method.clone();
+    let url = draft.http.url.clone();
+    let id = uuid();
+    let now = executor::now_ms();
+    let result = db::blocking(move || {
+        db::create_saved_request(
+            &id,
+            collection_id.as_deref(),
+            &name,
+            &notes,
+            &method,
+            &url,
+            &draft_json,
+            now,
+        )
+    })
+    .await;
+    match result {
+        Ok(db::SavedRequestWriteOutcome::Written(row)) => {
+            AxumJson(json!({ "item": saved_request_json(&row) })).into_response()
+        }
+        Ok(db::SavedRequestWriteOutcome::CollectionNotFound) => workspace_bad_request(
+            "COLLECTION_NOT_FOUND",
+            "指定的接口分组不存在",
+            Some("collectionId"),
+        ),
+        Ok(db::SavedRequestWriteOutcome::EnvironmentNotFound) => {
+            saved_draft_environment_not_found()
+        }
+        Ok(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "保存接口失败"),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn saved_request_update(
+    Path(id): Path<String>,
+    AxumJson(body): AxumJson<Json>,
+) -> Response {
+    let object = match workspace_object(&body, "请求体") {
+        Ok(object) => object,
+        Err(response) => return response,
+    };
+    let version = match object.get("version").and_then(Json::as_i64) {
+        Some(version) if version >= 1 => version,
+        _ => {
+            return workspace_bad_request(
+                "VERSION_REQUIRED",
+                "更新已保存接口必须提供有效的 version",
+                Some("version"),
+            )
+        }
+    };
+    let name = match object.get("name") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return workspace_bad_request("NAME_REQUIRED", "接口名称不能为空", Some("name"));
+            }
+            if trimmed.chars().count() > 200 {
+                return workspace_bad_request(
+                    "NAME_TOO_LONG",
+                    "接口名称不能超过 200 个字符",
+                    Some("name"),
+                );
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => {
+            return workspace_bad_request("INVALID_FIELD", "接口名称必须是字符串", Some("name"))
+        }
+    };
+    let notes = match optional_string_field(object, "notes", "notes") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    // collectionId：未传 = 保持；null / 空串 = 移到未分组；字符串 = 移动。
+    let collection_update: Option<Option<String>> = match object.get("collectionId") {
+        None => None,
+        Some(Json::Null) => Some(None),
+        Some(Json::String(text)) => {
+            let trimmed = text.trim();
+            Some(if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            })
+        }
+        Some(_) => {
+            return workspace_bad_request(
+                "INVALID_FIELD",
+                "collectionId 必须是字符串或 null",
+                Some("collectionId"),
+            )
+        }
+    };
+    let draft = match object.get("draft") {
+        None | Some(Json::Null) => None,
+        Some(value) => match request_draft::normalize_draft_json(value) {
+            Ok(draft) => Some(draft),
+            Err(message) => {
+                return workspace_bad_request(
+                    "DRAFT_INVALID",
+                    format!("请求草稿无效：{message}"),
+                    Some("draft"),
+                )
+            }
+        },
+    };
+    let (draft_json, draft_method, draft_url) = match &draft {
+        Some(draft) => (
+            match serde_json::to_string(draft) {
+                Ok(text) => Some(text),
+                Err(error) => {
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("草稿序列化失败：{error}"),
+                    )
+                }
+            },
+            Some(draft.http.method.clone()),
+            Some(draft.http.url.clone()),
+        ),
+        None => (None, None, None),
+    };
+    let now = executor::now_ms();
+    let result = db::blocking(move || {
+        let update = db::SavedRequestUpdate {
+            name: name.as_deref(),
+            notes: notes.as_deref(),
+            collection_id: collection_update
+                .as_ref()
+                .map(|value| value.as_deref()),
+            draft_json: draft_json.as_deref(),
+            method: draft_method.as_deref(),
+            url: draft_url.as_deref(),
+        };
+        db::update_saved_request(&id, version, &update, now)
+    })
+    .await;
+    match result {
+        Ok(db::SavedRequestWriteOutcome::Written(row)) => {
+            AxumJson(json!({ "item": saved_request_json(&row) })).into_response()
+        }
+        Ok(db::SavedRequestWriteOutcome::NotFound) => workspace_not_found("已保存接口不存在"),
+        Ok(db::SavedRequestWriteOutcome::CollectionNotFound) => workspace_bad_request(
+            "COLLECTION_NOT_FOUND",
+            "指定的接口分组不存在",
+            Some("collectionId"),
+        ),
+        Ok(db::SavedRequestWriteOutcome::EnvironmentNotFound) => {
+            saved_draft_environment_not_found()
+        }
+        Ok(db::SavedRequestWriteOutcome::VersionConflict(current)) => {
+            let current_version = current.summary.version;
+            let current_json = saved_request_json(&current);
+            (
+                StatusCode::CONFLICT,
+                AxumJson(json!({
+                    "code": "VERSION_CONFLICT",
+                    "error": "接口已被其他操作修改，请刷新后重试",
+                    "currentVersion": current_version,
+                    "current": current_json,
+                })),
+            )
+                .into_response()
+        }
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn saved_request_delete(Path(id): Path<String>) -> Response {
+    match db::blocking(move || db::delete_saved_request(&id)).await {
+        Ok(true) => AxumJson(json!({ "ok": true })).into_response(),
+        Ok(false) => workspace_not_found("已保存接口不存在"),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 环境
+// ---------------------------------------------------------------------------
+
+fn environment_json(row: &db::RequestEnvironmentRow) -> Json {
+    json!({
+        "id": row.id.clone(),
+        "name": row.name.clone(),
+        "version": row.version,
+        "createdAt": row.created_at,
+        "updatedAt": row.updated_at,
+        "variableCount": row.variable_count,
+        "savedRequestCount": row.saved_request_count,
+    })
+}
+
+async fn request_environments_list() -> Response {
+    match db::blocking(|| db::list_request_environments()).await {
+        Ok(rows) => AxumJson(json!({
+            "environments": rows.iter().map(environment_json).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn request_environment_create(AxumJson(body): AxumJson<Json>) -> Response {
+    let object = match workspace_object(&body, "请求体") {
+        Ok(object) => object,
+        Err(response) => return response,
+    };
+    let name = match required_name(object.get("name"), "name", "环境名称") {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    let id = uuid();
+    let now = executor::now_ms();
+    match db::blocking(move || db::create_request_environment(&id, &name, now)).await {
+        Ok(db::EnvironmentWriteOutcome::Written(row)) => {
+            AxumJson(json!({ "environment": environment_json(&row) })).into_response()
+        }
+        Ok(db::EnvironmentWriteOutcome::NameTaken) => workspace_error(
+            StatusCode::CONFLICT,
+            "ENVIRONMENT_NAME_TAKEN",
+            "已存在同名环境，请换一个名称",
+        ),
+        Ok(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "创建环境失败"),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn request_environment_update(
+    Path(id): Path<String>,
+    AxumJson(body): AxumJson<Json>,
+) -> Response {
+    let object = match workspace_object(&body, "请求体") {
+        Ok(object) => object,
+        Err(response) => return response,
+    };
+    let name = match object.get("name") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return workspace_bad_request("NAME_REQUIRED", "环境名称不能为空", Some("name"));
+            }
+            if trimmed.chars().count() > 200 {
+                return workspace_bad_request(
+                    "NAME_TOO_LONG",
+                    "环境名称不能超过 200 个字符",
+                    Some("name"),
+                );
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => {
+            return workspace_bad_request("INVALID_FIELD", "环境名称必须是字符串", Some("name"))
+        }
+    };
+    let version = match object.get("version") {
+        None | Some(Json::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(version) if version >= 1 => Some(version),
+            _ => {
+                return workspace_bad_request(
+                    "INVALID_FIELD",
+                    "version 必须是正整数",
+                    Some("version"),
+                )
+            }
+        },
+    };
+    let now = executor::now_ms();
+    match db::blocking(move || db::update_request_environment(&id, name.as_deref(), version, now))
+        .await
+    {
+        Ok(db::EnvironmentWriteOutcome::Written(row)) => {
+            AxumJson(json!({ "environment": environment_json(&row) })).into_response()
+        }
+        Ok(db::EnvironmentWriteOutcome::NameTaken) => workspace_error(
+            StatusCode::CONFLICT,
+            "ENVIRONMENT_NAME_TAKEN",
+            "已存在同名环境，请换一个名称",
+        ),
+        Ok(db::EnvironmentWriteOutcome::NotFound) => workspace_not_found("环境不存在"),
+        Ok(db::EnvironmentWriteOutcome::VersionConflict(current)) => (
+            StatusCode::CONFLICT,
+            AxumJson(json!({
+                "code": "VERSION_CONFLICT",
+                "error": "环境已被其他操作修改，请刷新后重试",
+                "currentVersion": current.version,
+                "current": environment_json(&current),
+            })),
+        )
+            .into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn request_environment_delete(
+    Path(id): Path<String>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let force = is_truthy_param(&params, "force");
+    let now = executor::now_ms();
+    match db::blocking(move || db::delete_request_environment(&id, force, now)).await {
+        Ok(db::EnvironmentDeleteOutcome::Deleted { affected_requests }) => {
+            AxumJson(json!({ "ok": true, "affectedRequests": affected_requests })).into_response()
+        }
+        Ok(db::EnvironmentDeleteOutcome::NotFound) => workspace_not_found("环境不存在"),
+        Ok(db::EnvironmentDeleteOutcome::InUse { saved_requests }) => (
+            StatusCode::CONFLICT,
+            AxumJson(json!({
+                "code": "ENVIRONMENT_IN_USE",
+                "error": format!("环境仍被 {saved_requests} 个已保存接口引用，请先确认影响或使用 force 强制删除"),
+                "references": { "savedRequests": saved_requests },
+            })),
+        )
+            .into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 变量
+// ---------------------------------------------------------------------------
+
+fn variable_json(row: &db::RequestVariableRow) -> Json {
+    json!({
+        "id": row.id.clone(),
+        "scope": row.scope.clone(),
+        "environmentId": row.environment_id.clone(),
+        "name": row.name.clone(),
+        "value": row.value.clone(),
+        "type": row.value_type.clone(),
+        "sortOrder": row.sort_order,
+    })
+}
+
+fn variable_type_of(raw: &str) -> request_draft::VariableType {
+    match raw {
+        "number" => request_draft::VariableType::Number,
+        "boolean" => request_draft::VariableType::Boolean,
+        "json" => request_draft::VariableType::Json,
+        _ => request_draft::VariableType::String,
+    }
+}
+
+fn variable_entry_of_row(row: &db::RequestVariableRow) -> request_draft::VariableEntry {
+    let environment = row.scope == "environment";
+    request_draft::VariableEntry {
+        scope: if environment {
+            request_draft::VariableScope::Environment
+        } else {
+            request_draft::VariableScope::Global
+        },
+        scope_id: if environment {
+            row.environment_id.clone()
+        } else {
+            None
+        },
+        name: row.name.clone(),
+        value: row.value.clone(),
+        r#type: variable_type_of(&row.value_type),
+    }
+}
+
+async fn request_variables_get(
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let environment_id = params
+        .get("environmentId")
+        .or_else(|| params.get("environment_id"))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let result = db::blocking(move || {
+        let global = db::list_request_variables("global", None)?;
+        let environment = match environment_id.as_deref() {
+            Some(id) => db::list_request_variables("environment", Some(id))?,
+            None => Vec::new(),
+        };
+        Ok((global, environment))
+    })
+    .await;
+    match result {
+        Ok((global, environment)) => AxumJson(json!({
+            "global": global.iter().map(variable_json).collect::<Vec<_>>(),
+            "environment": environment.iter().map(variable_json).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn request_variables_put(AxumJson(body): AxumJson<Json>) -> Response {
+    let object = match workspace_object(&body, "请求体") {
+        Ok(object) => object,
+        Err(response) => return response,
+    };
+    let scope = match object.get("scope").and_then(Json::as_str) {
+        Some("global") => "global",
+        Some("environment") => "environment",
+        _ => {
+            return workspace_bad_request(
+                "INVALID_SCOPE",
+                "scope 只能是 global 或 environment",
+                Some("scope"),
+            )
+        }
+    };
+    let environment_id = match optional_id_field(object, "environmentId") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if scope == "environment" && environment_id.is_none() {
+        return workspace_bad_request(
+            "ENVIRONMENT_REQUIRED",
+            "保存环境变量必须提供 environmentId",
+            Some("environmentId"),
+        );
+    }
+    let Some(items) = object.get("variables").and_then(Json::as_array) else {
+        return workspace_bad_request(
+            "VARIABLES_REQUIRED",
+            "variables 必须是数组",
+            Some("variables"),
+        );
+    };
+    let mut inputs: Vec<db::RequestVariableInput> = Vec::with_capacity(items.len());
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(entry) = item.as_object() else {
+            return workspace_bad_request(
+                "VARIABLE_INVALID",
+                format!("variables[{index}] 必须是对象"),
+                Some(&format!("variables[{index}]")),
+            );
+        };
+        let name = entry
+            .get("name")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if name.is_empty() {
+            return workspace_bad_request(
+                "VARIABLE_NAME_REQUIRED",
+                format!("variables[{index}].name 不能为空"),
+                Some(&format!("variables[{index}].name")),
+            );
+        }
+        if name.chars().count() > 200 {
+            return workspace_bad_request(
+                "VARIABLE_NAME_TOO_LONG",
+                format!("变量名不能超过 200 个字符：{name}"),
+                Some(&format!("variables[{index}].name")),
+            );
+        }
+        if !seen.insert(name.to_string()) {
+            return workspace_bad_request(
+                "VARIABLE_NAME_DUPLICATE",
+                format!("同一作用域内变量名重复：{name}"),
+                Some(&format!("variables[{index}].name")),
+            );
+        }
+        let value = match entry.get("value") {
+            Some(Json::String(text)) => text.clone(),
+            None | Some(Json::Null) => String::new(),
+            Some(_) => {
+                return workspace_bad_request(
+                    "VARIABLE_INVALID",
+                    format!("variables[{index}].value 必须是字符串"),
+                    Some(&format!("variables[{index}].value")),
+                )
+            }
+        };
+        let value_type = match entry.get("type") {
+            None | Some(Json::Null) => "string".to_string(),
+            Some(Json::String(text))
+                if matches!(text.as_str(), "string" | "number" | "boolean" | "json") =>
+            {
+                text.clone()
+            }
+            Some(_) => {
+                return workspace_bad_request(
+                    "VARIABLE_TYPE_INVALID",
+                    format!("variables[{index}].type 只能是 string / number / boolean / json"),
+                    Some(&format!("variables[{index}].type")),
+                )
+            }
+        };
+        if let Err(message) = request_draft::variable_value_valid(name, &value, &value_type) {
+            return workspace_bad_request(
+                "VARIABLE_INVALID",
+                format!("变量 {name} 无效：{message}"),
+                Some(&format!("variables[{index}].value")),
+            );
+        }
+        let id = entry
+            .get("id")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        inputs.push(db::RequestVariableInput {
+            id,
+            name: name.to_string(),
+            value,
+            value_type,
+        });
+    }
+    let environment_for_db = if scope == "environment" {
+        environment_id.clone()
+    } else {
+        None
+    };
+    let now = executor::now_ms();
+    let result = db::blocking(move || {
+        if let Some(env_id) = environment_for_db.as_deref() {
+            if db::get_request_environment(env_id)?.is_none() {
+                return Err(db::DbError(db::ENVIRONMENT_NOT_FOUND_ERROR.to_string()));
+            }
+        }
+        db::replace_request_variables(
+            scope,
+            environment_for_db.as_deref(),
+            &inputs,
+            now,
+            &uuid,
+        )
+    })
+    .await;
+    match result {
+        Ok(rows) => AxumJson(json!({
+            "variables": rows.iter().map(variable_json).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) if error.0 == db::ENVIRONMENT_NOT_FOUND_ERROR => workspace_bad_request(
+            "ENVIRONMENT_NOT_FOUND",
+            "指定的环境不存在",
+            Some("environmentId"),
+        ),
+        Err(error) if error.0.contains("UNIQUE constraint") => workspace_bad_request(
+            "VARIABLE_NAME_DUPLICATE",
+            "同一作用域内变量名不能重复",
+            Some("variables"),
+        ),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 解析 / 预览 / 任务草稿
+// ---------------------------------------------------------------------------
+
+async fn request_parse(AxumJson(body): AxumJson<Json>) -> Response {
+    let object = match workspace_object(&body, "请求体") {
+        Ok(object) => object,
+        Err(response) => return response,
+    };
+    let curl = match object.get("curl") {
+        Some(Json::String(text)) => text.clone(),
+        _ => return workspace_bad_request("CURL_REQUIRED", "请提供 curl 字符串", Some("curl")),
+    };
+    let parsed = request_draft::parse_curl_to_draft(&curl);
+    match serde_json::to_value(&parsed) {
+        Ok(value) => AxumJson(value).into_response(),
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("解析结果序列化失败：{error}"),
+        ),
+    }
+}
+
+fn preview_issue_json(code: &str, field: &str, message: &str) -> Json {
+    json!({
+        "code": code,
+        "field": field,
+        "message": message,
+        "hint": Json::Null,
+        "rowId": Json::Null,
+    })
+}
+
+fn preview_failure_json(errors: Vec<Json>) -> Json {
+    json!({
+        "ok": false,
+        "main": Json::Null,
+        "precheck": Json::Null,
+        "notify": Json::Null,
+        "variables": [],
+        "warnings": [],
+        "errors": errors,
+        "variableSnapshot": {
+            "environmentId": Json::Null,
+            "environmentName": Json::Null,
+            "entries": [],
+            "takenAt": executor::now_ms(),
+        },
+    })
+}
+
+/// 当前变量上下文：全局 + 草稿引用的当前环境 + 草稿请求级变量（request 优先级最高）。
+async fn load_current_variable_context(
+    draft: &request_draft::RequestDraft,
+) -> Result<request_draft::VariableContext, db::DbError> {
+    let environment_id = draft
+        .http
+        .environment_id
+        .clone()
+        .filter(|id| !id.trim().is_empty());
+    let lookup = environment_id.clone();
+    let (global_rows, environment_rows, environment_name) = db::blocking(move || {
+        let global = db::list_request_variables("global", None)?;
+        let (environment, name) = match lookup.as_deref() {
+            Some(id) => (
+                db::list_request_variables("environment", Some(id))?,
+                db::get_request_environment(id)?.map(|environment| environment.name),
+            ),
+            None => (Vec::new(), None),
+        };
+        Ok((global, environment, name))
+    })
+    .await?;
+    let global = global_rows.iter().map(variable_entry_of_row).collect();
+    let environment = environment_rows.iter().map(variable_entry_of_row).collect();
+    let request = draft
+        .http
+        .variables
+        .iter()
+        .filter(|variable| variable.enabled)
+        .map(|variable| request_draft::VariableEntry {
+            scope: request_draft::VariableScope::Request,
+            scope_id: None,
+            name: variable.name.clone(),
+            value: variable.value.clone(),
+            r#type: variable.r#type.clone(),
+        })
+        .collect();
+    Ok(request_draft::VariableContext {
+        global,
+        environment,
+        request,
+        environment_id,
+        environment_name,
+        snapshot: None,
+    })
+}
+
+/// 快照回放上下文：只用 snapshot.entries 解析，不读取当前库内变量。
+fn snapshot_variable_context(
+    draft: &request_draft::RequestDraft,
+    snapshot: request_draft::VariableSnapshot,
+) -> request_draft::VariableContext {
+    let environment_id = snapshot
+        .environment_id
+        .clone()
+        .or_else(|| draft.http.environment_id.clone());
+    let environment_name = snapshot.environment_name.clone();
+    request_draft::VariableContext {
+        global: Vec::new(),
+        environment: Vec::new(),
+        request: Vec::new(),
+        environment_id,
+        environment_name,
+        snapshot: Some(snapshot),
+    }
+}
+
+async fn request_preview(AxumJson(body): AxumJson<Json>) -> Response {
+    let object = match workspace_object(&body, "请求体") {
+        Ok(object) => object,
+        Err(response) => return response,
+    };
+    let Some(draft_value) = object.get("draft") else {
+        return workspace_bad_request("DRAFT_REQUIRED", "请提供请求草稿 draft", Some("draft"));
+    };
+    if !draft_value.is_object() && draft_value.as_str().is_none() {
+        return workspace_bad_request("DRAFT_INVALID", "draft 必须是对象", Some("draft"));
+    }
+    let draft = match request_draft::normalize_draft_json(draft_value) {
+        Ok(draft) => draft,
+        Err(message) => {
+            return AxumJson(preview_failure_json(vec![preview_issue_json(
+                "DRAFT_INVALID",
+                "draft",
+                &format!("请求草稿无效：{message}"),
+            )]))
+            .into_response()
+        }
+    };
+    let mode = object
+        .get("variableMode")
+        .and_then(Json::as_str)
+        .unwrap_or("current");
+    let context = match mode {
+        "current" => match load_current_variable_context(&draft).await {
+            Ok(context) => context,
+            Err(error) => {
+                return AxumJson(preview_failure_json(vec![preview_issue_json(
+                    "VARIABLES_UNAVAILABLE",
+                    "variableMode",
+                    &format!("读取变量失败：{}", error.0),
+                )]))
+                .into_response()
+            }
+        },
+        "snapshot" => {
+            let Some(snapshot_value) = object.get("variableSnapshot") else {
+                return AxumJson(preview_failure_json(vec![preview_issue_json(
+                    "VARIABLE_SNAPSHOT_REQUIRED",
+                    "variableSnapshot",
+                    "变量快照模式必须提供 variableSnapshot",
+                )]))
+                .into_response();
+            };
+            match serde_json::from_value::<request_draft::VariableSnapshot>(snapshot_value.clone()) {
+                Ok(snapshot) => snapshot_variable_context(&draft, snapshot),
+                Err(error) => {
+                    return AxumJson(preview_failure_json(vec![preview_issue_json(
+                        "VARIABLE_SNAPSHOT_INVALID",
+                        "variableSnapshot",
+                        &format!("变量快照无效：{error}"),
+                    )]))
+                    .into_response()
+                }
+            }
+        }
+        other => {
+            return AxumJson(preview_failure_json(vec![preview_issue_json(
+                "INVALID_VARIABLE_MODE",
+                "variableMode",
+                &format!("variableMode 只能是 current 或 snapshot，收到 {other}"),
+            )]))
+            .into_response()
+        }
+    };
+    let preview = request_draft::preview_draft(&draft, &context);
+    match serde_json::to_value(&preview) {
+        Ok(value) => AxumJson(value).into_response(),
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("预览结果序列化失败：{error}"),
+        ),
+    }
+}
+
+async fn request_task_draft(Path(task_id): Path<String>) -> Response {
+    match db::blocking(move || db::get_task(&task_id)).await {
+        Ok(Some(task)) => {
+            let draft = request_draft::task_request_draft(&task);
+            let warnings = request_draft::task_draft_warnings(&task);
+            AxumJson(json!({
+                "draft": &draft,
+                "warnings": &warnings,
+                "task": {
+                    "id": &task.id,
+                    "name": &task.name,
+                    "updated_at": task.updated_at,
+                    "updatedAt": task.updated_at,
+                },
+            }))
+            .into_response()
+        }
+        Ok(None) => workspace_not_found("任务不存在"),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 调试历史：列表 / 详情 / 置顶 / 删除 / 清理
+// ---------------------------------------------------------------------------
+
+fn history_summary_json(row: &db::RequestHistorySummaryRow) -> Json {
+    json!({
+        "id": row.id.clone(),
+        "attemptId": row.attempt_id.clone(),
+        "createdAt": row.created_at,
+        "finishedAt": row.finished_at,
+        "source": row.source.clone(),
+        "taskId": row.task_id.clone(),
+        "savedRequestId": row.saved_request_id.clone(),
+        "name": row.name.clone(),
+        "method": row.method.clone(),
+        "url": row.url.clone(),
+        "status": row.status,
+        "durationMs": row.duration_ms,
+        "sent": row.sent != 0,
+        "matched": row.matched.map(|value| value != 0),
+        "skipped": row.skipped != 0,
+        "outcome": row.outcome.clone(),
+        "error": row.error.clone(),
+        "pinnedAt": row.pinned_at,
+        "truncated": row.truncated != 0,
+        "bodyBytes": row.body_bytes,
+    })
+}
+
+fn history_detail_json(row: &db::RequestHistoryDetailRow) -> Json {
+    let mut value = history_summary_json(&row.summary);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("draft".to_string(), parse_json_or_null(&row.draft_json));
+        object.insert(
+            "variableSnapshot".to_string(),
+            parse_json_or_null(&row.variable_snapshot_json),
+        );
+        object.insert("resolved".to_string(), parse_json_or_null(&row.resolved_json));
+        object.insert("summary".to_string(), parse_json_or_null(&row.summary_json));
+        object.insert("steps".to_string(), parse_json_or_null(&row.steps_json));
+        object.insert(
+            "responseBody".to_string(),
+            row.response_body.clone().map(Json::String).unwrap_or(Json::Null),
+        );
+        object.insert(
+            "responseHeaders".to_string(),
+            parse_json_text_or_null(row.response_headers_json.as_deref()),
+        );
+        object.insert(
+            "requestHeaders".to_string(),
+            parse_json_text_or_null(row.request_headers_json.as_deref()),
+        );
+        object.insert(
+            "requestBody".to_string(),
+            row.request_body.clone().map(Json::String).unwrap_or(Json::Null),
+        );
+    }
+    value
+}
+
+fn query_text(
+    params: &std::collections::HashMap<String, String>,
+    key: &str,
+) -> Option<String> {
+    params
+        .get(key)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn query_int(
+    params: &std::collections::HashMap<String, String>,
+    key: &str,
+) -> Result<Option<i64>, String> {
+    match query_text(params, key) {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| format!("{key} 必须是整数")),
+    }
+}
+
+fn parse_history_query(
+    params: &std::collections::HashMap<String, String>,
+) -> Result<db::RequestHistoryQuery, String> {
+    // 页码上限 1_000_000：防止极端值让 offset 溢出或拖垮查询（0/负数同样 400）。
+    let page = match query_int(params, "page")? {
+        None => 1,
+        Some(page) if (1..=1_000_000).contains(&page) => page,
+        Some(_) => return Err("page 必须在 1–1000000 之间".to_string()),
+    };
+    let page_size = match params.get("pageSize").or_else(|| params.get("page_size")) {
+        None => 20,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                20
+            } else {
+                trimmed
+                    .parse::<i64>()
+                    .map_err(|_| "pageSize 必须是正整数".to_string())?
+                    .clamp(1, 100)
+            }
+        }
+    };
+    let from = query_int(params, "from")?;
+    let to = query_int(params, "to")?;
+    if from.is_some_and(|value| value < 0) || to.is_some_and(|value| value < 0) {
+        return Err("from / to 不能是负数".to_string());
+    }
+    if let (Some(from), Some(to)) = (from, to) {
+        if from > to {
+            return Err("from 不能晚于 to".to_string());
+        }
+    }
+    let sort = query_text(params, "sort");
+    if let Some(sort) = sort.as_deref() {
+        if sort != "time" && sort != "pinned" {
+            return Err("sort 只能是 time 或 pinned".to_string());
+        }
+    }
+    let pinned_only = matches!(
+        query_text(params, "pinned").as_deref(),
+        Some("true") | Some("1")
+    );
+    let outcome = query_text(params, "outcome").or_else(|| query_text(params, "status"));
+    Ok(db::RequestHistoryQuery {
+        page,
+        page_size,
+        q: query_text(params, "q"),
+        method: query_text(params, "method"),
+        task_id: query_text(params, "taskId").or_else(|| query_text(params, "task_id")),
+        saved_request_id: query_text(params, "savedRequestId")
+            .or_else(|| query_text(params, "saved_request_id")),
+        source: query_text(params, "source"),
+        outcome,
+        pinned_only,
+        sort,
+        from,
+        to,
+    })
+}
+
+async fn request_history_page(
+    params: std::collections::HashMap<String, String>,
+    force_task_id: Option<String>,
+) -> Response {
+    let mut query = match parse_history_query(&params) {
+        Ok(query) => query,
+        Err(message) => return workspace_bad_request("INVALID_QUERY", message, None),
+    };
+    if let Some(task_id) = force_task_id {
+        query.task_id = Some(task_id);
+    }
+    match db::blocking(move || db::list_request_history(&query)).await {
+        Ok(page) => AxumJson(json!({
+            "items": page.items.iter().map(history_summary_json).collect::<Vec<_>>(),
+            "total": page.total,
+            "page": page.page,
+            "pageSize": page.page_size,
+            "hasMore": page.has_more,
+        }))
+        .into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn request_history_list(
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    request_history_page(params, None).await
+}
+
+async fn task_request_history(
+    Path(id): Path<String>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    request_history_page(params, Some(id)).await
+}
+
+async fn request_history_detail(Path(id): Path<String>) -> Response {
+    match db::blocking(move || db::get_request_history(&id)).await {
+        Ok(Some(row)) => AxumJson(json!({ "item": history_detail_json(&row) })).into_response(),
+        Ok(None) => workspace_not_found("调试历史不存在"),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn request_history_patch(
+    Path(id): Path<String>,
+    AxumJson(body): AxumJson<Json>,
+) -> Response {
+    let object = match workspace_object(&body, "请求体") {
+        Ok(object) => object,
+        Err(response) => return response,
+    };
+    let Some(pinned) = object.get("pinned").and_then(Json::as_bool) else {
+        return workspace_bad_request("PINNED_REQUIRED", "pinned 必须是布尔值", Some("pinned"));
+    };
+    let now = executor::now_ms();
+    match db::blocking(move || db::set_request_history_pinned(&id, pinned, now)).await {
+        Ok(Some(row)) => AxumJson(json!({ "item": history_summary_json(&row) })).into_response(),
+        Ok(None) => workspace_not_found("调试历史不存在"),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn request_history_delete(
+    Path(id): Path<String>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let confirm = is_truthy_param(&params, "confirm_pinned")
+        || is_truthy_param(&params, "confirmPinned");
+    match db::blocking(move || db::delete_request_history(&id, confirm)).await {
+        Ok(db::HistoryDeleteOutcome::Deleted) => {
+            AxumJson(json!({ "ok": true })).into_response()
+        }
+        Ok(db::HistoryDeleteOutcome::NotFound) => workspace_not_found("调试历史不存在"),
+        Ok(db::HistoryDeleteOutcome::Pending) => workspace_error(
+            StatusCode::CONFLICT,
+            "ATTEMPT_IN_PROGRESS",
+            "该调试历史仍在发送中，不能删除；请等待本次试跑结束后再操作",
+        ),
+        Ok(db::HistoryDeleteOutcome::PinnedConfirmRequired) => workspace_error(
+            StatusCode::CONFLICT,
+            "PINNED_CONFIRM_REQUIRED",
+            "该调试历史已置顶，删除前需要显式确认（confirm_pinned=true）",
+        ),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+fn cleanup_optional_timestamp(object: &JsonMap, key: &str) -> Result<Option<i64>, String> {
+    match object.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(value) => match value.as_i64() {
+            Some(timestamp) if timestamp >= 0 => Ok(Some(timestamp)),
+            _ => Err(format!("{key} 必须是毫秒时间戳")),
+        },
+    }
+}
+
+fn cleanup_optional_text(object: &JsonMap, key: &str) -> Result<Option<String>, String> {
+    match object.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::String(text)) => {
+            let trimmed = text.trim();
+            Ok(if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            })
+        }
+        Some(_) => Err(format!("{key} 必须是字符串")),
+    }
+}
+
+fn cleanup_optional_bool(object: &JsonMap, key: &str) -> Result<bool, String> {
+    match object.get(key) {
+        None | Some(Json::Null) => Ok(false),
+        Some(Json::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("{key} 必须是布尔值")),
+    }
+}
+
+/// 解析清理范围并解析成统一口径（before=None 表示不限时间）。
+/// 优先级：显式 before > all:true > keepDays（缺省 180 天）。
+fn parse_cleanup_scope(body: &Json, now: i64) -> Result<(db::RequestHistoryCleanupScope, Json), String> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| "请求体必须是 JSON 对象".to_string())?;
+    let before = cleanup_optional_timestamp(object, "before")?;
+    let keep_days = match object.get("keepDays") {
+        None | Some(Json::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(days) if (0..=36_500).contains(&days) => Some(days),
+            _ => return Err("keepDays 必须是 0–36500 的整数".to_string()),
+        },
+    };
+    let all = cleanup_optional_bool(object, "all")?;
+    let include_pinned = cleanup_optional_bool(object, "includePinned")?;
+    let source = cleanup_optional_text(object, "source")?;
+    let task_id = cleanup_optional_text(object, "taskId")?;
+    let saved_request_id = cleanup_optional_text(object, "savedRequestId")?;
+    let resolved_before = if before.is_some() {
+        before
+    } else if all {
+        None
+    } else {
+        let days = keep_days.unwrap_or(REQUEST_HISTORY_DEFAULT_KEEP_DAYS);
+        Some(now - days * DAY_MS)
+    };
+    // 回显「生效的保留天数」：未显式给 before、也不是 all 时，缺省回显 180；
+    // before / all 场景保留调用方传入的 keepDays（可为 null）。
+    let effective_keep_days = if before.is_some() || all {
+        keep_days
+    } else {
+        Some(keep_days.unwrap_or(REQUEST_HISTORY_DEFAULT_KEEP_DAYS))
+    };
+    let scope_json = json!({
+        "keepDays": effective_keep_days,
+        "before": resolved_before,
+        "all": all,
+        "source": source,
+        "taskId": task_id,
+        "savedRequestId": saved_request_id,
+        "includePinned": include_pinned,
+    });
+    Ok((
+        db::RequestHistoryCleanupScope {
+            before: resolved_before,
+            source,
+            task_id,
+            saved_request_id,
+            include_pinned,
+        },
+        scope_json,
+    ))
+}
+
+async fn request_history_cleanup_preview(AxumJson(body): AxumJson<Json>) -> Response {
+    let now = executor::now_ms();
+    let (scope, scope_json) = match parse_cleanup_scope(&body, now) {
+        Ok(value) => value,
+        Err(message) => return workspace_bad_request("INVALID_CLEANUP_SCOPE", message, None),
+    };
+    match db::blocking(move || db::preview_request_history_cleanup(&scope)).await {
+        Ok(preview) => AxumJson(json!({
+            "count": preview.count,
+            "bytes": preview.bytes,
+            "pinnedExcluded": preview.pinned_excluded,
+            "oldestCreatedAt": preview.oldest_created_at,
+            "newestCreatedAt": preview.newest_created_at,
+            "scope": scope_json,
+        }))
+        .into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+async fn request_history_cleanup(AxumJson(body): AxumJson<Json>) -> Response {
+    let now = executor::now_ms();
+    let (scope, _scope_json) = match parse_cleanup_scope(&body, now) {
+        Ok(value) => value,
+        Err(message) => return workspace_bad_request("INVALID_CLEANUP_SCOPE", message, None),
+    };
+    match db::blocking(move || db::cleanup_request_history(&scope)).await {
+        Ok(result) => AxumJson(json!({
+            "deleted": result.deleted,
+            "bytes": result.bytes,
+            "pinnedExcluded": result.pinned_excluded,
+        }))
+        .into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// /api/test/run 草稿模式：幂等 attemptId、固定 ResolvedRequest、独立历史与 debug 限额
+// ---------------------------------------------------------------------------
+
+enum TaskUpdateResult {
+    Updated(Json),
+    NotFound,
+    Conflict(Json),
+}
+
+enum DraftPlaceholderState {
+    Inserted,
+    ExistingFinished(db::RequestHistoryDetailRow),
+    ExistingPending,
+    Failed(String),
+}
+
+fn validation_failure_result(message: &str) -> TestBenchResult {
+    TestBenchResult {
+        steps: vec![TestStep {
+            key: "parse".to_string(),
+            title: "解析请求".to_string(),
+            status: "fail".to_string(),
+            detail: message.to_string(),
+            duration_ms: Some(0),
+            request: None,
+            response: None,
+        }],
+        summary: TestBenchSummary {
+            matched: false,
+            skipped: false,
+            status: None,
+            error: Some(message.to_string()),
+            total_ms: 0,
+            ..Default::default()
+        },
+    }
+}
+
+fn history_default_snapshot() -> request_draft::VariableSnapshot {
+    request_draft::VariableSnapshot {
+        environment_id: None,
+        environment_name: None,
+        entries: Vec::new(),
+        taken_at: executor::now_ms(),
+    }
+}
+
+fn duplicate_history_response(detail: &db::RequestHistoryDetailRow) -> Response {
+    let default_steps = json!([]);
+    let default_summary =
+        serde_json::to_value(TestBenchSummary::default()).unwrap_or_else(|_| json!({}));
+    let steps = parse_json_or_default(&detail.steps_json, default_steps);
+    let steps = if steps.is_array() { steps } else { json!([]) };
+    let summary = parse_json_or_default(&detail.summary_json, default_summary.clone());
+    let summary = if summary.is_object() {
+        summary
+    } else {
+        default_summary
+    };
+    AxumJson(json!({
+        "result": { "steps": steps, "summary": summary },
+        "test_run_id": Json::Null,
+        "history_id": detail.summary.id.clone(),
+        "history_saved": true,
+        "duplicate": true,
+        "sent": detail.summary.sent != 0,
+    }))
+    .into_response()
+}
+
+/// 已存在的 attempt 记录不能被当作「可重复返回的已完成结果」时（中断/结果缺失）：
+/// 返回 409 `ATTEMPT_INTERRUPTED`，明确要求用新的 attemptId；绝不自动重发。
+fn unresolved_attempt_response(detail: &db::RequestHistoryDetailRow, error: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        AxumJson(json!({
+            "code": "ATTEMPT_INTERRUPTED",
+            "error": error,
+            "history_id": detail.summary.id.clone(),
+            "attemptId": detail.summary.attempt_id.clone(),
+            "outcome": detail.summary.outcome.clone(),
+            "sent": detail.summary.sent != 0,
+        })),
+    )
+        .into_response()
+}
+
+async fn test_bench_run_draft(body: Json) -> Response {
+    let Some(object) = body.as_object() else {
+        return bad_request("请求体必须是 JSON 对象");
+    };
+    let attempt_id = match object
+        .get("attemptId")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => value.to_string(),
+        None => {
+            return workspace_bad_request(
+                "INVALID_ATTEMPT_ID",
+                "草稿试跑必须提供非空的 attemptId",
+                Some("attemptId"),
+            )
+        }
+    };
+    let source = object
+        .get("source")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|value| WORKSPACE_SOURCES.contains(value))
+        .unwrap_or("debug")
+        .to_string();
+    let name = object
+        .get("name")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let task_id = object
+        .get("taskId")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let saved_request_id = object
+        .get("savedRequestId")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let send_notify = object
+        .get("sendNotify")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+
+    let raw_draft = object.get("draft").cloned().unwrap_or(Json::Null);
+    let normalized = request_draft::normalize_draft_json(&raw_draft).ok();
+    let raw_draft_json = serde_json::to_string(&raw_draft).unwrap_or_else(|_| "null".to_string());
+    let initial_draft_json = match &normalized {
+        Some(draft) => serde_json::to_string(draft).unwrap_or_else(|_| raw_draft_json.clone()),
+        None => raw_draft_json.clone(),
+    };
+    let initial_method = normalized
+        .as_ref()
+        .map(|draft| draft.http.method.clone())
+        .unwrap_or_default();
+    let initial_url = normalized
+        .as_ref()
+        .map(|draft| draft.http.url.clone())
+        .unwrap_or_default();
+    let pending_id = uuid();
+    let now = executor::now_ms();
+
+    // 1) 先按 attemptId 幂等占位：并发/重放同一 ID 不会重复发送。
+    let pending = db::RequestHistoryPending {
+        id: pending_id.clone(),
+        attempt_id: attempt_id.clone(),
+        created_at: now,
+        source: source.clone(),
+        task_id: task_id.clone(),
+        saved_request_id: saved_request_id.clone(),
+        name: name.clone(),
+        method: initial_method.clone(),
+        url: initial_url.clone(),
+        draft_json: initial_draft_json.clone(),
+        variable_snapshot_json: "{}".to_string(),
+    };
+    let lookup_attempt = attempt_id.clone();
+    let state = match db::blocking(move || -> Result<DraftPlaceholderState, db::DbError> {
+        match db::insert_request_history_pending(&pending)? {
+            db::RequestHistoryInsertOutcome::Inserted => Ok(DraftPlaceholderState::Inserted),
+            db::RequestHistoryInsertOutcome::Existing => {
+                match db::get_request_history_by_attempt(&lookup_attempt)? {
+                    Some(detail) if detail.summary.finished_at.is_some() => {
+                        Ok(DraftPlaceholderState::ExistingFinished(detail))
+                    }
+                    Some(_) => Ok(DraftPlaceholderState::ExistingPending),
+                    None => Ok(DraftPlaceholderState::Failed(
+                        "调试历史占位冲突且未找到已有记录".to_string(),
+                    )),
+                }
+            }
+        }
+    })
+    .await
+    {
+        Ok(state) => state,
+        Err(error) => DraftPlaceholderState::Failed(error.0),
+    };
+    let mut history_present = true;
+    let mut history_error: Option<String> = None;
+    match state {
+        DraftPlaceholderState::ExistingFinished(detail) => {
+            let summary = parse_json_or_default(&detail.summary_json, Json::Null);
+            let interrupted = detail.summary.outcome == "interrupted";
+            let summary_missing = !summary.is_object()
+                || summary
+                    .as_object()
+                    .map(|object| object.is_empty())
+                    .unwrap_or(true);
+            if interrupted || summary_missing {
+                let message = if interrupted {
+                    "该 attemptId 上次执行被中断，结果未知；不会自动补发，请使用新的 attemptId 重试"
+                } else {
+                    "该 attemptId 的历史结果缺失，无法复用；不会自动补发，请使用新的 attemptId 重试"
+                };
+                return unresolved_attempt_response(&detail, message);
+            }
+            return duplicate_history_response(&detail);
+        }
+        DraftPlaceholderState::ExistingPending => {
+            return workspace_error(
+                StatusCode::CONFLICT,
+                "ATTEMPT_IN_PROGRESS",
+                "该 attemptId 正在发送中，请勿重复提交",
+            )
+        }
+        DraftPlaceholderState::Inserted => {}
+        DraftPlaceholderState::Failed(message) => {
+            tracing::error!("调试历史占位失败（仍继续本次发送，不会自动重试）: {message}");
+            history_present = false;
+            history_error = Some(format!("保存调试历史失败：{message}"));
+        }
+    }
+
+    // 2) 解析/校验草稿并加载变量上下文；任何校验失败都形成失败结果并留档（sent=false）。
+    let result: Option<TestBenchResult>;
+    let mut variable_snapshot = history_default_snapshot();
+    let mut resolved_json = json!({
+        "main": Json::Null,
+        "precheck": Json::Null,
+        "notify": Json::Null,
+        "warnings": [],
+        "errors": [],
+        "variables": [],
+    });
+    let mut main_method = initial_method.clone();
+    let mut main_url = initial_url.clone();
+    let mut sent = false;
+
+    match normalized.as_ref() {
+        None => {
+            let message = match request_draft::normalize_draft_json(&raw_draft) {
+                Err(message) => message,
+                Ok(_) => "请求草稿无效".to_string(),
+            };
+            result = Some(validation_failure_result(&format!("请求草稿无效：{message}")));
+        }
+        Some(draft) => {
+            let mode = object
+                .get("variableMode")
+                .and_then(Json::as_str)
+                .unwrap_or("current");
+            let context: Result<request_draft::VariableContext, String> = match mode {
+                "current" => load_current_variable_context(draft)
+                    .await
+                    .map_err(|error| format!("读取变量失败：{}", error.0)),
+                "snapshot" => match object.get("variableSnapshot") {
+                    Some(value) => {
+                        serde_json::from_value::<request_draft::VariableSnapshot>(value.clone())
+                            .map(|snapshot| snapshot_variable_context(draft, snapshot))
+                            .map_err(|error| format!("变量快照无效：{error}"))
+                    }
+                    None => Err("变量快照模式必须提供 variableSnapshot".to_string()),
+                },
+                other => Err(format!(
+                    "variableMode 只能是 current 或 snapshot，收到 {other}"
+                )),
+            };
+            match context {
+                Err(message) => {
+                    result = Some(validation_failure_result(&message));
+                }
+                Ok(context) => {
+                    let preview = request_draft::preview_draft(draft, &context);
+                    variable_snapshot = preview.variable_snapshot.clone();
+                    resolved_json = json!({
+                        "main": &preview.main,
+                        "precheck": &preview.precheck,
+                        "notify": &preview.notify,
+                        "warnings": &preview.warnings,
+                        "errors": &preview.errors,
+                        "variables": &preview.variables,
+                    });
+                    if let Some(main) = preview.main.as_ref() {
+                        main_method = main.method.clone();
+                        main_url = main.url.clone();
+                    }
+                    if !preview.ok || preview.main.is_none() {
+                        let message = if preview.errors.is_empty() {
+                            "请求草稿校验失败".to_string()
+                        } else {
+                            preview
+                                .errors
+                                .iter()
+                                .map(|issue| {
+                                    if issue.field.trim().is_empty() {
+                                        issue.message.clone()
+                                    } else {
+                                        format!("{}：{}", issue.field, issue.message)
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join("；")
+                        };
+                        result = Some(validation_failure_result(&message));
+                    } else {
+                        let main = preview.main.as_ref().expect("preview.ok 且 main 存在");
+                        let main_spec = request_draft::resolved_to_spec(main);
+                        let precheck_spec = if draft.precheck_enabled {
+                            preview.precheck.as_ref().map(request_draft::resolved_to_spec)
+                        } else {
+                            None
+                        };
+                        let notify_spec = if draft.notify_enabled {
+                            preview.notify.as_ref().map(request_draft::resolved_to_spec)
+                        } else {
+                            None
+                        };
+                        let conditions = &draft.conditions;
+                        // 普通调试默认不执行条件：precheckEnabled=false 时连条件字段都不传，
+                        // 避免未启用的条件（如示例/旧周几值）影响本次试跑。
+                        let conditions_active = draft.precheck_enabled;
+                        let bench_input = json!({
+                            "precheck_enabled": conditions_active,
+                            "precheck_weekdays": if conditions_active { conditions.weekdays.clone() } else { Vec::<i64>::new() },
+                            "precheck_time_start": if conditions_active { conditions.time_start.clone() } else { String::new() },
+                            "precheck_time_end": if conditions_active { conditions.time_end.clone() } else { String::new() },
+                            "precheck_require_ac": conditions_active && conditions.require_ac,
+                            "precheck_require_network": conditions_active && conditions.require_network,
+                            "precheck_ip_pattern": if conditions_active { conditions.ip_pattern.clone() } else { String::new() },
+                            "precheck_day_type": if conditions_active { conditions.day_type.clone() } else { String::new() },
+                            "precheck_expect_status": if conditions_active { conditions.expect_status.clone() } else { String::new() },
+                            "precheck_expr": if conditions_active { conditions.expr.clone() } else { String::new() },
+                            "expect_status": draft.expect_status.clone(),
+                            "expect_body": draft.expect_body.clone(),
+                            "expect_expr": draft.expect_expr.clone(),
+                            "notify_enabled": draft.notify_enabled,
+                            "send_notify": draft.notify_enabled && send_notify,
+                        });
+                        let debug_limit = get_active_config().debug_body_limit_bytes;
+                        let resolved = ResolvedBenchRequests {
+                            main: main_spec,
+                            precheck: precheck_spec,
+                            notify: notify_spec,
+                        };
+                        let attempt_result =
+                            run_test_bench_resolved(&bench_input, &resolved, debug_limit).await;
+                        sent = attempt_result
+                            .steps
+                            .iter()
+                            .any(|step| step.key == "main" && step.response.is_some());
+                        result = Some(attempt_result);
+                    }
+                }
+            }
+        }
+    }
+    let result = result.unwrap_or_else(|| validation_failure_result("请求草稿校验失败"));
+
+    // 3) 整理本次结果并写入同一条历史（失败也不回滚已发请求、不自动重发）。
+    let main_step = result.steps.iter().find(|step| step.key == "main");
+    let main_response = main_step.and_then(|step| step.response.as_ref());
+    let status = main_response.and_then(|response| response.status);
+    let response_body = main_response.map(|response| response.body.clone());
+    let truncated = main_response.map(|response| response.truncated).unwrap_or(false);
+    let response_headers_json = main_response
+        .and_then(|response| response.headers.as_ref())
+        .and_then(|headers| serde_json::to_string(headers).ok());
+    let request_headers_json = main_step
+        .and_then(|step| step.request.as_ref())
+        .and_then(|request| serde_json::to_string(&request.headers).ok());
+    let request_body = main_step
+        .and_then(|step| step.request.as_ref())
+        .and_then(|request| request.body.clone());
+    let body_bytes = response_body
+        .as_ref()
+        .map(|body| body.len() as i64)
+        .unwrap_or(0);
+    let outcome = if result.summary.skipped {
+        "skipped"
+    } else if result.summary.matched {
+        "success"
+    } else if result.summary.error.is_none() && result.summary.status.is_some() {
+        "condition_miss"
+    } else {
+        "failed"
+    };
+    let summary_json = serde_json::to_string(&result.summary).unwrap_or_else(|_| "{}".to_string());
+    let steps_json = serde_json::to_string(&result.steps).unwrap_or_else(|_| "[]".to_string());
+    let steps_bytes = steps_json.len() as i64;
+    let draft_json = match normalized.as_ref() {
+        Some(draft) => serde_json::to_string(draft).unwrap_or_else(|_| initial_draft_json.clone()),
+        None => initial_draft_json.clone(),
+    };
+    let variable_snapshot_json =
+        serde_json::to_string(&variable_snapshot).unwrap_or_else(|_| "{}".to_string());
+    let resolved_text = serde_json::to_string(&resolved_json).unwrap_or_else(|_| "{}".to_string());
+    let finish = db::RequestHistoryFinish {
+        finished_at: executor::now_ms(),
+        method: main_method,
+        url: main_url,
+        status,
+        duration_ms: Some(result.summary.total_ms),
+        sent,
+        matched: Some(result.summary.matched),
+        skipped: result.summary.skipped,
+        outcome: outcome.to_string(),
+        error: result.summary.error.clone(),
+        draft_json,
+        variable_snapshot_json,
+        resolved_json: resolved_text,
+        summary_json,
+        steps_json,
+        response_body,
+        response_headers_json,
+        request_headers_json,
+        request_body,
+        truncated,
+        body_bytes,
+        steps_bytes,
+    };
+
+    let mut history_saved = false;
+    if history_present {
+        let finish_id = pending_id.clone();
+        match db::blocking(move || db::finish_request_history(&finish_id, &finish)).await {
+            Ok(true) => history_saved = true,
+            Ok(false) => {
+                history_error = Some("调试历史记录不存在或已被清理，结果未保存".to_string());
+            }
+            Err(error) => {
+                tracing::error!("保存调试历史失败（不自动重发请求）: {error}");
+                history_error = Some(format!("保存调试历史失败：{}", error.0));
+            }
+        }
+    }
+    let history_id = if history_present {
+        pending_id.clone()
+    } else {
+        String::new()
+    };
+    AxumJson(json!({
+        "result": result,
+        "test_run_id": Json::Null,
+        "history_id": history_id,
+        "history_saved": history_saved,
+        "history_error": history_error,
+        "sent": sent,
+    }))
+    .into_response()
 }
 
 #[cfg(test)]
@@ -5954,5 +8011,2378 @@ pub(crate) mod tests {
                 .is_some(),
             "5xx 必须让界面知道后台出问题了"
         );
+    }
+
+    // ---------------- 接口调试工作区 API（2026-12-21） ----------------
+
+    struct WorkspaceFixture {
+        address: std::net::SocketAddr,
+        server: tokio::task::JoinHandle<()>,
+        dir: std::path::PathBuf,
+        previous_config: jitter_core::config::AppConfig,
+        previous_port: u16,
+        client: reqwest::Client,
+    }
+
+    impl WorkspaceFixture {
+        fn url(&self, path: &str) -> String {
+            format!("http://{}{}", self.address, path)
+        }
+
+        async fn send(&self, request: reqwest::RequestBuilder) -> (StatusCode, Json) {
+            let response = request.send().await.expect("HTTP request");
+            let status =
+                StatusCode::from_u16(response.status().as_u16()).expect("valid status code");
+            let text = response.text().await.expect("response text");
+            let value = serde_json::from_str::<Json>(&text)
+                .unwrap_or_else(|_| json!({ "raw": text }));
+            (status, value)
+        }
+
+        async fn get(&self, path: &str) -> (StatusCode, Json) {
+            self.send(self.client.get(self.url(path))).await
+        }
+
+        async fn post(&self, path: &str, body: Json) -> (StatusCode, Json) {
+            self.send(self.client.post(self.url(path)).json(&body)).await
+        }
+
+        async fn put(&self, path: &str, body: Json) -> (StatusCode, Json) {
+            self.send(self.client.put(self.url(path)).json(&body)).await
+        }
+
+        async fn patch(&self, path: &str, body: Json) -> (StatusCode, Json) {
+            self.send(self.client.patch(self.url(path)).json(&body)).await
+        }
+
+        async fn delete(&self, path: &str) -> (StatusCode, Json) {
+            self.send(self.client.delete(self.url(path))).await
+        }
+
+        async fn finish(self) {
+            scheduler::stop().await;
+            self.server.abort();
+            jitter_core::db::close_db();
+            jitter_core::auth::invalidate_mode_cache();
+            jitter_core::config::set_active_config(self.previous_config);
+            ACTUAL_PORT.store(self.previous_port, Ordering::Relaxed);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// 每个 API 测试独立的临时库 + 本机路由；必须已持有 TEST_CONFIG_LOCK。
+    async fn workspace_fixture(
+        configure: impl FnOnce(&mut jitter_core::config::AppConfig),
+    ) -> WorkspaceFixture {
+        scheduler::stop().await;
+        let previous_config = get_active_config();
+        let previous_port = ACTUAL_PORT.load(Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("jitter-workspace-api-{}", uuid()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db_path = dir.join("app.db");
+        let mut config = jitter_core::config::AppConfig::default();
+        config.host = "127.0.0.1".to_string();
+        config.db_path = db_path.to_string_lossy().to_string();
+        config.auto_increment_port = false;
+        config.bind_session_to_ip = false;
+        configure(&mut config);
+        jitter_core::config::set_active_config(config);
+        db::init_db(Some(&db_path.to_string_lossy())).expect("init db");
+        jitter_core::auth::invalidate_mode_cache();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        ACTUAL_PORT.store(address.port(), Ordering::Relaxed);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router()).await;
+        });
+        WorkspaceFixture {
+            address,
+            server,
+            dir,
+            previous_config,
+            previous_port,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct ApiEcho {
+        base: String,
+        hits: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    impl ApiEcho {
+        fn hit_count(&self) -> usize {
+            self.hits.lock().expect("hits").len()
+        }
+
+        fn last(&self) -> Option<(String, String)> {
+            self.hits.lock().expect("hits").last().cloned()
+        }
+    }
+
+    /// 只监听 127.0.0.1 的最小回显服务：记录原始请求头文本与正文。
+    async fn spawn_api_echo(status: u16, body: String, delay_ms: u64) -> ApiEcho {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let hits: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let served = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = served.clone();
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buffer: Vec<u8> = Vec::new();
+                    let mut temp = [0u8; 4096];
+                    let mut header_end: Option<usize> = None;
+                    loop {
+                        let n = match socket.read(&mut temp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buffer.extend_from_slice(&temp[..n]);
+                        if header_end.is_none() {
+                            header_end = buffer
+                                .windows(4)
+                                .position(|window| window == b"\r\n\r\n")
+                                .map(|index| index + 4);
+                        }
+                        if let Some(end) = header_end {
+                            let head = String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
+                            let length = head
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if buffer.len() >= end + length {
+                                break;
+                            }
+                        }
+                        if buffer.len() > 1_000_000 {
+                            break;
+                        }
+                    }
+                    if buffer.is_empty() {
+                        return;
+                    }
+                    let text = String::from_utf8_lossy(&buffer).to_string();
+                    let (head, request_body) = match text.split_once("\r\n\r\n") {
+                        Some((head, body)) => (head.to_string(), body.to_string()),
+                        None => (text.clone(), String::new()),
+                    };
+                    hits.lock().expect("hits").push((head, request_body));
+                    if delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    }
+                    let reason = match status {
+                        200 => "OK",
+                        404 => "Not Found",
+                        500 => "Internal Server Error",
+                        _ => "Status",
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        ApiEcho {
+            base: format!("http://127.0.0.1:{port}"),
+            hits,
+        }
+    }
+
+    fn workspace_draft(
+        url: &str,
+        method: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+        environment_id: Option<&str>,
+    ) -> Json {
+        let rows: Vec<Json> = headers
+            .iter()
+            .enumerate()
+            .map(|(index, (name, value))| {
+                json!({
+                    "id": format!("h{index}"),
+                    "name": name,
+                    "value": value,
+                    "enabled": true,
+                })
+            })
+            .collect();
+        let body_draft = if body.is_empty() {
+            json!({ "kind": "none" })
+        } else {
+            json!({ "kind": "raw", "text": body })
+        };
+        json!({
+            "schemaVersion": 1,
+            "http": {
+                "schemaVersion": 1,
+                "source": "manual",
+                "method": method,
+                "url": url,
+                "headers": rows,
+                "body": body_draft,
+                "environmentId": environment_id,
+            },
+            "precheckEnabled": false,
+            "notifyEnabled": false,
+        })
+    }
+
+    fn seed_workspace_history(
+        id: &str,
+        created_at: i64,
+        outcome: &str,
+        pinned: bool,
+        source: &str,
+        task_id: Option<&str>,
+    ) {
+        jitter_core::db::insert_request_history_pending(&jitter_core::db::RequestHistoryPending {
+            id: id.to_string(),
+            attempt_id: format!("seed-attempt-{id}"),
+            created_at,
+            source: source.to_string(),
+            task_id: task_id.map(str::to_string),
+            saved_request_id: None,
+            name: format!("seed-{id}"),
+            method: "GET".to_string(),
+            url: format!("http://127.0.0.1:1/seed/{id}"),
+            draft_json: "{}".to_string(),
+            variable_snapshot_json: "{}".to_string(),
+        })
+        .expect("seed pending history");
+        jitter_core::db::finish_request_history(
+            id,
+            &jitter_core::db::RequestHistoryFinish {
+                finished_at: created_at + 1,
+                method: "GET".to_string(),
+                url: format!("http://127.0.0.1:1/seed/{id}"),
+                status: Some(200),
+                duration_ms: Some(4),
+                sent: true,
+                matched: Some(outcome == "success"),
+                skipped: outcome == "skipped",
+                outcome: outcome.to_string(),
+                error: None,
+                draft_json: "{}".to_string(),
+                variable_snapshot_json: "{}".to_string(),
+                resolved_json: "{}".to_string(),
+                summary_json: "{\"matched\":true}".to_string(),
+                steps_json: "[]".to_string(),
+                response_body: Some(format!("body-{id}")),
+                response_headers_json: Some("{}".to_string()),
+                request_headers_json: Some("{}".to_string()),
+                request_body: None,
+                truncated: false,
+                body_bytes: 5,
+                steps_bytes: 2,
+            },
+        )
+        .expect("seed finished history");
+        if pinned {
+            jitter_core::db::set_request_history_pinned(id, true, created_at + 2)
+                .expect("pin seed history");
+        }
+    }
+
+    fn test_input_body(name: &str, curl: &str) -> Json {
+        json!({
+            "name": name,
+            "curl": curl,
+            "schedule_kind": "interval",
+            "interval_seconds": 3600,
+        })
+    }
+
+    #[tokio::test]
+    async fn workspace_parse_preview_and_task_draft_api() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let fixture = workspace_fixture(|_| {}).await;
+
+        // --- 解析：合法 cURL；非法输入仍 200 + errors；缺 curl 400。 ---
+        let (status, parsed) = fixture
+            .post(
+                "/api/requests/parse",
+                json!({ "curl": "curl 'http://127.0.0.1:1/users?tag=a&tag=b' -H 'X-Test: 1'" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(parsed["draft"]["http"]["method"], "GET");
+        assert_eq!(parsed["draft"]["http"]["url"], "http://127.0.0.1:1/users");
+        assert_eq!(parsed["draft"]["http"]["query"].as_array().expect("query").len(), 2);
+        assert!(parsed["params"].is_array());
+        assert!(parsed["warnings"].is_array());
+        assert!(parsed["errors"].as_array().expect("errors").is_empty());
+
+        let (status, parsed) = fixture
+            .post("/api/requests/parse", json!({ "curl": "curl 'http://127.0.0.1:1/unclosed" }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "解析错误也必须 HTTP 200 保留原文");
+        assert!(!parsed["errors"].as_array().expect("errors").is_empty());
+        assert!(parsed["draft"].is_object(), "失败时仍返回可用草稿");
+
+        let (status, _) = fixture.post("/api/requests/parse", json!({})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // --- 环境 + 变量：三级变量与快照回放；预览不写库、不发网络。 ---
+        let (status, created) = fixture
+            .post("/api/request-environments", json!({ "name": "测试环境" }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let env_id = created["environment"]["id"].as_str().expect("env id").to_string();
+        let (status, _) = fixture
+            .put(
+                "/api/request-variables",
+                json!({ "scope": "global", "variables": [
+                    { "name": "baseUrl", "value": "http://127.0.0.1:1", "type": "string" }
+                ] }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = fixture
+            .put(
+                "/api/request-variables",
+                json!({ "scope": "environment", "environmentId": env_id, "variables": [
+                    { "name": "token", "value": "env-token", "type": "string" },
+                    { "name": "userId", "value": "42", "type": "number" }
+                ] }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let draft = workspace_draft(
+            "{{baseUrl}}/users/{{userId}}",
+            "GET",
+            &[("Authorization", "Bearer {{token}}"), ("X-Request", "req-override")],
+            "",
+            Some(&env_id),
+        );
+        let (status, preview) = fixture
+            .post("/api/requests/preview", json!({ "draft": draft }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["ok"], true, "{preview}");
+        assert_eq!(preview["main"]["url"], "http://127.0.0.1:1/users/42");
+        let headers = preview["main"]["headers"].as_array().expect("headers");
+        assert!(
+            headers
+                .iter()
+                .any(|row| row["name"] == "Authorization" && row["value"] == "Bearer env-token"),
+            "环境变量应展开进请求头：{headers:?}"
+        );
+        let variables = preview["variables"].as_array().expect("variables");
+        assert_eq!(variables.len(), 3, "实际参与解析的变量：baseUrl/token/userId");
+        assert!(variables
+            .iter()
+            .any(|entry| entry["scope"] == "global" && entry["name"] == "baseUrl"));
+        assert!(variables
+            .iter()
+            .any(|entry| entry["scope"] == "environment" && entry["name"] == "token"));
+        let snapshot = preview["variableSnapshot"].clone();
+        assert_eq!(snapshot["environmentId"], env_id.as_str());
+        assert_eq!(snapshot["entries"].as_array().expect("snapshot entries").len(), 3);
+
+        // 快照模式：按当时值回放（token 改成旧值），不读当前库。
+        let mut old_snapshot = snapshot.clone();
+        for entry in old_snapshot["entries"].as_array_mut().expect("entries") {
+            if entry["name"] == "token" {
+                entry["value"] = json!("old-token");
+            }
+        }
+        let (status, replayed) = fixture
+            .post(
+                "/api/requests/preview",
+                json!({ "draft": draft, "variableMode": "snapshot", "variableSnapshot": old_snapshot }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{replayed}");
+        assert_eq!(replayed["ok"], true);
+        let headers = replayed["main"]["headers"].as_array().expect("headers");
+        assert!(
+            headers.iter().any(|row| row["value"] == "Bearer old-token"),
+            "快照模式必须用当时值：{headers:?}"
+        );
+        // 当前库里的值没有被快照回放改写。
+        let (_, current) = fixture
+            .get(&format!("/api/request-variables?environmentId={env_id}"))
+            .await;
+        assert!(current["environment"]
+            .as_array()
+            .expect("env vars")
+            .iter()
+            .any(|row| row["name"] == "token" && row["value"] == "env-token"));
+
+        // 缺失变量：HTTP 200，ok=false，errors 有字段定位。
+        let broken = workspace_draft("{{baseUrl}}/users/{{missing}}", "GET", &[], "", Some(&env_id));
+        let (status, broken_preview) = fixture
+            .post("/api/requests/preview", json!({ "draft": broken }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{broken_preview}");
+        assert_eq!(broken_preview["ok"], false);
+        assert!(!broken_preview["errors"].as_array().expect("errors").is_empty());
+
+        // 非法草稿对象：HTTP 200 + errors（不是 500）。
+        let (status, bad_preview) = fixture
+            .post("/api/requests/preview", json!({ "draft": { "http": 123 } }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{bad_preview}");
+        assert_eq!(bad_preview["ok"], false);
+
+        // --- 任务草稿：旧任务 → 草稿；不存在 404。 ---
+        let (status, created) = fixture
+            .post(
+                "/api/tasks",
+                test_input_body("旧任务", "curl 'http://127.0.0.1:1/legacy' -H 'X-Old: 1'"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let task_id = created["task"]["id"].as_str().expect("task id").to_string();
+        let (status, task_draft) = fixture
+            .get(&format!("/api/requests/task-draft/{task_id}"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{task_draft}");
+        assert_eq!(task_draft["draft"]["http"]["url"], "http://127.0.0.1:1/legacy");
+        assert_eq!(task_draft["draft"]["http"]["method"], "GET");
+        assert_eq!(task_draft["task"]["id"], task_id.as_str());
+        assert_eq!(task_draft["task"]["name"], "旧任务");
+        assert_eq!(
+            task_draft["task"]["updatedAt"], task_draft["task"]["updated_at"],
+            "同时提供 updated_at（契约）与 updatedAt 别名"
+        );
+        assert!(task_draft["warnings"].is_array());
+        let (status, _) = fixture.get("/api/requests/task-draft/no-such-task").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_draft_run_history_idempotency_validation_and_isolation_api() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let fixture = workspace_fixture(|config| {
+            config.debug_body_limit_bytes = 64;
+            config.log_body_limit_bytes = 100_000;
+            config.request_timeout_ms = 5000;
+        })
+        .await;
+        let echo = spawn_api_echo(200, "E".repeat(1000), 0).await;
+
+        // 一个真实任务：草稿试跑带 taskId 只写新历史，不写旧 test_runs / logs。
+        let (status, created) = fixture
+            .post(
+                "/api/tasks",
+                test_input_body("回显任务", "curl http://127.0.0.1:1/placeholder"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let task_id = created["task"]["id"].as_str().expect("task id").to_string();
+
+        // --- 正常草稿试跑：使用 ResolvedRequest，debugBodyLimitBytes=64 截断，写独立历史。 ---
+        let target = format!("{}/echo?x=1", echo.base);
+        let draft = workspace_draft(
+            &target,
+            "POST",
+            &[("X-Test", "1"), ("Content-Type", "application/json")],
+            "{\"hello\":\"world\"}",
+            None,
+        );
+        let (status, run) = fixture
+            .post(
+                "/api/test/run",
+                json!({
+                    "mode": "draft",
+                    "draft": draft,
+                    "attemptId": "att-1",
+                    "source": "debug",
+                    "name": "回显测试",
+                    "taskId": task_id,
+                    "savedRequestId": "saved-x",
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{run}");
+        assert_eq!(run["history_saved"], true, "{run}");
+        assert_eq!(run["sent"], true, "{run}");
+        assert!(run["test_run_id"].is_null(), "草稿模式不写旧 test_runs：{run}");
+        assert!(run.get("duplicate").is_none(), "首次执行不是重复：{run}");
+        let history_id = run["history_id"].as_str().expect("history id").to_string();
+        assert!(!history_id.is_empty());
+        assert_eq!(run["result"]["summary"]["status"], 200, "{run}");
+        assert_eq!(run["result"]["summary"]["matched"], true, "{run}");
+        let main_step = run["result"]["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .find(|step| step["key"] == "main")
+            .expect("main step")
+            .clone();
+        let main_response = &main_step["response"];
+        assert_eq!(main_response["truncated"], true, "草稿模式必须截断：{main_response}");
+        assert_eq!(
+            main_response["body"].as_str().expect("body").len(),
+            64,
+            "截断上限取 debugBodyLimitBytes（不是 logBodyLimitBytes=100000）"
+        );
+        assert_eq!(echo.hit_count(), 1, "主请求只发送一次");
+        let (head, request_body) = echo.last().expect("received request");
+        assert!(head.starts_with("POST /echo?x=1 HTTP/1.1"), "{head}");
+        assert!(head.to_ascii_lowercase().contains("x-test: 1"), "{head}");
+        assert_eq!(request_body, "{\"hello\":\"world\"}");
+
+        // 列表只返回摘要（不加载正文/快照/步骤），并带全部分页字段。
+        let (status, list) = fixture.get("/api/request-history").await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["total"], 1);
+        assert_eq!(list["page"], 1);
+        assert_eq!(list["pageSize"], 20);
+        assert_eq!(list["hasMore"], false);
+        let summary = &list["items"][0];
+        assert_eq!(summary["id"], history_id.as_str());
+        assert_eq!(summary["attemptId"], "att-1");
+        assert_eq!(summary["source"], "debug");
+        assert_eq!(summary["taskId"], task_id.as_str());
+        assert_eq!(summary["savedRequestId"], "saved-x");
+        assert_eq!(summary["name"], "回显测试");
+        assert_eq!(summary["method"], "POST");
+        assert_eq!(summary["url"], target.as_str());
+        assert_eq!(summary["status"], 200);
+        assert_eq!(summary["sent"], true);
+        assert_eq!(summary["matched"], true);
+        assert_eq!(summary["skipped"], false);
+        assert_eq!(summary["outcome"], "success");
+        assert_eq!(summary["truncated"], true);
+        assert_eq!(summary["bodyBytes"], 64);
+        assert!(summary["pinnedAt"].is_null());
+        assert!(summary["durationMs"].is_number());
+        assert!(summary["finishedAt"].is_number());
+        for excluded in [
+            "draft", "variableSnapshot", "resolved", "summary", "steps", "responseBody",
+            "responseHeaders", "requestHeaders", "requestBody",
+        ] {
+            assert!(summary.get(excluded).is_none(), "列表摘要不得包含正文/快照字段 {excluded}");
+        }
+
+        // 详情才读取完整正文、草稿、步骤与请求头。
+        let (status, detail) = fixture.get(&format!("/api/request-history/{history_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let item = &detail["item"];
+        assert_eq!(item["id"], history_id.as_str());
+        assert_eq!(item["responseBody"].as_str().expect("responseBody").len(), 64);
+        assert_eq!(item["draft"]["http"]["url"], target.as_str());
+        assert_eq!(item["draft"]["http"]["method"], "POST");
+        assert_eq!(item["requestBody"], "{\"hello\":\"world\"}");
+        assert_eq!(item["requestHeaders"]["X-Test"], "1");
+        assert!(item["responseHeaders"].is_object(), "{item}");
+        assert!(item["steps"].is_array());
+        assert_eq!(item["summary"]["matched"], true);
+        assert_eq!(item["resolved"]["main"]["url"], target.as_str());
+        assert!(item["resolved"]["main"]["actualCurl"].as_str().is_some());
+        assert!(item["variableSnapshot"].is_object());
+        let (status, _) = fixture.get("/api/request-history/no-such-history").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // --- 同一 attemptId 幂等：已完成的直接返回已有结果，不重复发送。 ---
+        let other_draft = workspace_draft(
+            &format!("{}/should-not-be-sent", echo.base),
+            "GET",
+            &[],
+            "",
+            None,
+        );
+        let (status, duplicate) = fixture
+            .post(
+                "/api/test/run",
+                json!({ "mode": "draft", "draft": other_draft, "attemptId": "att-1" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{duplicate}");
+        assert_eq!(duplicate["duplicate"], true, "{duplicate}");
+        assert_eq!(duplicate["duplicate"], true);
+        assert_eq!(duplicate["history_id"], history_id.as_str());
+        assert_eq!(duplicate["history_saved"], true);
+        assert_eq!(duplicate["sent"], true);
+        assert_eq!(duplicate["result"]["summary"]["status"], 200);
+        assert_eq!(echo.hit_count(), 1, "重复 attemptId 绝不能再次发送");
+        let (_, duplicate_detail) =
+            fixture.get(&format!("/api/request-history/{history_id}")).await;
+        assert_eq!(duplicate_detail["item"]["url"], target.as_str(), "已有快照不得被重复请求覆盖");
+
+        // --- 校验失败也留档（sent=false, outcome=failed），不触发网络。 ---
+        let invalid_draft = workspace_draft("", "GET", &[], "", None);
+        let (status, failed) = fixture
+            .post(
+                "/api/test/run",
+                json!({
+                    "mode": "draft",
+                    "draft": invalid_draft,
+                    "attemptId": "att-invalid",
+                    "name": "无效草稿",
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{failed}");
+        assert_eq!(failed["history_saved"], true, "{failed}");
+        assert_eq!(failed["sent"], false, "{failed}");
+        assert!(failed.get("duplicate").is_none());
+        let failed_id = failed["history_id"].as_str().expect("failed history id").to_string();
+        assert!(!failed_id.is_empty());
+        assert!(failed["result"]["summary"]["error"].as_str().is_some(), "{failed}");
+        assert_eq!(failed["result"]["steps"][0]["status"], "fail", "{failed}");
+        let (status, failed_detail) = fixture.get(&format!("/api/request-history/{failed_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{failed_detail}");
+        assert_eq!(failed_detail["item"]["outcome"], "failed");
+        assert_eq!(failed_detail["item"]["sent"], false);
+        assert!(failed_detail["item"]["status"].is_null());
+        assert!(failed_detail["item"]["error"].as_str().is_some());
+        assert_eq!(echo.hit_count(), 1, "校验失败不得发送");
+
+        // 缺少 draft：同样留一条 failed 历史。
+        let (status, no_draft) = fixture
+            .post(
+                "/api/test/run",
+                json!({ "mode": "draft", "attemptId": "att-nodraft", "name": "缺草稿" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{no_draft}");
+        assert_eq!(no_draft["history_saved"], true);
+        assert_eq!(no_draft["sent"], false);
+        let (_, no_draft_detail) = fixture
+            .get(&format!(
+                "/api/request-history/{}",
+                no_draft["history_id"].as_str().expect("history id")
+            ))
+            .await;
+        assert_eq!(no_draft_detail["item"]["outcome"], "failed");
+        assert_eq!(no_draft_detail["item"]["sent"], false);
+
+        // 缺少 attemptId：400，不执行、不产生历史。
+        let (status, missing_attempt) = fixture
+            .post(
+                "/api/test/run",
+                json!({ "mode": "draft", "draft": workspace_draft(&target, "GET", &[], "", None) }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{missing_attempt}");
+        assert_eq!(missing_attempt["code"], "INVALID_ATTEMPT_ID");
+
+        // --- 同 attemptId 仍在途：409 ATTEMPT_IN_PROGRESS，不发送。 ---
+        jitter_core::db::insert_request_history_pending(&jitter_core::db::RequestHistoryPending {
+            id: "inflight-history".to_string(),
+            attempt_id: "att-inflight".to_string(),
+            created_at: executor::now_ms(),
+            source: "debug".to_string(),
+            task_id: None,
+            saved_request_id: None,
+            name: "在途".to_string(),
+            method: "GET".to_string(),
+            url: target.clone(),
+            draft_json: "{}".to_string(),
+            variable_snapshot_json: "{}".to_string(),
+        })
+        .expect("seed in-flight");
+        let (status, inflight) = fixture
+            .post(
+                "/api/test/run",
+                json!({ "mode": "draft", "draft": workspace_draft(&target, "GET", &[], "", None), "attemptId": "att-inflight" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{inflight}");
+        assert_eq!(inflight["code"], "ATTEMPT_IN_PROGRESS");
+        assert_eq!(echo.hit_count(), 1, "在途 attempt 不得重发");
+
+        // --- 旧载荷回归：保持原返回形状与 logBodyLimitBytes（不截断），仍写旧 test_runs。 ---
+        let (status, old) = fixture
+            .post(
+                "/api/test/run",
+                json!({
+                    "curl": format!("curl -X POST {}/old -H 'X-Old: 1' --data-raw 'legacy'", echo.base),
+                    "task_id": task_id,
+                    "expect_status": 200,
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{old}");
+        assert!(old["test_run_id"].is_number(), "旧载荷仍返回 test_run_id：{old}");
+        assert!(old.get("history_id").is_none(), "旧载荷不写新历史：{old}");
+        assert!(old.get("history_saved").is_none());
+        let old_main = old["result"]["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .find(|step| step["key"] == "main")
+            .expect("main")
+            .clone();
+        assert_eq!(old_main["response"]["truncated"], false, "旧载荷仍用 logBodyLimitBytes");
+        assert_eq!(old_main["response"]["body"].as_str().expect("body").len(), 1000);
+        assert_eq!(echo.hit_count(), 2, "旧载荷照常发送");
+        let (old_head, _) = echo.last().expect("old hit");
+        assert!(old_head.starts_with("POST /old HTTP/1.1"), "{old_head}");
+
+        // 旧 test_runs 接口仍可读；草稿模式没有写旧 test_runs（只有旧载荷那条）。
+        let (status, runs) = fixture
+            .get(&format!("/api/tasks/{task_id}/test-runs"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{runs}");
+        assert_eq!(runs["runs"].as_array().expect("runs").len(), 1, "草稿试跑不写旧 test_runs");
+        let run_id = runs["runs"][0]["id"].clone();
+        let (status, run_detail) = fixture.get(&format!("/api/test-runs/{}", run_id)).await;
+        assert_eq!(status, StatusCode::OK, "{run_detail}");
+        assert_eq!(run_detail["run"]["task_id"], task_id.as_str());
+
+        // 旧日志仍为空（旧试跑与草稿试跑都不写 logs）。
+        let logs = jitter_core::db::list_log_summaries(
+            &task_id,
+            10,
+            None,
+            None,
+            jitter_core::db::LogOutcome::All,
+        )
+        .expect("list logs");
+        assert!(logs.is_empty(), "调试试跑绝不能写正式 logs");
+        assert_eq!(jitter_core::db::list_test_runs(&task_id, 10).expect("runs").len(), 1);
+
+        // --- 任务历史合并：/api/tasks/:id/request-history 只返回该任务的历史；旧 /test-runs 不变。 ---
+        let (status, task_history) = fixture
+            .get(&format!("/api/tasks/{task_id}/request-history"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{task_history}");
+        assert_eq!(task_history["total"], 1, "{task_history}");
+        assert_eq!(task_history["items"][0]["attemptId"], "att-1");
+        let (_, filtered) = fixture.get(&format!("/api/request-history?taskId={task_id}")).await;
+        assert_eq!(filtered["total"], 1);
+        let (_, search) = fixture.get("/api/request-history?q=%E5%9B%9E%E6%98%BE").await;
+        assert_eq!(search["total"], 1, "q 搜索名称：{search}");
+        let (_, by_method) = fixture.get("/api/request-history?method=POST").await;
+        assert_eq!(by_method["total"], 1);
+        let (_, by_outcome) = fixture.get("/api/request-history?status=failed").await;
+        assert_eq!(by_outcome["total"], 2, "status 是 outcome 同义筛选：{by_outcome}");
+        let (_, paged) = fixture.get("/api/request-history?page=1&pageSize=2&sort=time").await;
+        assert_eq!(paged["items"].as_array().expect("items").len(), 2);
+        assert_eq!(paged["hasMore"], true);
+        assert_eq!(paged["pageSize"], 2);
+
+        // 历史与旧正式数据完全隔离。
+        assert!(jitter_core::db::list_log_summaries(
+            &task_id,
+            10,
+            None,
+            None,
+            jitter_core::db::LogOutcome::All
+        )
+        .expect("logs")
+        .is_empty());
+
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_history_pin_delete_cleanup_api() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let fixture = workspace_fixture(|_| {}).await;
+        let now = executor::now_ms();
+        let old1 = now - 400 * DAY_MS;
+        let old2 = old1 + 1000;
+        let old_pinned = old1 + 2000;
+        let recent1 = now - 2000;
+        let recent2 = now - 1000;
+
+        // 正式数据（任务/日志/旧 test_runs），清理历史时绝不能动。
+        let (status, created) = fixture
+            .post(
+                "/api/tasks",
+                test_input_body("清理隔离任务", "curl http://127.0.0.1:1/clean"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let task_id = created["task"]["id"].as_str().expect("task id").to_string();
+        jitter_core::db::insert_log(&jitter_core::db::NewLogInput {
+            task_id: task_id.clone(),
+            executed_at: now,
+            request_url: Some("http://127.0.0.1:1/clean".to_string()),
+            request_method: Some("GET".to_string()),
+            response_status: Some(200),
+            kind: Some(jitter_core::types::LogKind::Task),
+            ..Default::default()
+        })
+        .expect("seed log");
+        jitter_core::db::insert_test_run(&task_id, true, "{}", "[]", now).expect("seed test run");
+
+        seed_workspace_history("old1", old1, "success", false, "debug", None);
+        seed_workspace_history("old2", old2, "success", false, "debug", None);
+        seed_workspace_history("old-pinned", old_pinned, "success", true, "debug", None);
+        seed_workspace_history("recent1", recent1, "failed", false, "debug", None);
+        seed_workspace_history("recent2", recent2, "success", false, "history", None);
+
+        // 默认排序：置顶优先（置顶时间倒序）→ 时间倒序。sort=time 忽略置顶。
+        let (status, list) = fixture.get("/api/request-history").await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["total"], 5);
+        let ids = |payload: &Json| -> Vec<String> {
+            payload["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|item| item["id"].as_str().unwrap_or_default().to_string())
+                .collect()
+        };
+        assert_eq!(
+            ids(&list),
+            vec!["old-pinned", "recent2", "recent1", "old2", "old1"],
+            "默认排序：置顶优先，再按创建时间倒序"
+        );
+        let (_, by_time) = fixture.get("/api/request-history?sort=time").await;
+        assert_eq!(
+            ids(&by_time),
+            vec!["recent2", "recent1", "old-pinned", "old2", "old1"],
+            "sort=time 忽略置顶，纯按创建时间倒序"
+        );
+        let (_, pinned_only) = fixture.get("/api/request-history?pinned=true").await;
+        assert_eq!(pinned_only["total"], 1);
+        assert_eq!(ids(&pinned_only), vec!["old-pinned"]);
+        let (_, searched) = fixture.get("/api/request-history?q=old").await;
+        assert_eq!(searched["total"], 3, "{searched}");
+        let (_, source_filtered) = fixture.get("/api/request-history?source=history").await;
+        assert_eq!(ids(&source_filtered), vec!["recent2"]);
+        let (_, outcome_filtered) = fixture.get("/api/request-history?outcome=failed").await;
+        assert_eq!(ids(&outcome_filtered), vec!["recent1"]);
+        let (_, bad_query) = fixture.get("/api/request-history?sort=bogus").await;
+        assert_eq!(bad_query["code"], "INVALID_QUERY");
+        let (_, bad_page) = fixture.get("/api/request-history?pageSize=abc").await;
+        assert_eq!(bad_page["code"], "INVALID_QUERY");
+        // page 限 1..=1_000_000：0 / 负数 / 超上限 / 非整数都 400 INVALID_QUERY；上限内极端页返回空页。
+        for bad_page in ["0", "-1", "1000001", "9223372036854775807", "abc"] {
+            let (status, response) = fixture
+                .get(&format!("/api/request-history?page={bad_page}"))
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "page={bad_page}: {response}");
+            assert_eq!(response["code"], "INVALID_QUERY", "page={bad_page}: {response}");
+        }
+        let (status, upper_page) = fixture
+            .get("/api/request-history?page=1000000&pageSize=100")
+            .await;
+        assert_eq!(status, StatusCode::OK, "{upper_page}");
+        assert!(upper_page["items"].as_array().expect("items").is_empty());
+        assert_eq!(upper_page["page"], 1_000_000);
+        assert_eq!(upper_page["pageSize"], 100);
+        assert_eq!(upper_page["hasMore"], false);
+        assert_eq!(upper_page["total"], 5);
+
+        // PATCH：只改置顶元数据，不存在 404 / 缺少 pinned 400 / 其他字段忽略。
+        let (status, pinned) = fixture
+            .patch("/api/request-history/old2", json!({ "pinned": true, "name": "不应改写" }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{pinned}");
+        assert!(pinned["item"]["pinnedAt"].is_number(), "{pinned}");
+        assert_eq!(pinned["item"]["name"], "seed-old2", "PATCH 不得改写名称/快照");
+        let (_, after_pin) = fixture.get("/api/request-history?pinned=true").await;
+        assert_eq!(after_pin["total"], 2);
+        let (status, unpinned) = fixture
+            .patch("/api/request-history/old2", json!({ "pinned": false }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{unpinned}");
+        assert!(unpinned["item"]["pinnedAt"].is_null());
+        let (status, _) = fixture
+            .patch("/api/request-history/old2", json!({ "name": "x" }))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "缺少 pinned 必须 400");
+        let (status, _) = fixture
+            .patch("/api/request-history/no-such", json!({ "pinned": true }))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // 清理预览：默认 keepDays=180，未置顶的旧记录进入待删集合，置顶被排除。
+        let (status, preview) = fixture.post("/api/request-history/cleanup/preview", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["count"], 2, "{preview}");
+        assert_eq!(preview["pinnedExcluded"], 1, "{preview}");
+        assert!(preview["bytes"].as_i64().expect("bytes") > 0);
+        assert_eq!(preview["oldestCreatedAt"], old1);
+        assert_eq!(preview["newestCreatedAt"], old2);
+        assert_eq!(preview["scope"]["keepDays"], 180);
+        assert_eq!(preview["scope"]["includePinned"], false);
+        assert!(
+            (preview["scope"]["before"].as_i64().expect("before") - (now - 180 * DAY_MS)).abs() < 10_000,
+            "before 应为 now-180d：{preview}"
+        );
+
+        let (_, preview_pinned) = fixture
+            .post(
+                "/api/request-history/cleanup/preview",
+                json!({ "keepDays": 180, "includePinned": true }),
+            )
+            .await;
+        assert_eq!(preview_pinned["count"], 3);
+        assert_eq!(preview_pinned["pinnedExcluded"], 0);
+
+        // 非法清理参数 → 400。
+        for bad in [
+            json!({ "keepDays": -1 }),
+            json!({ "before": "yesterday" }),
+            json!({ "includePinned": "yes" }),
+            json!({ "all": 1 }),
+        ] {
+            let (status, response) = fixture
+                .post("/api/request-history/cleanup/preview", bad)
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+            assert_eq!(response["code"], "INVALID_CLEANUP_SCOPE");
+        }
+
+        // 实际清理：与预览同口径；置顶保留。
+        let (status, cleaned) = fixture
+            .post("/api/request-history/cleanup", json!({ "keepDays": 180 }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{cleaned}");
+        assert_eq!(cleaned["deleted"], preview["count"]);
+        assert_eq!(cleaned["bytes"], preview["bytes"]);
+        assert_eq!(cleaned["pinnedExcluded"], 1);
+        let (_, remaining) = fixture.get("/api/request-history").await;
+        assert_eq!(remaining["total"], 3);
+        assert_eq!(
+            ids(&remaining),
+            vec!["old-pinned", "recent2", "recent1"]
+        );
+
+        // all:true 清空范围内全部未置顶记录（置顶仍排除）。
+        let (_, preview_all) = fixture
+            .post("/api/request-history/cleanup/preview", json!({ "all": true }))
+            .await;
+        assert_eq!(preview_all["count"], 2);
+        assert_eq!(preview_all["pinnedExcluded"], 1);
+        assert!(preview_all["scope"]["before"].is_null());
+        let (_, cleaned_all) = fixture
+            .post("/api/request-history/cleanup", json!({ "all": true }))
+            .await;
+        assert_eq!(cleaned_all["deleted"], 2);
+        let (_, remaining) = fixture.get("/api/request-history").await;
+        assert_eq!(ids(&remaining), vec!["old-pinned"]);
+
+        // 按来源清理。
+        seed_workspace_history("manual-new", now - 1000, "success", false, "manual", None);
+        let (_, manual_dry) = fixture
+            .post(
+                "/api/request-history/cleanup/preview",
+                json!({ "source": "manual", "all": true }),
+            )
+            .await;
+        assert_eq!(manual_dry["count"], 1, "source 过滤生效：{manual_dry}");
+        let (_, manual_clean) = fixture
+            .post(
+                "/api/request-history/cleanup",
+                json!({ "source": "manual", "all": true }),
+            )
+            .await;
+        assert_eq!(manual_clean["deleted"], 1);
+
+        // 置顶记录：未确认删除 409；显式确认才删。
+        let (status, refused) = fixture.delete("/api/request-history/old-pinned").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "PINNED_CONFIRM_REQUIRED");
+        let (_, still_there) = fixture.get("/api/request-history/old-pinned").await;
+        assert_eq!(still_there["item"]["id"], "old-pinned");
+        let (status, removed) = fixture
+            .delete("/api/request-history/old-pinned?confirm_pinned=true")
+            .await;
+        assert_eq!(status, StatusCode::OK, "{removed}");
+        assert_eq!(removed["ok"], true);
+        let (status, gone) = fixture.get("/api/request-history/old-pinned").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{gone}");
+        let (status, _) = fixture.delete("/api/request-history/old-pinned").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // 清理/删除只动 request_history：正式任务、日志、旧 test_runs 原样保留。
+        let (_, task_after) = fixture.get(&format!("/api/tasks/{task_id}")).await;
+        assert_eq!(task_after["task"]["name"], "清理隔离任务");
+        let logs = jitter_core::db::list_log_summaries(
+            &task_id,
+            10,
+            None,
+            None,
+            jitter_core::db::LogOutcome::All,
+        )
+        .expect("logs");
+        assert_eq!(logs.len(), 1, "清理调试历史不得删除正式 logs");
+        let runs = jitter_core::db::list_test_runs(&task_id, 10).expect("test runs");
+        assert_eq!(runs.len(), 1, "清理调试历史不得删除旧 test_runs");
+        assert!(jitter_core::db::get_task(&task_id).expect("task").is_some());
+
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_saved_requests_and_collections_api() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let fixture = workspace_fixture(|_| {}).await;
+        let draft = |url: &str| workspace_draft(url, "POST", &[("X-Test", "1")], "{\"a\":1}", None);
+
+        // 初始为空。
+        let (status, empty) = fixture.get("/api/request-collections").await;
+        assert_eq!(status, StatusCode::OK, "{empty}");
+        assert!(empty["collections"].as_array().expect("collections").is_empty());
+
+        // 新建两个分组：按 sort_order ASC、创建时间 ASC 返回；requestCount 实时统计。
+        let (status, created) = fixture
+            .post("/api/request-collections", json!({ "name": "用户中心" }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let col_a = created["collection"]["id"].as_str().expect("collection id").to_string();
+        assert_eq!(created["collection"]["name"], "用户中心");
+        assert_eq!(created["collection"]["sortOrder"], 0);
+        assert_eq!(created["collection"]["requestCount"], 0);
+        let (_, created) = fixture
+            .post("/api/request-collections", json!({ "name": "订单中心" }))
+            .await;
+        let col_b = created["collection"]["id"].as_str().expect("collection id").to_string();
+        let (_, listed) = fixture.get("/api/request-collections").await;
+        assert_eq!(
+            listed["collections"].as_array().expect("collections").len(),
+            2
+        );
+        assert_eq!(listed["collections"][0]["id"], col_a.as_str());
+        assert_eq!(listed["collections"][1]["id"], col_b.as_str());
+
+        // 新建接口：version=1；method/url 取自草稿；draft 原样保留。
+        let (status, created) = fixture
+            .post(
+                "/api/saved-requests",
+                json!({ "name": "查询用户", "notes": "用户中心接口", "collectionId": col_a, "draft": draft("http://127.0.0.1:1/users") }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let saved_a = created["item"]["id"].as_str().expect("saved id").to_string();
+        assert_eq!(created["item"]["version"], 1);
+        assert_eq!(created["item"]["name"], "查询用户");
+        assert_eq!(created["item"]["notes"], "用户中心接口");
+        assert_eq!(created["item"]["collectionId"], col_a.as_str());
+        assert_eq!(created["item"]["method"], "POST");
+        assert_eq!(created["item"]["url"], "http://127.0.0.1:1/users");
+        assert_eq!(created["item"]["draft"]["http"]["url"], "http://127.0.0.1:1/users");
+        assert_eq!(created["item"]["draft"]["http"]["headers"][0]["name"], "X-Test");
+        assert!(created["item"]["createdAt"].is_number());
+
+        let (status, created) = fixture
+            .post(
+                "/api/saved-requests",
+                json!({ "name": "未分组接口", "draft": draft("http://127.0.0.1:1/other") }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let saved_b = created["item"]["id"].as_str().expect("saved id").to_string();
+        assert!(created["item"]["collectionId"].is_null());
+        assert_eq!(created["item"]["notes"], "");
+
+        // 列表筛选/搜索。
+        let (_, all) = fixture.get("/api/saved-requests").await;
+        assert_eq!(all["items"].as_array().expect("items").len(), 2);
+        let (_, in_a) = fixture
+            .get(&format!("/api/saved-requests?collectionId={col_a}"))
+            .await;
+        assert_eq!(in_a["items"].as_array().expect("items").len(), 1);
+        assert_eq!(in_a["items"][0]["id"], saved_a.as_str());
+        let (_, ungrouped) = fixture.get("/api/saved-requests?collectionId=none").await;
+        assert_eq!(ungrouped["items"].as_array().expect("items").len(), 1);
+        assert_eq!(ungrouped["items"][0]["id"], saved_b.as_str());
+        let (_, searched) = fixture
+            .get("/api/saved-requests?q=%E7%94%A8%E6%88%B7")
+            .await;
+        assert_eq!(searched["items"].as_array().expect("items").len(), 1);
+        assert_eq!(searched["items"][0]["id"], saved_a.as_str());
+        // 摘要不包含 draft。
+        assert!(all["items"][0].get("draft").is_none());
+
+        // 详情包含 draft。
+        let (status, detail) = fixture.get(&format!("/api/saved-requests/{saved_a}")).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["item"]["draft"]["http"]["url"], "http://127.0.0.1:1/users");
+        let (status, _) = fixture.get("/api/saved-requests/no-such").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // 版本冲突：旧版本 409 VERSION_CONFLICT + currentVersion + current；不写入。
+        let (status, conflict) = fixture
+            .put(
+                &format!("/api/saved-requests/{saved_a}"),
+                json!({ "name": "不应写入", "version": 99 }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(conflict["code"], "VERSION_CONFLICT");
+        assert_eq!(conflict["currentVersion"], 1);
+        assert_eq!(conflict["current"]["id"], saved_a.as_str());
+        assert_eq!(conflict["current"]["name"], "查询用户");
+        let (_, unchanged) = fixture.get(&format!("/api/saved-requests/{saved_a}")).await;
+        assert_eq!(unchanged["item"]["version"], 1);
+        assert_eq!(unchanged["item"]["name"], "查询用户");
+
+        // 缺少 version → 400；不存在的接口 → 404；版本不匹配优先于字段修改。
+        let (status, missing_version) = fixture
+            .put(&format!("/api/saved-requests/{saved_a}"), json!({ "name": "x" }))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{missing_version}");
+        assert_eq!(missing_version["code"], "VERSION_REQUIRED");
+        let (status, _) = fixture
+            .put(
+                "/api/saved-requests/no-such",
+                json!({ "name": "x", "version": 1 }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // 正确版本：改名/备注成功，version+1，其余字段不变。
+        let (status, updated) = fixture
+            .put(
+                &format!("/api/saved-requests/{saved_a}"),
+                json!({ "name": "查询用户 v2", "notes": "已改名", "version": 1 }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["item"]["version"], 2);
+        assert_eq!(updated["item"]["name"], "查询用户 v2");
+        assert_eq!(updated["item"]["notes"], "已改名");
+        assert_eq!(updated["item"]["collectionId"], col_a.as_str(), "未传 collectionId 保持分组");
+        assert_eq!(updated["item"]["url"], "http://127.0.0.1:1/users");
+
+        // 更新 draft：method/url 摘要随草稿变化；collectionId 显式 null 移出分组。
+        let (status, updated) = fixture
+            .put(
+                &format!("/api/saved-requests/{saved_a}"),
+                json!({
+                    "version": 2,
+                    "collectionId": Json::Null,
+                    "draft": workspace_draft("http://127.0.0.1:1/users/42?q=1", "PUT", &[("X-New", "2")], "new-body", None),
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["item"]["version"], 3);
+        assert!(updated["item"]["collectionId"].is_null());
+        assert_eq!(updated["item"]["method"], "PUT");
+        assert_eq!(updated["item"]["url"], "http://127.0.0.1:1/users/42?q=1");
+        assert_eq!(updated["item"]["draft"]["http"]["method"], "PUT");
+
+        // 校验错误：空名称、非法草稿、不存在的 collection 都 400 且带 code。
+        let (status, bad) = fixture
+            .post(
+                "/api/saved-requests",
+                json!({ "name": "  ", "draft": draft("http://127.0.0.1:1/x") }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(bad["code"], "NAME_REQUIRED");
+        let (status, bad) = fixture
+            .post(
+                "/api/saved-requests",
+                json!({ "name": "坏草稿", "draft": { "http": 123 } }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(bad["code"], "DRAFT_INVALID");
+        let (status, bad) = fixture
+            .post(
+                "/api/saved-requests",
+                json!({ "name": "找不到分组", "collectionId": "missing-col", "draft": draft("http://127.0.0.1:1/x") }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(bad["code"], "COLLECTION_NOT_FOUND");
+
+        // 再建一个留在分组 col_a 的接口，然后删除分组 → 移到未分组。
+        let (_, created) = fixture
+            .post(
+                "/api/saved-requests",
+                json!({ "name": "订单查询", "collectionId": col_a, "draft": draft("http://127.0.0.1:1/orders") }),
+            )
+            .await;
+        let saved_c = created["item"]["id"].as_str().expect("saved id").to_string();
+        let (_, before_delete) = fixture.get("/api/request-collections").await;
+        let col_a_count = before_delete["collections"]
+            .as_array()
+            .expect("collections")
+            .iter()
+            .find(|row| row["id"] == col_a.as_str())
+            .expect("col_a")
+            ["requestCount"]
+            .as_i64();
+        assert_eq!(col_a_count, Some(1));
+        let (status, removed) = fixture.delete(&format!("/api/request-collections/{col_a}")).await;
+        assert_eq!(status, StatusCode::OK, "{removed}");
+        assert_eq!(removed["ok"], true);
+        assert_eq!(removed["movedRequests"], 1);
+        let (_, moved) = fixture.get(&format!("/api/saved-requests/{saved_c}")).await;
+        assert!(moved["item"]["collectionId"].is_null(), "删除分组后接口移到未分组");
+        assert_eq!(moved["item"]["name"], "订单查询");
+        assert_eq!(
+            moved["item"]["version"], 2,
+            "删除分组移动接口时 version=version+1（移动前 1 → 2，与 force 删环境一致）"
+        );
+        let (status, _) = fixture.delete(&format!("/api/request-collections/{col_a}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = fixture.delete("/api/saved-requests/no-such").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // 修改分组名/排序；删除第二个分组（无接口）→ movedRequests=0。
+        let (status, renamed) = fixture
+            .put(
+                &format!("/api/request-collections/{col_b}"),
+                json!({ "name": "订单", "sortOrder": -5 }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{renamed}");
+        assert_eq!(renamed["collection"]["name"], "订单");
+        assert_eq!(renamed["collection"]["sortOrder"], -5);
+        let (_, listed) = fixture.get("/api/request-collections").await;
+        assert_eq!(listed["collections"][0]["id"], col_b.as_str(), "sort_order 升序生效");
+        let (_, removed) = fixture.delete(&format!("/api/request-collections/{col_b}")).await;
+        assert_eq!(removed["movedRequests"], 0);
+
+        // 删除接口；再删 404；分组删除不影响其它接口。
+        let (status, removed) = fixture.delete(&format!("/api/saved-requests/{saved_b}")).await;
+        assert_eq!(status, StatusCode::OK, "{removed}");
+        assert_eq!(removed["ok"], true);
+        let (status, _) = fixture.get(&format!("/api/saved-requests/{saved_b}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, still) = fixture.get(&format!("/api/saved-requests/{saved_a}")).await;
+        assert_eq!(still["item"]["version"], 3);
+
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_environments_variables_and_reference_protection_api() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let fixture = workspace_fixture(|_| {}).await;
+
+        // 环境：创建、重名 409、列表计数。
+        let (status, created) = fixture
+            .post("/api/request-environments", json!({ "name": "测试环境" }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let env_a = created["environment"]["id"].as_str().expect("env id").to_string();
+        assert_eq!(created["environment"]["version"], 1);
+        assert_eq!(created["environment"]["variableCount"], 0);
+        assert_eq!(created["environment"]["savedRequestCount"], 0);
+        let (status, taken) = fixture
+            .post("/api/request-environments", json!({ "name": "测试环境" }))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{taken}");
+        assert_eq!(taken["code"], "ENVIRONMENT_NAME_TAKEN");
+        let (_, created) = fixture
+            .post("/api/request-environments", json!({ "name": "生产环境" }))
+            .await;
+        let env_b = created["environment"]["id"].as_str().expect("env id").to_string();
+        let (status, bad_name) = fixture
+            .post("/api/request-environments", json!({ "name": "" }))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_name}");
+
+        // 环境改名 + 版本校验 + 重名。
+        let (status, conflict) = fixture
+            .put(
+                &format!("/api/request-environments/{env_a}"),
+                json!({ "name": "不应写入", "version": 99 }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(conflict["code"], "VERSION_CONFLICT");
+        assert_eq!(conflict["currentVersion"], 1);
+        assert_eq!(conflict["current"]["name"], "测试环境");
+        let (status, renamed) = fixture
+            .put(
+                &format!("/api/request-environments/{env_a}"),
+                json!({ "name": "测试环境 2", "version": 1 }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{renamed}");
+        assert_eq!(renamed["environment"]["version"], 2);
+        assert_eq!(renamed["environment"]["name"], "测试环境 2");
+        let (status, taken) = fixture
+            .put(
+                &format!("/api/request-environments/{env_a}"),
+                json!({ "name": "生产环境", "version": 2 }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{taken}");
+        assert_eq!(taken["code"], "ENVIRONMENT_NAME_TAKEN");
+        let (status, _) = fixture
+            .put("/api/request-environments/no-such", json!({ "name": "x" }))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // 全局变量：批量保存、保留/生成 id、类型校验、重名校验。
+        // 前端现有客户端用 POST 调同一保存入口（PUT 是契约主路径）；这里用 POST 验证别名。
+        let (status, saved) = fixture
+            .post(
+                "/api/request-variables",
+                json!({ "scope": "global", "variables": [
+                    { "name": "baseUrl", "value": "http://127.0.0.1:1", "type": "string" },
+                    { "name": "retries", "value": "3", "type": "number" }
+                ] }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let global = saved["variables"].as_array().expect("variables");
+        assert_eq!(global.len(), 2);
+        let token_id = global[0]["id"].as_str().expect("id").to_string();
+        assert_eq!(global[0]["scope"], "global");
+        assert!(global[0]["environmentId"].is_null());
+        assert_eq!(global[0]["type"], "string");
+        assert_eq!(global[1]["type"], "number");
+        assert_eq!(global[0]["sortOrder"], 0);
+        assert_eq!(global[1]["sortOrder"], 1);
+
+        for (bad, code) in [
+            (
+                json!([{ "name": "badNum", "value": "abc", "type": "number" }]),
+                "VARIABLE_INVALID",
+            ),
+            (
+                json!([{ "name": "badBool", "value": "yes", "type": "boolean" }]),
+                "VARIABLE_INVALID",
+            ),
+            (
+                json!([{ "name": "badJson", "value": "{oops", "type": "json" }]),
+                "VARIABLE_INVALID",
+            ),
+            (
+                json!([{ "name": "badType", "value": "x", "type": "date" }]),
+                "VARIABLE_TYPE_INVALID",
+            ),
+            (
+                json!([{ "name": "dup", "value": "1" }, { "name": "dup", "value": "2" }]),
+                "VARIABLE_NAME_DUPLICATE",
+            ),
+            (
+                json!([{ "name": "  ", "value": "1" }]),
+                "VARIABLE_NAME_REQUIRED",
+            ),
+        ] {
+            let (status, response) = fixture
+                .put("/api/request-variables", json!({ "scope": "global", "variables": bad }))
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+            assert_eq!(response["code"], code, "{response}");
+        }
+        // 非法保存失败后原变量仍完整。
+        let (_, after_bad) = fixture.get("/api/request-variables").await;
+        assert_eq!(after_bad["global"].as_array().expect("global").len(), 2);
+        assert_eq!(after_bad["global"][0]["value"], "http://127.0.0.1:1");
+        assert_eq!(after_bad["environment"].as_array().expect("environment").len(), 0);
+
+        // 再保存：保留 id，新增 json 变量，按提交顺序。
+        let (status, saved) = fixture
+            .put(
+                "/api/request-variables",
+                json!({ "scope": "global", "variables": [
+                    { "id": token_id, "name": "baseUrl", "value": "http://127.0.0.1:2", "type": "string" },
+                    { "name": "payload", "value": "{\"a\":1}", "type": "json" },
+                    { "name": "flag", "value": "true", "type": "boolean" }
+                ] }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let global = saved["variables"].as_array().expect("variables");
+        assert_eq!(global.len(), 3);
+        assert_eq!(global[0]["id"], token_id.as_str(), "已有 id 保留");
+        assert_eq!(global[0]["value"], "http://127.0.0.1:2");
+        assert_eq!(global[1]["type"], "json");
+
+        // 环境变量：必须存在环境；全局/环境/同名互不影响。
+        let (status, bad) = fixture
+            .put(
+                "/api/request-variables",
+                json!({ "scope": "environment", "environmentId": "no-such-env", "variables": [{ "name": "x", "value": "1" }] }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(bad["code"], "ENVIRONMENT_NOT_FOUND");
+        let (status, bad) = fixture
+            .put(
+                "/api/request-variables",
+                json!({ "scope": "environment", "variables": [{ "name": "x", "value": "1" }] }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(bad["code"], "ENVIRONMENT_REQUIRED");
+        let (status, saved) = fixture
+            .put(
+                "/api/request-variables",
+                json!({ "scope": "environment", "environmentId": env_a, "variables": [
+                    { "name": "token", "value": "env-token", "type": "string" },
+                    { "name": "baseUrl", "value": "http://env.example", "type": "string" }
+                ] }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let env_vars = saved["variables"].as_array().expect("variables");
+        assert_eq!(env_vars.len(), 2);
+        assert_eq!(env_vars[0]["scope"], "environment");
+        assert_eq!(env_vars[0]["environmentId"], env_a.as_str());
+        let (_, saved_b) = fixture
+            .put(
+                "/api/request-variables",
+                json!({ "scope": "environment", "environmentId": env_b, "variables": [{ "name": "token", "value": "b-token" }] }),
+            )
+            .await;
+        assert_eq!(saved_b["variables"].as_array().expect("variables").len(), 1);
+
+        let (_, listed) = fixture
+            .get(&format!("/api/request-variables?environmentId={env_a}"))
+            .await;
+        assert_eq!(listed["global"].as_array().expect("global").len(), 3);
+        let env_rows = listed["environment"].as_array().expect("environment");
+        assert_eq!(env_rows.len(), 2);
+        assert_eq!(env_rows[0]["name"], "token");
+        assert_eq!(env_rows[0]["value"], "env-token");
+        let (_, listed_none) = fixture.get("/api/request-variables").await;
+        assert_eq!(listed_none["environment"].as_array().expect("environment").len(), 0);
+
+        // 引用保护：saved request 草稿引用 env_a。
+        let (status, saved_request) = fixture
+            .post(
+                "/api/saved-requests",
+                json!({
+                    "name": "引用环境的接口",
+                    "draft": workspace_draft("{{baseUrl}}/users", "GET", &[("Authorization", "Bearer {{token}}")], "", Some(&env_a)),
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{saved_request}");
+        let saved_id = saved_request["item"]["id"].as_str().expect("saved id").to_string();
+        assert_eq!(saved_request["item"]["version"], 1);
+
+        let (_, environments) = fixture.get("/api/request-environments").await;
+        let listed_a = environments["environments"]
+            .as_array()
+            .expect("environments")
+            .iter()
+            .find(|row| row["id"] == env_a.as_str())
+            .expect("env_a")
+            .clone();
+        assert_eq!(listed_a["savedRequestCount"], 1, "{listed_a}");
+        assert_eq!(listed_a["variableCount"], 2, "{listed_a}");
+
+        // 未被引用的 env_b 可直接删除。
+        let (status, removed) = fixture.delete(&format!("/api/request-environments/{env_b}")).await;
+        assert_eq!(status, StatusCode::OK, "{removed}");
+        assert_eq!(removed["ok"], true);
+        assert_eq!(removed["affectedRequests"], 0);
+
+        // 被引用的 env_a 未 force → 409 ENVIRONMENT_IN_USE + references；数据不变。
+        let (status, refused) = fixture.delete(&format!("/api/request-environments/{env_a}")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "ENVIRONMENT_IN_USE");
+        assert_eq!(refused["references"]["savedRequests"], 1);
+        let (_, still) = fixture.get(&format!("/api/saved-requests/{saved_id}")).await;
+        assert_eq!(still["item"]["version"], 1);
+        assert_eq!(still["item"]["draft"]["http"]["environmentId"], env_a.as_str());
+        let (_, still_env) = fixture
+            .get(&format!("/api/request-variables?environmentId={env_a}"))
+            .await;
+        assert_eq!(still_env["environment"].as_array().expect("env vars").len(), 2);
+
+        // force 删除：环境变量一并删除；引用接口 environmentId 置 null、version+1；历史快照不动。
+        jitter_core::db::insert_request_history_pending(&jitter_core::db::RequestHistoryPending {
+            id: "env-snapshot-history".to_string(),
+            attempt_id: "env-snapshot-attempt".to_string(),
+            created_at: executor::now_ms(),
+            source: "debug".to_string(),
+            task_id: None,
+            saved_request_id: Some(saved_id.clone()),
+            name: "环境快照".to_string(),
+            method: "GET".to_string(),
+            url: "http://env.example/users".to_string(),
+            draft_json: "{}".to_string(),
+            variable_snapshot_json: "{\"environmentId\":\"snapshot-env\",\"entries\":[{\"scope\":\"environment\",\"scopeId\":\"snapshot-env\",\"name\":\"token\",\"value\":\"old\",\"type\":\"string\"}],\"takenAt\":1}".to_string(),
+        })
+        .expect("seed history");
+        let (status, forced) = fixture
+            .delete(&format!("/api/request-environments/{env_a}?force=true"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{forced}");
+        assert_eq!(forced["ok"], true);
+        assert_eq!(forced["affectedRequests"], 1);
+        let (_, environments) = fixture.get("/api/request-environments").await;
+        assert!(environments["environments"]
+            .as_array()
+            .expect("environments")
+            .iter()
+            .all(|row| row["id"] != env_a.as_str()));
+        let (_, moved) = fixture.get(&format!("/api/saved-requests/{saved_id}")).await;
+        assert_eq!(moved["item"]["version"], 2, "force 删除引用环境时接口 version+1");
+        assert!(
+            moved["item"]["draft"]["http"]["environmentId"].is_null(),
+            "引用环境的草稿 environmentId 置 null：{moved}"
+        );
+        assert_eq!(moved["item"]["draft"]["http"]["headers"][0]["value"], "Bearer {{token}}", "模板占位符保持不变");
+        let (_, vars_after) = fixture
+            .get(&format!("/api/request-variables?environmentId={env_a}"))
+            .await;
+        assert!(vars_after["environment"].as_array().expect("env vars").is_empty());
+        assert_eq!(vars_after["global"].as_array().expect("global").len(), 3, "全局变量不受影响");
+        let (_, history_after) = fixture
+            .get("/api/request-history/env-snapshot-history")
+            .await;
+        assert_eq!(
+            history_after["item"]["variableSnapshot"]["environmentId"],
+            "snapshot-env",
+            "历史变量快照不因 force 删除环境而改变"
+        );
+        assert_eq!(
+            history_after["item"]["savedRequestId"],
+            saved_id.as_str()
+        );
+        let (status, _) = fixture.delete("/api/request-environments/no-such").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_task_expected_updated_at_and_request_options_api() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let fixture = workspace_fixture(|_| {}).await;
+        let create_body = json!({
+            "name": "固定值任务",
+            "mode": "structured",
+            "url": "http://127.0.0.1:1/fixed",
+            "method": "POST",
+            "headers": { "X-Fixed": "1", "Content-Type": "application/json" },
+            "body": "{\"fixed\":true}",
+            "request_options": {
+                "timeoutMs": 4321,
+                "redirect": "manual",
+                "insecure": true,
+                "proxy": "http://127.0.0.1:9",
+                "proxyAuthorization": "Basic abc"
+            },
+            "precheck_enabled": true,
+            "precheck_url": "http://127.0.0.1:1/pre",
+            "precheck_method": "GET",
+            "precheck_options": { "timeoutMs": 1111 },
+            "notify_enabled": true,
+            "notify_curl": "curl -X POST http://127.0.0.1:1/notify",
+            "notify_options": { "timeoutMs": 2222, "insecure": true },
+            "schedule_kind": "interval",
+            "interval_seconds": 3600
+        });
+
+        // --- 新前端创建：结构化固定值 + request/precheck/notify options，curl_command 为 NULL。 ---
+        let (status, created) = fixture.post("/api/tasks", create_body.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let task = &created["task"];
+        let task_id = task["id"].as_str().expect("task id").to_string();
+        let t0 = task["updated_at"].as_i64().expect("updated_at");
+        assert!(task["curl_command"].is_null(), "structured 模式 curl_command 必须为 NULL：{task}");
+        assert_eq!(task["request_url"], "http://127.0.0.1:1/fixed");
+        assert_eq!(task["request_method"], "POST");
+        let request_options: Json = serde_json::from_str(
+            task["request_options"].as_str().expect("request_options text"),
+        )
+        .expect("request_options json");
+        assert_eq!(request_options["timeoutMs"], 4321, "{request_options}");
+        assert_eq!(request_options["redirect"], "manual");
+        assert_eq!(request_options["insecure"], true);
+        assert_eq!(request_options["proxy"], "http://127.0.0.1:9");
+        assert_eq!(request_options["proxyAuthorization"], "Basic abc");
+        assert_eq!(task["precheck_url"], "http://127.0.0.1:1/pre");
+        let precheck_options: Json = serde_json::from_str(
+            task["precheck_options"].as_str().expect("precheck_options text"),
+        )
+        .expect("precheck_options json");
+        assert_eq!(precheck_options["timeoutMs"], 1111, "{precheck_options}");
+        assert_eq!(task["notify_url"], "http://127.0.0.1:1/notify");
+        assert!(task["notify_curl_command"].as_str().is_some());
+        let notify_options: Json = serde_json::from_str(
+            task["notify_options"].as_str().expect("notify_options text"),
+        )
+        .expect("notify_options json");
+        assert_eq!(notify_options["timeoutMs"], 2222, "{notify_options}");
+        assert_eq!(notify_options["insecure"], true);
+        assert_eq!(task["precheck_enabled"], 1);
+        assert_eq!(task["notify_enabled"], 1);
+        assert_eq!(task["interval_seconds"], 3600);
+
+        // 落库字段确实可被正式执行读取（request_options 为 camelCase JSON 字符串）。
+        let stored = jitter_core::db::get_task(&task_id).expect("get").expect("task");
+        assert!(stored.curl_command.is_none());
+        assert!(stored
+            .request_options
+            .as_deref()
+            .unwrap_or_default()
+            .contains("\"timeoutMs\":4321"));
+        assert!(stored
+            .notify_options
+            .as_deref()
+            .unwrap_or_default()
+            .contains("\"timeoutMs\":2222"));
+
+        // --- PUT expected_updated_at：不匹配 → 409 TASK_VERSION_CONFLICT + current；不写入。 ---
+        let mut conflict_body = create_body.clone();
+        conflict_body["name"] = json!("不应写入");
+        conflict_body["expected_updated_at"] = json!(t0 + 12345);
+        let (status, conflict) = fixture.put(&format!("/api/tasks/{task_id}"), conflict_body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(conflict["code"], "TASK_VERSION_CONFLICT");
+        assert_eq!(conflict["current"]["id"], task_id.as_str());
+        assert_eq!(conflict["current"]["name"], "固定值任务");
+        assert_eq!(conflict["current"]["updated_at"], t0);
+        assert_eq!(conflict["current"]["interval_seconds"], 3600);
+        let (_, after_conflict) = fixture.get(&format!("/api/tasks/{task_id}")).await;
+        assert_eq!(after_conflict["task"]["name"], "固定值任务", "409 后不得有部分写入");
+        assert_eq!(after_conflict["task"]["updated_at"], t0);
+
+        // --- PUT 版本匹配 → 200，updated_at 前进；options 随载荷保留并更新。 ---
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let mut ok_body = create_body.clone();
+        ok_body["name"] = json!("固定值任务 v2");
+        ok_body["expected_updated_at"] = json!(t0);
+        ok_body["request_options"]["timeoutMs"] = json!(5555);
+        let (status, updated) = fixture.put(&format!("/api/tasks/{task_id}"), ok_body).await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        let t1 = updated["task"]["updated_at"].as_i64().expect("updated_at");
+        assert!(t1 > t0, "更新后 updated_at 必须前进（{t0} → {t1}）");
+        assert_eq!(updated["task"]["name"], "固定值任务 v2");
+        let next_options: Json = serde_json::from_str(
+            updated["task"]["request_options"].as_str().expect("request_options"),
+        )
+        .expect("json");
+        assert_eq!(next_options["timeoutMs"], 5555);
+        assert_eq!(updated["task"]["interval_seconds"], 3600, "未改动的排期保持");
+        assert_eq!(updated["task"]["notify_enabled"], 1);
+
+        // 用旧版本 t0 再 PUT（此时已是 t1）→ 409，current 是 t1 的新值。
+        let mut stale_body = create_body.clone();
+        stale_body["name"] = json!("过期同步");
+        stale_body["expected_updated_at"] = json!(t0);
+        let (status, stale) = fixture.put(&format!("/api/tasks/{task_id}"), stale_body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+        assert_eq!(stale["code"], "TASK_VERSION_CONFLICT");
+        assert_eq!(stale["current"]["updated_at"], t1);
+        assert_eq!(stale["current"]["name"], "固定值任务 v2");
+
+        // 不传 expected_updated_at：保持旧客户端行为，直接更新。
+        let mut old_style_update = create_body.clone();
+        old_style_update["name"] = json!("旧客户端更新");
+        let (status, old_updated) = fixture.put(&format!("/api/tasks/{task_id}"), old_style_update).await;
+        assert_eq!(status, StatusCode::OK, "{old_updated}");
+        assert_eq!(old_updated["task"]["name"], "旧客户端更新");
+
+        // 非法 expected_updated_at → 400；不存在任务 → 404。
+        let mut bad_expected = create_body.clone();
+        bad_expected["expected_updated_at"] = json!("not-a-number");
+        let (status, bad) = fixture.put(&format!("/api/tasks/{task_id}"), bad_expected).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(bad["code"], "INVALID_EXPECTED_UPDATED_AT");
+        let mut missing_body = create_body.clone();
+        missing_body["expected_updated_at"] = json!(1);
+        let (status, _) = fixture.put("/api/tasks/no-such-task", missing_body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // --- options 校验：非法类型/负超时 → 400 且 field 指向对应字段；旧任务未受影响。 ---
+        for (key, value, field) in [
+            ("request_options", json!("not-an-object"), "request_options"),
+            ("request_options", json!({ "timeoutMs": -1 }), "request_options"),
+            ("request_options", json!({ "timeoutMs": "fast" }), "request_options"),
+            ("precheck_options", json!([]), "precheck_options"),
+            ("notify_options", json!({ "insecure": "yes" }), "notify_options"),
+        ] {
+            let mut bad_body = create_body.clone();
+            bad_body[key] = value;
+            let (status, response) = fixture.post("/api/tasks", bad_body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+            assert_eq!(response["field"], field, "{response}");
+        }
+        let (_, still) = fixture.get(&format!("/api/tasks/{task_id}")).await;
+        assert_eq!(still["task"]["name"], "旧客户端更新");
+
+        // --- 旧客户端载荷完全兼容：curl 模式创建/更新，curl_command 保留，不写 options。 ---
+        let (status, legacy_created) = fixture
+            .post(
+                "/api/tasks",
+                json!({
+                    "name": "旧客户端任务",
+                    "curl": "curl 'http://127.0.0.1:1/old' -H 'X-Old: 1'",
+                    "schedule_kind": "interval",
+                    "interval_seconds": 60
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{legacy_created}");
+        let legacy_id = legacy_created["task"]["id"].as_str().expect("legacy id").to_string();
+        assert!(legacy_created["task"]["curl_command"].as_str().is_some());
+        assert_eq!(legacy_created["task"]["request_url"], "http://127.0.0.1:1/old");
+        let legacy_options: Json = serde_json::from_str(
+            legacy_created["task"]["request_options"].as_str().expect("options"),
+        )
+        .expect("json");
+        assert!(legacy_options.as_object().expect("object").is_empty(), "旧载荷不写请求选项：{legacy_options}");
+        let (status, legacy_updated) = fixture
+            .put(
+                &format!("/api/tasks/{legacy_id}"),
+                json!({
+                    "name": "旧客户端任务2",
+                    "curl": "curl 'http://127.0.0.1:1/old2'",
+                    "schedule_kind": "interval",
+                    "interval_seconds": 120
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{legacy_updated}");
+        assert_eq!(legacy_updated["task"]["name"], "旧客户端任务2");
+        assert_eq!(legacy_updated["task"]["request_url"], "http://127.0.0.1:1/old2");
+        assert_eq!(legacy_updated["task"]["interval_seconds"], 120);
+
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_draft_run_conditions_and_notify_gates_api() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let fixture = workspace_fixture(|config| {
+            config.request_timeout_ms = 5000;
+        })
+        .await;
+        let echo = spawn_api_echo(200, "ok".to_string(), 0).await;
+        let main_url = format!("{}/main", echo.base);
+        let notify_url = format!("{}/notify", echo.base);
+
+        // 普通调试：precheckEnabled=false 时即使 conditions 完全不满足也不执行条件；
+        // notifyEnabled=true 但未 sendNotify 时只演练、不真实通知。
+        let mut draft = workspace_draft(&main_url, "GET", &[("X-Gate", "1")], "", None);
+        draft["conditions"] = json!({
+            "weekdays": [0, 1, 2, 3, 4, 5, 6],
+            "timeStart": "00:00",
+            "timeEnd": "00:01",
+            "requireAc": true,
+            "requireNetwork": false,
+            "ipPattern": "203.0.113.99",
+            "dayType": "",
+            "expectStatus": "",
+            "expr": "{{missing}}",
+        });
+        draft["notifyEnabled"] = json!(true);
+        draft["notify"] = json!({
+            "schemaVersion": 1,
+            "method": "POST",
+            "url": notify_url,
+            "headers": [{ "id": "n1", "name": "X-Notify", "value": "1", "enabled": true }],
+            "body": { "kind": "raw", "text": "notify-body" },
+        });
+
+        let (status, preview_run) = fixture
+            .post(
+                "/api/test/run",
+                json!({ "mode": "draft", "draft": draft, "attemptId": "att-gate-1", "name": "演练" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{preview_run}");
+        assert_eq!(preview_run["sent"], true, "{preview_run}");
+        assert_eq!(preview_run["result"]["summary"]["status"], 200, "{preview_run}");
+        assert_eq!(
+            preview_run["result"]["summary"]["notifySent"], false,
+            "未 sendNotify 时不得真实发送通知：{preview_run}"
+        );
+        assert_eq!(echo.hit_count(), 1, "只发主请求：条件被禁用、通知只演练");
+        let (head, _) = echo.last().expect("main hit");
+        assert!(head.starts_with("GET /main HTTP/1.1"), "{head}");
+        let notify_step = preview_run["result"]["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .find(|step| step["key"] == "notify")
+            .expect("notify step")
+            .clone();
+        assert_eq!(notify_step["status"], "skip");
+        let notify_plan = &notify_step["request"];
+        assert_eq!(
+            notify_plan["url"], notify_url.as_str(),
+            "演练展示的是固定通知请求：{notify_step}"
+        );
+
+        // sendNotify=true 且 notifyEnabled：主请求 + 真实通知各一次，通知使用固定请求。
+        let (status, notified) = fixture
+            .post(
+                "/api/test/run",
+                json!({ "mode": "draft", "draft": draft, "attemptId": "att-gate-2", "sendNotify": true }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{notified}");
+        assert_eq!(notified["sent"], true, "{notified}");
+        assert_eq!(notified["result"]["summary"]["notifySent"], true, "{notified}");
+        assert_eq!(notified["result"]["summary"]["notifyStatus"], 200, "{notified}");
+        assert_eq!(echo.hit_count(), 3, "主请求 + 通知各一次");
+        let hits = echo.hits.lock().expect("hits").clone();
+        let notify_hit = hits
+            .iter()
+            .find(|(head, _)| head.starts_with("POST /notify HTTP/1.1"))
+            .expect("notify request received");
+        assert!(notify_hit.0.to_ascii_lowercase().contains("x-notify: 1"), "{}", notify_hit.0);
+        assert_eq!(notify_hit.1, "notify-body");
+
+        // 日志/旧 test_runs 仍为空：调试不写正式记录。
+        let log_count: i64 = jitter_core::db::with_connection(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM logs", [], |row| row.get(0))?)
+        })
+        .expect("count logs");
+        assert_eq!(log_count, 0, "调试试跑（含通知）不得写正式 logs");
+
+        // sendNotify=true 但 notifyEnabled=false：没有通知可发，只发主请求。
+        let mut no_notify = draft.clone();
+        no_notify["notifyEnabled"] = json!(false);
+        let (status, not_notified) = fixture
+            .post(
+                "/api/test/run",
+                json!({ "mode": "draft", "draft": no_notify, "attemptId": "att-gate-3", "sendNotify": true }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{not_notified}");
+        assert_eq!(not_notified["result"]["summary"]["notifySent"], false);
+        assert_eq!(echo.hit_count(), 4, "notifyEnabled=false 时不发送通知");
+
+        // 启用前置条件：使用固定的 precheck 请求；403 未命中 → 跳过主请求、sent=false、outcome=skipped。
+        let guard = spawn_api_echo(403, "denied".to_string(), 0).await;
+        let mut guarded = workspace_draft(&main_url, "GET", &[], "", None);
+        guarded["precheckEnabled"] = json!(true);
+        guarded["precheck"] = json!({
+            "schemaVersion": 1,
+            "method": "GET",
+            "url": format!("{}/guard", guard.base),
+        });
+        guarded["conditions"] = json!({ "expectStatus": "200" });
+        let (status, gated) = fixture
+            .post(
+                "/api/test/run",
+                json!({ "mode": "draft", "draft": guarded, "attemptId": "att-gate-precheck" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{gated}");
+        assert_eq!(gated["result"]["summary"]["skipped"], true, "{gated}");
+        assert_eq!(gated["sent"], false, "前置跳过时 sent 必须为 false：{gated}");
+        assert_eq!(guard.hit_count(), 1, "固定前置请求必须执行");
+        assert_eq!(echo.hit_count(), 4, "前置未通过时不得发送主请求");
+        let gated_id = gated["history_id"].as_str().expect("history id");
+        let (_, gated_detail) = fixture.get(&format!("/api/request-history/{gated_id}")).await;
+        assert_eq!(gated_detail["item"]["outcome"], "skipped", "{gated_detail}");
+        assert_eq!(gated_detail["item"]["sent"], false);
+        assert_eq!(gated_detail["item"]["skipped"], true);
+
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_draft_history_write_failure_keeps_result_and_never_resends() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let fixture = workspace_fixture(|config| {
+            config.request_timeout_ms = 5000;
+        })
+        .await;
+        let echo = spawn_api_echo(200, "ok".to_string(), 0).await;
+        let target = format!("{}/echo", echo.base);
+        let draft = workspace_draft(&target, "GET", &[("X-Fail", "1")], "", None);
+
+        // 1) 占位插入失败：仍发送一次、返回 history_saved=false 与明确错误，HTTP 200。
+        jitter_core::db::with_connection(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_history_insert BEFORE INSERT ON request_history
+                 BEGIN SELECT RAISE(ABORT, 'synthetic history insert failure'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("create insert failure trigger");
+        let (status, no_placeholder) = fixture
+            .post(
+                "/api/test/run",
+                json!({ "mode": "draft", "draft": draft, "attemptId": "att-placeholder-fail" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{no_placeholder}");
+        assert_eq!(no_placeholder["history_saved"], false, "{no_placeholder}");
+        assert_eq!(no_placeholder["sent"], true, "已发出主请求必须明确 sent=true：{no_placeholder}");
+        assert_eq!(no_placeholder["history_id"], "", "无占位记录时 history_id 为空串");
+        assert!(
+            no_placeholder["history_error"].as_str().unwrap_or_default().contains("历史"),
+            "{no_placeholder}"
+        );
+        assert_eq!(no_placeholder["result"]["summary"]["status"], 200, "结果必须保留：{no_placeholder}");
+        assert_eq!(echo.hit_count(), 1, "留档失败不得自动重发（只发送一次）");
+        jitter_core::db::with_connection(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_history_insert;")?;
+            Ok(())
+        })
+        .expect("drop insert trigger");
+
+        // 2) 收尾写入失败：占位记录保留为 pending；HTTP 200 + result 保留 + sent=true。
+        jitter_core::db::with_connection(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_history_finish BEFORE UPDATE ON request_history
+                 WHEN NEW.finished_at IS NOT NULL
+                 BEGIN SELECT RAISE(ABORT, 'synthetic history finish failure'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("create finish failure trigger");
+        let (status, unsaved) = fixture
+            .post(
+                "/api/test/run",
+                json!({ "mode": "draft", "draft": draft, "attemptId": "att-finish-fail", "name": "留档失败" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{unsaved}");
+        assert_eq!(unsaved["history_saved"], false, "{unsaved}");
+        assert_eq!(unsaved["sent"], true, "{unsaved}");
+        let unsaved_id = unsaved["history_id"].as_str().expect("history id").to_string();
+        assert!(!unsaved_id.is_empty(), "占位记录存在时仍返回 history_id");
+        assert!(
+            unsaved["history_error"].as_str().unwrap_or_default().contains("保存调试历史失败"),
+            "{unsaved}"
+        );
+        assert_eq!(unsaved["result"]["summary"]["status"], 200, "留档失败不得丢结果：{unsaved}");
+        assert_eq!(echo.hit_count(), 2, "留档失败不得回滚/重发已发出的请求");
+        let (_, pending) = fixture.get(&format!("/api/request-history/{unsaved_id}")).await;
+        assert!(pending["item"]["finishedAt"].is_null(), "{pending}");
+        assert_eq!(pending["item"]["outcome"], "pending");
+        jitter_core::db::with_connection(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_history_finish;")?;
+            Ok(())
+        })
+        .expect("drop finish trigger");
+
+        // 3) 模拟重启：pending 记录被标 interrupted（不自动补发）；同 attemptId 重试返回
+        //    409 ATTEMPT_INTERRUPTED（不能把空 summary 伪装成已完成 duplicate），需换新 attemptId。
+        let db_path = fixture.dir.join("app.db").to_string_lossy().to_string();
+        jitter_core::db::close_db();
+        jitter_core::db::init_db(Some(&db_path)).expect("restart after crash");
+        let (_, recovered) = fixture.get(&format!("/api/request-history/{unsaved_id}")).await;
+        assert_eq!(recovered["item"]["outcome"], "interrupted", "{recovered}");
+        assert_eq!(recovered["item"]["sent"], false);
+        assert_eq!(
+            recovered["item"]["error"],
+            "程序异常退出，结果未知；不会自动补发"
+        );
+        let (status, retry) = fixture
+            .post(
+                "/api/test/run",
+                json!({ "mode": "draft", "draft": draft, "attemptId": "att-finish-fail" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "中断的 attempt 不得再返回「成功 duplicate」：{retry}");
+        assert_eq!(retry["code"], "ATTEMPT_INTERRUPTED", "{retry}");
+        assert_eq!(retry["attemptId"], "att-finish-fail");
+        assert_eq!(retry["history_id"], unsaved_id.as_str());
+        assert_eq!(retry["outcome"], "interrupted");
+        assert_eq!(retry["sent"], false);
+        assert!(retry["error"].as_str().unwrap_or_default().contains("新的 attemptId"), "{retry}");
+        assert_eq!(echo.hit_count(), 2, "已中断的 attempt 不得自动补发或重复发送");
+        assert!(retry.get("result").is_none(), "不得伪造空 summary 的成功结果：{retry}");
+        let (_, still_interrupted) = fixture.get(&format!("/api/request-history/{unsaved_id}")).await;
+        assert_eq!(still_interrupted["item"]["outcome"], "interrupted", "重试不得改写已中断历史");
+        assert!(still_interrupted["item"]["finishedAt"].is_number());
+
+        // 换新 attemptId 才能重试：正常发送一次并生成新历史。
+        let (status, fresh_retry) = fixture
+            .post(
+                "/api/test/run",
+                json!({ "mode": "draft", "draft": draft, "attemptId": "att-finish-fail-retry" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{fresh_retry}");
+        assert_eq!(fresh_retry["sent"], true, "{fresh_retry}");
+        assert_eq!(fresh_retry["history_saved"], true, "{fresh_retry}");
+        assert_eq!(echo.hit_count(), 3, "新 attemptId 正常发送一次");
+        assert_ne!(
+            fresh_retry["history_id"].as_str().expect("new history id"),
+            unsaved_id.as_str(),
+            "新 attemptId 生成新历史，不覆盖中断记录"
+        );
+
+        // 4) 已完成但 summary 缺失/损坏的记录：同样不能冒充可复用的已完成结果。
+        let empty_summary_id = "history-empty-summary";
+        jitter_core::db::insert_request_history_pending(&jitter_core::db::RequestHistoryPending {
+            id: empty_summary_id.to_string(),
+            attempt_id: "att-empty-summary".to_string(),
+            created_at: executor::now_ms(),
+            source: "debug".to_string(),
+            task_id: None,
+            saved_request_id: None,
+            name: "空摘要".to_string(),
+            method: "GET".to_string(),
+            url: target.clone(),
+            draft_json: "{}".to_string(),
+            variable_snapshot_json: "{}".to_string(),
+        })
+        .expect("seed empty summary history");
+        jitter_core::db::finish_request_history(
+            empty_summary_id,
+            &jitter_core::db::RequestHistoryFinish {
+                finished_at: executor::now_ms(),
+                method: "GET".to_string(),
+                url: target.clone(),
+                status: Some(200),
+                duration_ms: Some(1),
+                sent: true,
+                matched: Some(true),
+                skipped: false,
+                outcome: "success".to_string(),
+                error: None,
+                draft_json: "{}".to_string(),
+                variable_snapshot_json: "{}".to_string(),
+                resolved_json: "{}".to_string(),
+                summary_json: "{}".to_string(),
+                steps_json: "[]".to_string(),
+                response_body: None,
+                response_headers_json: None,
+                request_headers_json: None,
+                request_body: None,
+                truncated: false,
+                body_bytes: 0,
+                steps_bytes: 2,
+            },
+        )
+        .expect("seed empty summary finish");
+        let (status, empty_retry) = fixture
+            .post(
+                "/api/test/run",
+                json!({ "mode": "draft", "draft": draft, "attemptId": "att-empty-summary" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{empty_retry}");
+        assert_eq!(empty_retry["code"], "ATTEMPT_INTERRUPTED", "{empty_retry}");
+        assert_eq!(empty_retry["history_id"], empty_summary_id);
+        assert!(empty_retry["error"].as_str().unwrap_or_default().contains("缺失"), "{empty_retry}");
+        assert_eq!(echo.hit_count(), 3, "结果缺失的 attempt 同样不得自动重发");
+
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_history_pending_is_protected_from_cleanup_and_delete_api() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let fixture = workspace_fixture(|_| {}).await;
+        let now = executor::now_ms();
+        let old = now - 500 * DAY_MS;
+
+        // 在途 pending（旧时间，命中任何时间/全量清理条件）+ 已完成旧记录。
+        jitter_core::db::insert_request_history_pending(&jitter_core::db::RequestHistoryPending {
+            id: "pending-protected".to_string(),
+            attempt_id: "att-pending-protected".to_string(),
+            created_at: old,
+            source: "debug".to_string(),
+            task_id: None,
+            saved_request_id: None,
+            name: "在途请求".to_string(),
+            method: "GET".to_string(),
+            url: "http://127.0.0.1:1/inflight".to_string(),
+            draft_json: "{}".to_string(),
+            variable_snapshot_json: "{}".to_string(),
+        })
+        .expect("seed pending");
+        seed_workspace_history("finished-old", old + 10, "success", false, "debug", None);
+
+        // 预览：pending 不计入 count / pinnedExcluded（既非待删，也非置顶排除）。
+        let (status, preview) = fixture
+            .post(
+                "/api/request-history/cleanup/preview",
+                json!({ "all": true, "includePinned": true }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["count"], 1, "pending 不进入清理范围：{preview}");
+        assert_eq!(preview["pinnedExcluded"], 0);
+        assert_eq!(preview["oldestCreatedAt"], old + 10);
+        let (_, preview_default) = fixture.post("/api/request-history/cleanup/preview", json!({})).await;
+        assert_eq!(preview_default["count"], 1, "默认 keepDays 口径同样排除 pending：{preview_default}");
+        assert_eq!(preview_default["pinnedExcluded"], 0);
+
+        // 单条 DELETE 碰到 pending：409 ATTEMPT_IN_PROGRESS，记录仍在。
+        let (status, refused) = fixture.delete("/api/request-history/pending-protected").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "ATTEMPT_IN_PROGRESS");
+        let (status, pending_detail) = fixture.get("/api/request-history/pending-protected").await;
+        assert_eq!(status, StatusCode::OK, "{pending_detail}");
+        assert_eq!(pending_detail["item"]["outcome"], "pending");
+        assert!(pending_detail["item"]["finishedAt"].is_null());
+
+        // 清理（all + includePinned）只删已完成旧记录；pending 保留。
+        let (status, cleaned) = fixture
+            .post(
+                "/api/request-history/cleanup",
+                json!({ "all": true, "includePinned": true }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{cleaned}");
+        assert_eq!(cleaned["deleted"], 1);
+        assert_eq!(cleaned["pinnedExcluded"], 0);
+        let (status, _) = fixture.get("/api/request-history/pending-protected").await;
+        assert_eq!(status, StatusCode::OK, "pending 不得被清理");
+        let (old_status, old_gone) = fixture.get("/api/request-history/finished-old").await;
+        assert_eq!(old_status, StatusCode::NOT_FOUND, "已完成旧记录应已被清理：{old_gone}");
+
+        // 在途记录收尾仍能正常留档（占位没被清理）；完成后恢复常规删除规则。
+        jitter_core::db::finish_request_history(
+            "pending-protected",
+            &jitter_core::db::RequestHistoryFinish {
+                finished_at: executor::now_ms(),
+                method: "GET".to_string(),
+                url: "http://127.0.0.1:1/inflight".to_string(),
+                status: Some(200),
+                duration_ms: Some(5),
+                sent: true,
+                matched: Some(true),
+                skipped: false,
+                outcome: "success".to_string(),
+                error: None,
+                draft_json: "{}".to_string(),
+                variable_snapshot_json: "{}".to_string(),
+                resolved_json: "{}".to_string(),
+                summary_json: "{\"matched\":true}".to_string(),
+                steps_json: "[]".to_string(),
+                response_body: Some("ok".to_string()),
+                response_headers_json: None,
+                request_headers_json: None,
+                request_body: None,
+                truncated: false,
+                body_bytes: 2,
+                steps_bytes: 2,
+            },
+        )
+        .expect("finish pending after cleanup");
+        let (_, finished) = fixture.get("/api/request-history/pending-protected").await;
+        assert_eq!(finished["item"]["outcome"], "success", "占位未被清理，收尾必须成功：{finished}");
+        let (status, deleted) = fixture.delete("/api/request-history/pending-protected").await;
+        assert_eq!(status, StatusCode::OK, "{deleted}");
+        assert_eq!(deleted["ok"], true);
+        let (status, _) = fixture.get("/api/request-history/pending-protected").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_task_scheduler_writeback_and_updated_at_monotonic_api() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let fixture = workspace_fixture(|_| {}).await;
+        // 本测试必须让调度器真实运行（不先 stop）：schedule_new_task 会写回 next_run_at/updated_at。
+        scheduler::start().await.expect("start scheduler");
+
+        // 创建：响应必须在 schedule_new_task 写回之后回读当前 DB 版本。
+        let (status, created) = fixture
+            .post(
+                "/api/tasks",
+                test_input_body("调度回读", "curl http://127.0.0.1:1/echo"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let task_id = created["task"]["id"].as_str().expect("task id").to_string();
+        let t_created = created["task"]["updated_at"].as_i64().expect("created updated_at");
+        let db_created = jitter_core::db::get_task(&task_id).expect("read").expect("task exists");
+        assert_eq!(
+            t_created, db_created.updated_at,
+            "创建响应 updated_at 必须等于调度器写回后的 DB 当前版本"
+        );
+        assert_eq!(
+            created["task"]["next_run_at"].as_i64(),
+            db_created.next_run_at,
+            "创建响应 next_run_at 必须等于 DB 当前值"
+        );
+        assert!(db_created.next_run_at.is_some(), "调度器应已写回 next_run_at");
+
+        // 用创建响应里的 updated_at 立刻 PUT：不得立刻冲突（B3）。
+        let mut body = test_input_body("调度回读 v2", "curl http://127.0.0.1:1/echo2");
+        body["expected_updated_at"] = json!(t_created);
+        let (status, updated) = fixture.put(&format!("/api/tasks/{task_id}"), body).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "用创建响应的 updated_at 立刻同步不得冲突：{updated}"
+        );
+        let t_put = updated["task"]["updated_at"].as_i64().expect("put updated_at");
+        assert!(
+            t_put > t_created,
+            "PUT 响应 updated_at 必须严格递增（{t_created} → {t_put}）"
+        );
+        let db_after_put = jitter_core::db::get_task(&task_id).expect("read").expect("task exists");
+        assert_eq!(
+            t_put, db_after_put.updated_at,
+            "PUT 响应 updated_at 必须等于调度器写回后的 DB 当前版本"
+        );
+        assert_eq!(
+            updated["task"]["next_run_at"].as_i64(),
+            db_after_put.next_run_at,
+            "PUT 响应 next_run_at 必须等于 DB 当前值"
+        );
+        assert!(db_after_put.next_run_at.is_some());
+
+        // 再用上一次 PUT 响应的 updated_at 立刻 PUT：同样不得冲突且继续严格递增。
+        let mut body2 = test_input_body("调度回读 v3", "curl http://127.0.0.1:1/echo3");
+        body2["expected_updated_at"] = json!(t_put);
+        let (status, updated2) = fixture.put(&format!("/api/tasks/{task_id}"), body2).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "连续 PUT 使用上次响应版本不得冲突：{updated2}"
+        );
+        let t_put2 = updated2["task"]["updated_at"].as_i64().expect("put2 updated_at");
+        assert!(t_put2 > t_put, "连续 PUT 的 updated_at 必须严格递增（{t_put} → {t_put2}）");
+        let db_after_put2 = jitter_core::db::get_task(&task_id).expect("read").expect("task exists");
+        assert_eq!(t_put2, db_after_put2.updated_at);
+        assert_eq!(
+            updated2["task"]["next_run_at"].as_i64(),
+            db_after_put2.next_run_at
+        );
+
+        // 用旧版本 PUT：409 TASK_VERSION_CONFLICT，current 必须是调度器写回后的最新版本；不发生写入。
+        let mut stale = test_input_body("过期同步", "curl http://127.0.0.1:1/stale");
+        stale["expected_updated_at"] = json!(t_created);
+        let (status, conflict) = fixture.put(&format!("/api/tasks/{task_id}"), stale).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(conflict["code"], "TASK_VERSION_CONFLICT");
+        assert_eq!(
+            conflict["current"]["updated_at"], t_put2,
+            "current 必须是调度器写回后的最新版本"
+        );
+        assert_eq!(conflict["current"]["name"], "调度回读 v3");
+        let (_, after_conflict) = fixture.get(&format!("/api/tasks/{task_id}")).await;
+        assert_eq!(after_conflict["task"]["updated_at"], t_put2, "冲突后不得改写 updated_at");
+        assert_eq!(after_conflict["task"]["name"], "调度回读 v3", "冲突后不得有部分写入");
+
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_saved_request_environment_reference_api() {
+        let _serial = TEST_CONFIG_LOCK.lock().await;
+        let fixture = workspace_fixture(|_| {}).await;
+        let env_draft = |env: Option<&str>, url: &str| workspace_draft(url, "GET", &[], "", env);
+
+        let (_, created_env) = fixture
+            .post("/api/request-environments", json!({ "name": "引用环境" }))
+            .await;
+        let env_id = created_env["environment"]["id"].as_str().expect("env id").to_string();
+
+        // 创建：draft 引用不存在环境 → 400 ENVIRONMENT_NOT_FOUND，field 指向草稿环境引用，不落库。
+        let (status, bad) = fixture
+            .post(
+                "/api/saved-requests",
+                json!({ "name": "坏环境", "draft": env_draft(Some("env-missing"), "http://127.0.0.1:1/users") }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(bad["code"], "ENVIRONMENT_NOT_FOUND");
+        assert_eq!(bad["field"], "draft.http.environmentId");
+        let (_, listed) = fixture.get("/api/saved-requests").await;
+        assert!(
+            listed["items"].as_array().expect("items").is_empty(),
+            "被拒绝的创建不得落库：{listed}"
+        );
+
+        // 引用现存环境：允许创建。
+        let (status, ok) = fixture
+            .post(
+                "/api/saved-requests",
+                json!({ "name": "引用环境", "draft": env_draft(Some(&env_id), "{{baseUrl}}/users") }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{ok}");
+        let saved_id = ok["item"]["id"].as_str().expect("saved id").to_string();
+        assert_eq!(ok["item"]["version"], 1);
+
+        // 更新：新草稿引用不存在环境 → 400，版本/草稿不变。
+        let (status, bad_update) = fixture
+            .put(
+                &format!("/api/saved-requests/{saved_id}"),
+                json!({ "version": 1, "draft": env_draft(Some("env-missing"), "http://127.0.0.1:1/other") }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_update}");
+        assert_eq!(bad_update["code"], "ENVIRONMENT_NOT_FOUND");
+        assert_eq!(bad_update["field"], "draft.http.environmentId");
+        let (_, unchanged) = fixture.get(&format!("/api/saved-requests/{saved_id}")).await;
+        assert_eq!(unchanged["item"]["version"], 1, "被拒绝的更新不得 bump version");
+        assert_eq!(unchanged["item"]["draft"]["http"]["environmentId"], env_id.as_str());
+
+        // 环境被 force 删除：引用草稿置空、version+1。
+        let (status, forced) = fixture
+            .delete(&format!("/api/request-environments/{env_id}?force=true"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{forced}");
+        assert_eq!(forced["affectedRequests"], 1);
+        let (_, after_delete) = fixture.get(&format!("/api/saved-requests/{saved_id}")).await;
+        assert_eq!(after_delete["item"]["version"], 2);
+        assert!(after_delete["item"]["draft"]["http"]["environmentId"].is_null());
+
+        // 删除后再用旧环境 id 保存 → 400 ENVIRONMENT_NOT_FOUND（不允许悬挂引用/静默回退全局变量）。
+        let (status, stale) = fixture
+            .put(
+                &format!("/api/saved-requests/{saved_id}"),
+                json!({ "version": 2, "draft": env_draft(Some(&env_id), "{{baseUrl}}/users") }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{stale}");
+        assert_eq!(stale["code"], "ENVIRONMENT_NOT_FOUND");
+        let (_, still) = fixture.get(&format!("/api/saved-requests/{saved_id}")).await;
+        assert_eq!(still["item"]["version"], 2);
+        assert!(still["item"]["draft"]["http"]["environmentId"].is_null());
+
+        // 并发删除环境 vs 保存引用：两种先后顺序都只能得到一致结果（不产生悬挂引用）。
+        let (_, created_env) = fixture
+            .post("/api/request-environments", json!({ "name": "并发环境" }))
+            .await;
+        let race_env = created_env["environment"]["id"].as_str().expect("race env id").to_string();
+        let (_, race_saved) = fixture
+            .post(
+                "/api/saved-requests",
+                json!({ "name": "并发接口", "draft": env_draft(None, "http://127.0.0.1:1/race") }),
+            )
+            .await;
+        let race_saved_id = race_saved["item"]["id"].as_str().expect("race saved id").to_string();
+        let race_saved_path = format!("/api/saved-requests/{race_saved_id}");
+        let race_env_delete_path = format!("/api/request-environments/{race_env}?force=true");
+        let put_future = fixture.put(
+            &race_saved_path,
+            json!({ "version": 1, "draft": env_draft(Some(&race_env), "{{baseUrl}}/race") }),
+        );
+        let delete_future = fixture.delete(&race_env_delete_path);
+        let ((put_status, put_body), (delete_status, delete_body)) = tokio::join!(put_future, delete_future);
+        assert_eq!(delete_status, StatusCode::OK, "force 删除应成功：{delete_body}");
+        let (_, race_final) = fixture.get(&format!("/api/saved-requests/{race_saved_id}")).await;
+        if put_status == StatusCode::OK {
+            assert_eq!(put_body["item"]["version"], 2, "保存先成功（草稿引用 race_env）：{put_body}");
+            assert_eq!(
+                race_final["item"]["version"], 3,
+                "随后 force 删除应清空引用并 bump version：{race_final}"
+            );
+            assert!(race_final["item"]["draft"]["http"]["environmentId"].is_null(), "最终不得悬挂环境引用：{race_final}");
+        } else {
+            assert_eq!(put_status, StatusCode::BAD_REQUEST, "删除先发生时应返回 400：{put_body}");
+            assert_eq!(put_body["code"], "ENVIRONMENT_NOT_FOUND");
+            assert_eq!(race_final["item"]["version"], 1, "被拒绝保存不得 bump version：{race_final}");
+            assert!(race_final["item"]["draft"]["http"]["environmentId"].is_null());
+        }
+        let (_, envs) = fixture.get("/api/request-environments").await;
+        assert!(
+            envs["environments"]
+                .as_array()
+                .expect("envs")
+                .iter()
+                .all(|environment| environment["id"] != race_env.as_str()),
+            "race 环境应已删除：{envs}"
+        );
+
+        fixture.finish().await;
     }
 }

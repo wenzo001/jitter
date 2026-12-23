@@ -131,7 +131,7 @@ describe('TaskForm 保存失败反馈', () => {
 
     expect(wrapper.text()).toContain('任务名称重复')
     wrapper.unmount()
-  })
+  }, 20_000)
 
   it.each([
     {

@@ -25,6 +25,8 @@ export interface TaskFormModel {
   method: string
   headers: string
   body: string
+  /** 任务保存的请求高级选项（JSON 文本，'{}' / '' 表示默认）。 */
+  requestOptions: string
   scheduleKind: 'daily' | 'interval'
   dailyMode: 'range' | 'exact' | 'jitter'
   windowStart: string
@@ -38,12 +40,15 @@ export interface TaskFormModel {
   runOnStartup: boolean
   notifyEnabled: boolean
   notifyCurl: string
+  notifyOptions: string
   expectStatus: string
   expectBody: string
   expectExpr: string
   /** 这个任务的日志保留天数：null = 跟随全局设置，0 = 永久保留。 */
   logRetentionDays: number | null
   conditions: ConditionModel
+  /** 前置请求的高级选项（JSON 文本）。 */
+  precheckOptions: string
 }
 
 /** 表单通用错误表：key 与字段绑定，提交时定位第一个错误。 */
@@ -107,6 +112,7 @@ export function emptyFormModel(): TaskFormModel {
     method: 'GET',
     headers: '',
     body: '',
+    requestOptions: '',
     scheduleKind: 'daily',
     dailyMode: 'range',
     windowStart: '',
@@ -120,11 +126,13 @@ export function emptyFormModel(): TaskFormModel {
     runOnStartup: false,
     notifyEnabled: false,
     notifyCurl: '',
+    notifyOptions: '',
     expectStatus: '',
     expectBody: '',
     expectExpr: '',
     logRetentionDays: null,
     conditions: emptyCondition(),
+    precheckOptions: '',
   }
 }
 
@@ -168,9 +176,11 @@ export function formModelFromTask(task: Task): TaskFormModel {
   model.method = task.request_method ?? 'GET'
   model.headers = headersToText(task.request_headers)
   model.body = task.request_body ?? ''
+  model.requestOptions = normalizeOptionsText(task.request_options)
 
   model.notifyEnabled = task.notify_enabled === 1
   model.notifyCurl = task.notify_curl_command ?? ''
+  model.notifyOptions = normalizeOptionsText(task.notify_options)
   model.expectStatus =
     task.expect_status === null || task.expect_status === undefined ? '' : String(task.expect_status)
   model.expectBody = task.expect_body ?? ''
@@ -181,5 +191,19 @@ export function formModelFromTask(task: Task): TaskFormModel {
       ? null
       : task.log_retention_days
   model.conditions = conditionFromTask(task)
+  model.precheckOptions = normalizeOptionsText(task.precheck_options)
   return model
+}
+
+function normalizeOptionsText(raw: string | null | undefined): string {
+  if (!raw) return ''
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed === '{}') return ''
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return ''
+    return Object.keys(parsed).length ? JSON.stringify(parsed) : ''
+  } catch {
+    return ''
+  }
 }

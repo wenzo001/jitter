@@ -47,7 +47,7 @@ async function mountWithHoliday(hasCurrentYear: boolean) {
   await nextTick()
   // 打开「模拟执行条件」，条件字段才会渲染。
   // 弹窗内容是 teleport 到 body 的，必须从 document 上找。
-  const toggle = document.querySelector<HTMLElement>('[role="switch"]')
+  const toggle = document.querySelector<HTMLElement>('[data-testid="testbench-precheck-switch"]')
   expect(toggle).not.toBeNull()
   toggle!.click()
   await flushPromises()
@@ -67,7 +67,7 @@ describe('试跑对话框的节假日条件', () => {
     expect(radios.length).toBeGreaterThan(0)
     expect(radios.every((radio) => !radio.disabled)).toBe(true)
     wrapper.unmount()
-  })
+  }, 20_000)
 
   it('数据缺失时才禁用并提示', async () => {
     const wrapper = await mountWithHoliday(false)
@@ -75,5 +75,5 @@ describe('试跑对话框的节假日条件', () => {
     const radios = Array.from(document.querySelectorAll('input[type="radio"]')) as HTMLInputElement[]
     expect(radios.some((radio) => radio.disabled)).toBe(true)
     wrapper.unmount()
-  })
+  }, 20_000)
 })

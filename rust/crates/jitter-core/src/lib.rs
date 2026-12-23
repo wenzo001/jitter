@@ -17,6 +17,7 @@ pub mod logging;
 pub mod metrics;
 pub mod curl_parser;
 pub mod probe;
+pub mod request_draft;
 pub mod schedule;
 pub mod system;
 pub mod testbench;

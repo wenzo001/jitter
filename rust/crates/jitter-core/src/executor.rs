@@ -944,6 +944,24 @@ pub async fn execute_request(
     timeout_cap: Option<i64>,
 ) -> ExecutedRequest {
     let config = get_active_config();
+    execute_request_with_limit(
+        request,
+        cancel,
+        timeout_cap,
+        config.log_body_limit_bytes,
+    )
+    .await
+}
+
+/// 与 `execute_request` 完全同一条传输链路，只把响应体上限显式传入：
+/// 正式执行/旧试跑继续用 `logBodyLimitBytes`，草稿试跑用 `debugBodyLimitBytes`。
+pub async fn execute_request_with_limit(
+    request: &crate::types::RequestSpec,
+    cancel: &CancellationToken,
+    timeout_cap: Option<i64>,
+    body_limit: usize,
+) -> ExecutedRequest {
+    let config = get_active_config();
     let mut options = request.options.clone().unwrap_or_default();
     apply_timeout_cap(&mut options, timeout_cap);
     let headers_text = Json::Object(request.headers.clone()).to_string();
@@ -958,7 +976,7 @@ pub async fn execute_request(
         cancel,
         &options,
         config.request_timeout_ms,
-        config.log_body_limit_bytes,
+        body_limit,
         default_insecure,
     )
     .await
@@ -982,6 +1000,32 @@ pub async fn execute_test_request(request: &crate::types::RequestSpec) -> TestRe
         request,
         &CancellationToken::new(),
         Some(TEST_REQUEST_TIMEOUT_MS),
+    )
+    .await;
+    let headers = result
+        .headers_json
+        .and_then(|text| serde_json::from_str::<JsonMap<String, Json>>(&text).ok());
+    TestRequestOutcome {
+        status: result.status,
+        headers,
+        body: result.body,
+        truncated: result.truncated,
+        error: result.error,
+        aborted: result.aborted,
+        duration_ms: result.duration_ms,
+    }
+}
+
+/// 草稿试跑入口：与 `execute_test_request` 同超时上限/同传输链路，响应体上限可单独配置。
+pub async fn execute_test_request_with_limit(
+    request: &crate::types::RequestSpec,
+    body_limit: usize,
+) -> TestRequestOutcome {
+    let result = execute_request_with_limit(
+        request,
+        &CancellationToken::new(),
+        Some(TEST_REQUEST_TIMEOUT_MS),
+        body_limit,
     )
     .await;
     let headers = result

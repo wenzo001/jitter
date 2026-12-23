@@ -239,6 +239,102 @@ CREATE TABLE IF NOT EXISTS view_templates (
   created_at  INTEGER NOT NULL,
   updated_at  INTEGER NOT NULL
 );
+
+-- 接口调试工作区（2026-12-21）：只做加法。旧表 tasks / logs / test_runs 结构不变，
+-- 新历史表与 logs 完全隔离（调试不写正式日志，删除任务也不删独立调试历史）。
+CREATE TABLE IF NOT EXISTS request_collections (
+  id         TEXT PRIMARY KEY,
+  name       TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS saved_requests (
+  id            TEXT PRIMARY KEY,
+  collection_id TEXT,
+  name          TEXT NOT NULL,
+  notes         TEXT NOT NULL DEFAULT '',
+  method        TEXT NOT NULL,
+  url           TEXT NOT NULL,
+  draft_json    TEXT NOT NULL,
+  version       INTEGER NOT NULL DEFAULT 1,
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_saved_requests_collection_updated
+  ON saved_requests(collection_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_saved_requests_updated
+  ON saved_requests(updated_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS request_environments (
+  id         TEXT PRIMARY KEY,
+  name       TEXT NOT NULL,
+  version    INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS request_variables (
+  id             TEXT PRIMARY KEY,
+  scope          TEXT NOT NULL CHECK(scope IN ('global','environment')),
+  environment_id TEXT,
+  name           TEXT NOT NULL,
+  value          TEXT NOT NULL,
+  value_type     TEXT NOT NULL DEFAULT 'string',
+  sort_order     INTEGER NOT NULL DEFAULT 0,
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL
+);
+-- 名称唯一性：全局 (scope='global') 与每个环境分别唯一。SQLite 的 NULL 不参与唯一，
+-- 所以用表达式索引把 environment_id 的 NULL 归一成空串（与 TS 端约定一致）。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_request_variables_unique
+  ON request_variables(scope, COALESCE(environment_id,''), name);
+CREATE INDEX IF NOT EXISTS idx_request_variables_scope
+  ON request_variables(scope, environment_id, sort_order, created_at);
+
+CREATE TABLE IF NOT EXISTS request_history (
+  id                      TEXT PRIMARY KEY,
+  attempt_id              TEXT NOT NULL UNIQUE,
+  created_at              INTEGER NOT NULL,
+  finished_at             INTEGER,
+  source                  TEXT NOT NULL,
+  task_id                 TEXT,
+  saved_request_id        TEXT,
+  name                    TEXT NOT NULL DEFAULT '',
+  method                  TEXT NOT NULL DEFAULT '',
+  url                     TEXT NOT NULL DEFAULT '',
+  status                  INTEGER,
+  duration_ms             INTEGER,
+  sent                    INTEGER NOT NULL DEFAULT 0,
+  matched                 INTEGER,
+  skipped                 INTEGER NOT NULL DEFAULT 0,
+  outcome                 TEXT NOT NULL DEFAULT 'pending',
+  error                   TEXT,
+  pinned_at               INTEGER,
+  draft_json              TEXT NOT NULL DEFAULT '{}',
+  variable_snapshot_json  TEXT NOT NULL DEFAULT '{}',
+  resolved_json           TEXT NOT NULL DEFAULT '{}',
+  summary_json            TEXT NOT NULL DEFAULT '{}',
+  steps_json              TEXT NOT NULL DEFAULT '[]',
+  response_body           TEXT,
+  response_headers_json   TEXT,
+  request_headers_json    TEXT,
+  request_body            TEXT,
+  truncated               INTEGER NOT NULL DEFAULT 0,
+  body_bytes              INTEGER NOT NULL DEFAULT 0,
+  steps_bytes             INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_request_history_created
+  ON request_history(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_request_history_pinned
+  ON request_history(pinned_at DESC, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_request_history_task
+  ON request_history(task_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_request_history_saved_request
+  ON request_history(saved_request_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_request_history_source
+  ON request_history(source, created_at DESC);
 "#;
 
 // ---------------------------------------------------------------------------
@@ -1127,6 +1223,8 @@ pub fn init_db(path: Option<&str>) -> Result<(), DbError> {
         migrate(&tx, legacy)?;
         // 内置展示模板：只补缺，不覆盖用户改动（INSERT OR IGNORE）。
         seed_builtin_templates(&tx)?;
+        // 上次进程异常退出时尚未收尾的调试历史：标为 interrupted，绝不自动补发。
+        recover_interrupted_request_history(&tx, chrono::Utc::now().timestamp_millis())?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
     }
@@ -1281,12 +1379,25 @@ pub fn update_task_config(
     input: &NewTaskInput,
     now: i64,
 ) -> Result<Option<TaskRow>, DbError> {
+    with_db(|conn, _| update_task_row(conn, id, input, now))?;
+    get_task(id)
+}
+
+/// 任务更新共用的 UPDATE（保持旧 `update_task_config` 的列集合与写入语义）。
+/// 调用方必须已持有数据库连接锁。
+fn update_task_row(
+    conn: &Connection,
+    id: &str,
+    input: &NewTaskInput,
+    now: i64,
+) -> Result<(), DbError> {
+    // updated_at 单调：同一毫秒内的多次更新也必须严格递增（客户端用旧值同步时会立即冲突）。
+    let updated_at = next_task_updated_at(conn, id, now)?;
     let columns = task_columns(input);
     let notify = columns.notify.as_ref();
     let precheck = columns.precheck.as_ref();
-    with_db(|conn, _| {
-        conn.execute(
-            "UPDATE tasks SET
+    conn.execute(
+        "UPDATE tasks SET
               name = ?1, curl_command = ?2, request_url = ?3, request_method = ?4, request_headers = ?5,
               request_body = ?6, request_options = ?7, window_start = ?8, window_end = ?9,
               daily_jitter_minutes = ?10, schedule_kind = ?11, interval_seconds = ?12,
@@ -1304,65 +1415,79 @@ pub fn update_task_config(
               view_enabled = ?43, view_template_id = ?44, view_template = ?45, view_card_fields = ?46,
               updated_at = ?47
              WHERE id = ?48",
-            params![
-                input.name,
-                input.curl_command,
-                input.request.url,
-                input.request.method,
-                input.request.headers.clone().unwrap_or_else(|| "{}".into()),
-                input.request.body,
-                input.request.options.clone().unwrap_or_else(|| "{}".into()),
-                input.window_start,
-                input.window_end,
-                input.daily_jitter_minutes.unwrap_or(0),
-                input.schedule_kind.clone().unwrap_or_else(|| "daily".into()),
-                input.interval_seconds,
-                input.interval_jitter_seconds.unwrap_or(0),
-                input.interval_start_at,
-                columns.notify_enabled,
-                if columns.notify_enabled == 1 { input.notify_curl_command.clone() } else { None },
-                notify.map(|request| request.url.clone()),
-                notify.map(|request| request.method.clone()),
-                notify.map(|request| request.headers.clone().unwrap_or_else(|| "{}".into())),
-                notify.and_then(|request| request.body.clone()),
-                notify.map(|request| request.options.clone().unwrap_or_else(|| "{}".into()))
-                    .unwrap_or_else(|| "{}".into()),
-                if columns.guard_enabled { 1 } else { 0 },
-                precheck.and_then(|_| input.precheck_curl_command.clone()),
-                precheck.map(|request| request.url.clone()),
-                precheck.map(|request| request.method.clone()),
-                precheck.map(|request| request.headers.clone().unwrap_or_else(|| "{}".into())),
-                precheck.and_then(|request| request.body.clone()),
-                precheck.map(|request| request.options.clone().unwrap_or_else(|| "{}".into()))
-                    .unwrap_or_else(|| "{}".into()),
-                precheck.and(input.precheck_expect_status),
-                precheck.and(input.precheck_expr.clone()),
-                columns.weekdays,
-                if columns.guard_enabled { input.precheck_time_start.clone() } else { None },
-                if columns.guard_enabled { input.precheck_time_end.clone() } else { None },
-                if columns.require_ac { 1 } else { 0 },
-                if columns.require_network { 1 } else { 0 },
-                columns.ip_pattern,
-                columns.day_type,
-                input.expect_status,
-                input.expect_body,
-                input.expect_expr,
-                columns.log_retention_days,
-                if input.run_on_startup { 1 } else { 0 },
-                if input.view_enabled { 1 } else { 0 },
-                input.view_template_id.clone(),
-                input.view_template.clone(),
-                input
-                    .view_card_fields
-                    .as_ref()
-                    .map(|fields| serde_json::to_string(fields).unwrap_or_else(|_| "[]".into())),
-                now,
-                id,
-            ],
-        )?;
-        Ok(())
-    })?;
-    get_task(id)
+        params![
+            input.name,
+            input.curl_command,
+            input.request.url,
+            input.request.method,
+            input.request.headers.clone().unwrap_or_else(|| "{}".into()),
+            input.request.body,
+            input.request.options.clone().unwrap_or_else(|| "{}".into()),
+            input.window_start,
+            input.window_end,
+            input.daily_jitter_minutes.unwrap_or(0),
+            input.schedule_kind.clone().unwrap_or_else(|| "daily".into()),
+            input.interval_seconds,
+            input.interval_jitter_seconds.unwrap_or(0),
+            input.interval_start_at,
+            columns.notify_enabled,
+            if columns.notify_enabled == 1 { input.notify_curl_command.clone() } else { None },
+            notify.map(|request| request.url.clone()),
+            notify.map(|request| request.method.clone()),
+            notify.map(|request| request.headers.clone().unwrap_or_else(|| "{}".into())),
+            notify.and_then(|request| request.body.clone()),
+            notify.map(|request| request.options.clone().unwrap_or_else(|| "{}".into()))
+                .unwrap_or_else(|| "{}".into()),
+            if columns.guard_enabled { 1 } else { 0 },
+            precheck.and_then(|_| input.precheck_curl_command.clone()),
+            precheck.map(|request| request.url.clone()),
+            precheck.map(|request| request.method.clone()),
+            precheck.map(|request| request.headers.clone().unwrap_or_else(|| "{}".into())),
+            precheck.and_then(|request| request.body.clone()),
+            precheck.map(|request| request.options.clone().unwrap_or_else(|| "{}".into()))
+                .unwrap_or_else(|| "{}".into()),
+            precheck.and(input.precheck_expect_status),
+            precheck.and(input.precheck_expr.clone()),
+            columns.weekdays,
+            if columns.guard_enabled { input.precheck_time_start.clone() } else { None },
+            if columns.guard_enabled { input.precheck_time_end.clone() } else { None },
+            if columns.require_ac { 1 } else { 0 },
+            if columns.require_network { 1 } else { 0 },
+            columns.ip_pattern,
+            columns.day_type,
+            input.expect_status,
+            input.expect_body,
+            input.expect_expr,
+            columns.log_retention_days,
+            if input.run_on_startup { 1 } else { 0 },
+            if input.view_enabled { 1 } else { 0 },
+            input.view_template_id.clone(),
+            input.view_template.clone(),
+            input
+                .view_card_fields
+                .as_ref()
+                .map(|fields| serde_json::to_string(fields).unwrap_or_else(|_| "[]".into())),
+            updated_at,
+            id,
+        ],
+    )?;
+    Ok(())
+}
+
+/// 任务 `updated_at` 的严格单调值：`max(now, current + 1)`（任务不存在时用 `now`）。
+/// 供任务配置更新与调度器写回（next_run_at / 暂停 / 启停）共用，避免同毫秒写回把版本写回旧值。
+fn next_task_updated_at(conn: &Connection, id: &str, now: i64) -> Result<i64, DbError> {
+    let current: Option<i64> = conn
+        .query_row(
+            "SELECT updated_at FROM tasks WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match current {
+        Some(current) => now.max(current.saturating_add(1)),
+        None => now,
+    })
 }
 
 pub fn get_task(id: &str) -> Result<Option<TaskRow>, DbError> {
@@ -1485,9 +1610,10 @@ pub fn delete_task(id: &str) -> Result<DeleteTaskOutcome, DbError> {
 
 pub fn update_task_next_run(id: &str, next_run_at: Option<i64>, now: i64) -> Result<(), DbError> {
     with_db(|conn, _| {
+        let updated_at = next_task_updated_at(conn, id, now)?;
         conn.execute(
             "UPDATE tasks SET next_run_at = ?1, updated_at = ?2 WHERE id = ?3",
-            params![next_run_at, now, id],
+            params![next_run_at, updated_at, id],
         )?;
         Ok(())
     })
@@ -1500,10 +1626,11 @@ pub fn update_task_next_run_if(
     now: i64,
 ) -> Result<bool, DbError> {
     with_db(|conn, _| {
+        let updated_at = next_task_updated_at(conn, id, now)?;
         let updated = conn.execute(
             "UPDATE tasks SET next_run_at = ?1, updated_at = ?2
              WHERE id = ?3 AND next_run_at IS ?4",
-            params![next_run_at, now, id, expected_next_run_at],
+            params![next_run_at, updated_at, id, expected_next_run_at],
         )?;
         Ok(updated > 0)
     })
@@ -1518,10 +1645,11 @@ pub fn record_missed_and_update_next_run_if(
 ) -> Result<bool, DbError> {
     with_db(|conn, _| {
         let tx = conn.transaction()?;
+        let updated_at = next_task_updated_at(&tx, id, now)?;
         let updated = tx.execute(
             "UPDATE tasks SET next_run_at = ?1, updated_at = ?2
              WHERE id = ?3 AND next_run_at IS ?4",
-            params![next_run_at, now, id, expected_next_run_at],
+            params![next_run_at, updated_at, id, expected_next_run_at],
         )?;
         if updated == 0 {
             return Ok(false);
@@ -1544,9 +1672,10 @@ pub fn set_task_pause(
     now: i64,
 ) -> Result<(), DbError> {
     with_db(|conn, _| {
+        let updated_at = next_task_updated_at(conn, id, now)?;
         conn.execute(
             "UPDATE tasks SET paused_from = ?1, paused_until = ?2, next_run_at = ?3, updated_at = ?4 WHERE id = ?5",
-            params![pause.map(|pair| pair.0), pause.map(|pair| pair.1), next_run_at, now, id],
+            params![pause.map(|pair| pair.0), pause.map(|pair| pair.1), next_run_at, updated_at, id],
         )?;
         Ok(())
     })
@@ -1564,6 +1693,7 @@ pub fn update_task_status_and_clear_pause(
         TaskStatus::Stopped => "stopped",
     };
     with_db(|conn, _| {
+        let updated_at = next_task_updated_at(conn, id, now)?;
         conn.execute(
             "UPDATE tasks
                 SET status = ?1,
@@ -1572,7 +1702,7 @@ pub fn update_task_status_and_clear_pause(
                     paused_until = NULL,
                     updated_at = ?3
               WHERE id = ?4",
-            params![text, next_run_at, now, id],
+            params![text, next_run_at, updated_at, id],
         )?;
         Ok(())
     })
@@ -4659,6 +4789,1461 @@ pub fn list_database_rows(table: &str, limit: i64, offset: i64) -> Result<Databa
             limit,
             offset,
         })
+    })
+}
+
+// ===========================================================================
+// 接口调试工作区数据层（2026-12-21）：历史、接口库、环境与变量
+// ===========================================================================
+
+/// 变量批量保存时环境不存在（API 映射为 404/400）。
+pub const ENVIRONMENT_NOT_FOUND_ERROR: &str = "ENVIRONMENT_NOT_FOUND";
+
+/// `LIKE` 包含匹配模式：用户输入里的 `%`、`_`、`\` 按字面处理（SQL 用 `ESCAPE '\'`）。
+fn like_contains(term: &str) -> String {
+    let mut pattern = String::with_capacity(term.len() + 2);
+    pattern.push('%');
+    for ch in term.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
+}
+
+/// 启动恢复：上次进程异常退出时尚未收尾的调试历史一律标为 `interrupted`。
+/// 只改新历史表；不重发、不写 `logs`/`test_runs`。`init_db` 打开数据库时调用一次。
+fn recover_interrupted_request_history(conn: &Connection, now: i64) -> Result<usize, DbError> {
+    let changed = conn.execute(
+        "UPDATE request_history
+            SET outcome = 'interrupted',
+                error = COALESCE(error, '程序异常退出，结果未知；不会自动补发'),
+                finished_at = ?1
+          WHERE finished_at IS NULL",
+        params![now],
+    )?;
+    Ok(changed)
+}
+
+// ---------------------------------------------------------------------------
+// 接口分组：request_collections
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct RequestCollectionRow {
+    pub id: String,
+    pub name: String,
+    pub sort_order: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub request_count: i64,
+}
+
+const COLLECTION_COLUMNS: &str = "c.id, c.name, c.sort_order, c.created_at, c.updated_at, (SELECT COUNT(*) FROM saved_requests s WHERE s.collection_id = c.id) AS request_count";
+
+fn map_collection(row: &Row<'_>) -> rusqlite::Result<RequestCollectionRow> {
+    Ok(RequestCollectionRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        sort_order: row.get(2)?,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
+        request_count: row.get(5)?,
+    })
+}
+
+fn fetch_collection(conn: &Connection, id: &str) -> Result<Option<RequestCollectionRow>, DbError> {
+    let sql = format!("SELECT {COLLECTION_COLUMNS} FROM request_collections c WHERE c.id = ?1");
+    Ok(conn
+        .query_row(&sql, params![id], map_collection)
+        .optional()?)
+}
+
+pub fn list_request_collections() -> Result<Vec<RequestCollectionRow>, DbError> {
+    with_db(|conn, _| {
+        let sql = format!(
+            "SELECT {COLLECTION_COLUMNS} FROM request_collections c ORDER BY c.sort_order ASC, c.created_at ASC, c.id ASC"
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let rows = statement.query_map([], map_collection)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })
+}
+
+pub fn create_request_collection(
+    id: &str,
+    name: &str,
+    now: i64,
+) -> Result<RequestCollectionRow, DbError> {
+    with_db(|conn, _| {
+        let tx = conn.transaction()?;
+        let sort_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM request_collections",
+            [],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO request_collections (id, name, sort_order, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![id, name, sort_order, now],
+        )?;
+        let row = fetch_collection(&tx, id)?
+            .ok_or_else(|| DbError("接口分组创建后读取失败".into()))?;
+        tx.commit()?;
+        Ok(row)
+    })
+}
+
+pub fn update_request_collection(
+    id: &str,
+    name: Option<&str>,
+    sort_order: Option<i64>,
+    now: i64,
+) -> Result<Option<RequestCollectionRow>, DbError> {
+    with_db(|conn, _| {
+        let tx = conn.transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM request_collections WHERE id = ?1)",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE request_collections
+                SET name = COALESCE(?2, name),
+                    sort_order = COALESCE(?3, sort_order),
+                    updated_at = ?4
+              WHERE id = ?1",
+            params![id, name, sort_order, now],
+        )?;
+        let row = fetch_collection(&tx, id)?;
+        tx.commit()?;
+        Ok(row)
+    })
+}
+
+/// 删除分组：组内接口移到未分组（保留接口与历史），返回移动的接口数。
+/// 移动会改写接口的 `collection_id`，因此与 force 删环境一致地 `version=version+1`。
+pub fn delete_request_collection(id: &str, now: i64) -> Result<Option<i64>, DbError> {
+    with_db(|conn, _| {
+        let tx = conn.transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM request_collections WHERE id = ?1)",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        let moved = tx.execute(
+            "UPDATE saved_requests
+                SET collection_id = NULL, version = version + 1, updated_at = ?2
+              WHERE collection_id = ?1",
+            params![id, now],
+        )?;
+        tx.execute(
+            "DELETE FROM request_collections WHERE id = ?1",
+            params![id],
+        )?;
+        tx.commit()?;
+        Ok(Some(moved as i64))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 已保存接口：saved_requests
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct SavedRequestSummaryRow {
+    pub id: String,
+    pub collection_id: Option<String>,
+    pub name: String,
+    pub notes: String,
+    pub method: String,
+    pub url: String,
+    pub version: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SavedRequestRow {
+    pub summary: SavedRequestSummaryRow,
+    pub draft_json: String,
+}
+
+#[derive(Debug)]
+pub enum SavedRequestWriteOutcome {
+    Written(SavedRequestRow),
+    NotFound,
+    VersionConflict(SavedRequestRow),
+    CollectionNotFound,
+    /// 草稿 `http.environmentId` 指向不存在的环境（同一事务内校验，防止悬挂引用）。
+    EnvironmentNotFound,
+}
+
+/// `PUT /api/saved-requests/:id` 的可选字段；`collection_id` 外层 None = 未传，
+/// 内层 None = 显式传 `null` 移到未分组。
+#[derive(Debug, Clone, Default)]
+pub struct SavedRequestUpdate<'a> {
+    pub name: Option<&'a str>,
+    pub notes: Option<&'a str>,
+    pub collection_id: Option<Option<&'a str>>,
+    pub draft_json: Option<&'a str>,
+    pub method: Option<&'a str>,
+    pub url: Option<&'a str>,
+}
+
+const SAVED_REQUEST_SUMMARY_COLUMNS: &str =
+    "id, collection_id, name, notes, method, url, version, created_at, updated_at";
+
+fn map_saved_request_summary(row: &Row<'_>) -> rusqlite::Result<SavedRequestSummaryRow> {
+    Ok(SavedRequestSummaryRow {
+        id: row.get(0)?,
+        collection_id: row.get(1)?,
+        name: row.get(2)?,
+        notes: row.get(3)?,
+        method: row.get(4)?,
+        url: row.get(5)?,
+        version: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
+fn map_saved_request_full(row: &Row<'_>) -> rusqlite::Result<SavedRequestRow> {
+    Ok(SavedRequestRow {
+        summary: map_saved_request_summary(row)?,
+        draft_json: row.get(9)?,
+    })
+}
+
+fn fetch_saved_request(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<SavedRequestRow>, DbError> {
+    let sql = format!(
+        "SELECT {SAVED_REQUEST_SUMMARY_COLUMNS}, draft_json FROM saved_requests WHERE id = ?1"
+    );
+    Ok(conn
+        .query_row(&sql, params![id], map_saved_request_full)
+        .optional()?)
+}
+
+fn request_collection_exists(conn: &Connection, id: &str) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM request_collections WHERE id = ?1)",
+        params![id],
+        |row| row.get(0),
+    )?)
+}
+
+fn request_environment_exists(conn: &Connection, id: &str) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM request_environments WHERE id = ?1)",
+        params![id],
+        |row| row.get(0),
+    )?)
+}
+
+pub fn list_saved_requests(
+    q: Option<&str>,
+    collection_id: Option<&str>,
+) -> Result<Vec<SavedRequestSummaryRow>, DbError> {
+    with_db(|conn, _| {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(cid) = collection_id {
+            if cid == "none" {
+                clauses.push("collection_id IS NULL".to_string());
+            } else {
+                clauses.push("collection_id = ?".to_string());
+                values.push(cid.to_string().into());
+            }
+        }
+        if let Some(term) = q.map(str::trim).filter(|term| !term.is_empty()) {
+            let pattern = like_contains(term);
+            clauses.push(
+                "(name LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\' OR notes LIKE ? ESCAPE '\\' OR method LIKE ? ESCAPE '\\')"
+                    .to_string(),
+            );
+            for _ in 0..4 {
+                values.push(pattern.clone().into());
+            }
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT {SAVED_REQUEST_SUMMARY_COLUMNS} FROM saved_requests{where_sql} ORDER BY updated_at DESC, id DESC"
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let rows = statement.query_map(
+            rusqlite::params_from_iter(values.iter()),
+            map_saved_request_summary,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })
+}
+
+pub fn get_saved_request(id: &str) -> Result<Option<SavedRequestRow>, DbError> {
+    with_db(|conn, _| fetch_saved_request(conn, id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_saved_request(
+    id: &str,
+    collection_id: Option<&str>,
+    name: &str,
+    notes: &str,
+    method: &str,
+    url: &str,
+    draft_json: &str,
+    now: i64,
+) -> Result<SavedRequestWriteOutcome, DbError> {
+    with_db(|conn, _| {
+        let tx = conn.transaction()?;
+        if let Some(cid) = collection_id {
+            if !request_collection_exists(&tx, cid)? {
+                return Ok(SavedRequestWriteOutcome::CollectionNotFound);
+            }
+        }
+        // 同一事务内确认草稿引用的环境存在：环境被并发 force 删除时，保存要么先成功
+        // （随后 force 删除会清空引用并 version+1），要么在这里明确 ENVIRONMENT_NOT_FOUND。
+        if let Some(env_id) = saved_draft_environment_id(draft_json) {
+            if !request_environment_exists(&tx, &env_id)? {
+                return Ok(SavedRequestWriteOutcome::EnvironmentNotFound);
+            }
+        }
+        tx.execute(
+            "INSERT INTO saved_requests (id, collection_id, name, notes, method, url, draft_json, version, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8)",
+            params![id, collection_id, name, notes, method, url, draft_json, now],
+        )?;
+        let row = fetch_saved_request(&tx, id)?
+            .ok_or_else(|| DbError("接口创建后读取失败".into()))?;
+        tx.commit()?;
+        Ok(SavedRequestWriteOutcome::Written(row))
+    })
+}
+
+pub fn update_saved_request(
+    id: &str,
+    version: i64,
+    update: &SavedRequestUpdate<'_>,
+    now: i64,
+) -> Result<SavedRequestWriteOutcome, DbError> {
+    with_db(|conn, _| {
+        let tx = conn.transaction()?;
+        let current_version: Option<i64> = tx
+            .query_row(
+                "SELECT version FROM saved_requests WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current_version) = current_version else {
+            return Ok(SavedRequestWriteOutcome::NotFound);
+        };
+        if current_version != version {
+            let current = fetch_saved_request(&tx, id)?
+                .ok_or_else(|| DbError("接口在读取期间消失".into()))?;
+            return Ok(SavedRequestWriteOutcome::VersionConflict(current));
+        }
+        if let Some(Some(cid)) = update.collection_id {
+            if !request_collection_exists(&tx, cid)? {
+                return Ok(SavedRequestWriteOutcome::CollectionNotFound);
+            }
+        }
+        // 更新同样在事务内确认草稿环境引用（未传 draft 时校验当前已存草稿）。
+        let effective_draft_owned: String;
+        let effective_draft: &str = if let Some(draft) = update.draft_json {
+            draft
+        } else {
+            effective_draft_owned = tx
+                .query_row(
+                    "SELECT draft_json FROM saved_requests WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or_default();
+            &effective_draft_owned
+        };
+        if let Some(env_id) = saved_draft_environment_id(effective_draft) {
+            if !request_environment_exists(&tx, &env_id)? {
+                return Ok(SavedRequestWriteOutcome::EnvironmentNotFound);
+            }
+        }
+        let collection_changed = update.collection_id.is_some();
+        let collection_value: Option<&str> = update.collection_id.and_then(|value| value);
+        tx.execute(
+            "UPDATE saved_requests SET
+               name = COALESCE(?2, name),
+               notes = COALESCE(?3, notes),
+               collection_id = CASE WHEN ?4 = 1 THEN ?5 ELSE collection_id END,
+               method = COALESCE(?6, method),
+               url = COALESCE(?7, url),
+               draft_json = COALESCE(?8, draft_json),
+               version = version + 1,
+               updated_at = ?9
+             WHERE id = ?1",
+            params![
+                id,
+                update.name,
+                update.notes,
+                if collection_changed { 1 } else { 0 },
+                collection_value,
+                update.method,
+                update.url,
+                update.draft_json,
+                now,
+            ],
+        )?;
+        let row = fetch_saved_request(&tx, id)?
+            .ok_or_else(|| DbError("接口在更新期间消失".into()))?;
+        tx.commit()?;
+        Ok(SavedRequestWriteOutcome::Written(row))
+    })
+}
+
+/// 删除已保存接口；历史与任务不受影响（`request_history.saved_request_id` 只是字符串引用）。
+pub fn delete_saved_request(id: &str) -> Result<bool, DbError> {
+    with_db(|conn, _| {
+        let changed = conn.execute("DELETE FROM saved_requests WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 环境：request_environments
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct RequestEnvironmentRow {
+    pub id: String,
+    pub name: String,
+    pub version: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub variable_count: i64,
+    pub saved_request_count: i64,
+}
+
+#[derive(Debug)]
+pub enum EnvironmentWriteOutcome {
+    Written(RequestEnvironmentRow),
+    NameTaken,
+    NotFound,
+    VersionConflict(RequestEnvironmentRow),
+}
+
+#[derive(Debug)]
+pub enum EnvironmentDeleteOutcome {
+    Deleted { affected_requests: i64 },
+    NotFound,
+    InUse { saved_requests: i64 },
+}
+
+fn saved_draft_environment_id(raw: &str) -> Option<String> {
+    let value: Json = serde_json::from_str(raw).ok()?;
+    value
+        .get("http")?
+        .get("environmentId")?
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+fn saved_draft_without_environment(raw: &str, environment_id: &str) -> Option<String> {
+    let mut value: Json = serde_json::from_str(raw).ok()?;
+    let http = value.get_mut("http")?.as_object_mut()?;
+    if http.get("environmentId").and_then(|value| value.as_str()) != Some(environment_id) {
+        return None;
+    }
+    http.insert("environmentId".to_string(), Json::Null);
+    serde_json::to_string(&value).ok()
+}
+
+fn env_saved_request_counts(conn: &Connection) -> Result<std::collections::HashMap<String, i64>, DbError> {
+    let mut statement = conn.prepare("SELECT draft_json FROM saved_requests")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let mut counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    for raw in rows {
+        if let Some(env_id) = saved_draft_environment_id(&raw?) {
+            *counts.entry(env_id).or_insert(0) += 1;
+        }
+    }
+    Ok(counts)
+}
+
+fn environment_saved_request_count(conn: &Connection, environment_id: &str) -> Result<i64, DbError> {
+    Ok(env_saved_request_counts(conn)?
+        .get(environment_id)
+        .copied()
+        .unwrap_or(0))
+}
+
+fn map_environment(row: &Row<'_>) -> rusqlite::Result<RequestEnvironmentRow> {
+    Ok(RequestEnvironmentRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        version: row.get(2)?,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
+        variable_count: row.get(5)?,
+        saved_request_count: 0,
+    })
+}
+
+fn fetch_environment(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<RequestEnvironmentRow>, DbError> {
+    let row: Option<RequestEnvironmentRow> = conn
+        .query_row(
+            "SELECT e.id, e.name, e.version, e.created_at, e.updated_at,
+                    (SELECT COUNT(*) FROM request_variables v
+                      WHERE v.scope = 'environment' AND v.environment_id = e.id)
+               FROM request_environments e WHERE e.id = ?1",
+            params![id],
+            map_environment,
+        )
+        .optional()?;
+    match row {
+        Some(mut row) => {
+            row.saved_request_count = environment_saved_request_count(conn, &row.id)?;
+            Ok(Some(row))
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn list_request_environments() -> Result<Vec<RequestEnvironmentRow>, DbError> {
+    with_db(|conn, _| {
+        let mut statement = conn.prepare(
+            "SELECT e.id, e.name, e.version, e.created_at, e.updated_at,
+                    (SELECT COUNT(*) FROM request_variables v
+                      WHERE v.scope = 'environment' AND v.environment_id = e.id)
+               FROM request_environments e ORDER BY e.created_at ASC, e.id ASC",
+        )?;
+        let rows = statement.query_map([], map_environment)?;
+        let mut environments = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let counts = env_saved_request_counts(conn)?;
+        for environment in &mut environments {
+            environment.saved_request_count = counts.get(&environment.id).copied().unwrap_or(0);
+        }
+        Ok(environments)
+    })
+}
+
+pub fn get_request_environment(id: &str) -> Result<Option<RequestEnvironmentRow>, DbError> {
+    with_db(|conn, _| fetch_environment(conn, id))
+}
+
+pub fn create_request_environment(
+    id: &str,
+    name: &str,
+    now: i64,
+) -> Result<EnvironmentWriteOutcome, DbError> {
+    with_db(|conn, _| {
+        let tx = conn.transaction()?;
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM request_environments WHERE name = ?1)",
+            params![name],
+            |row| row.get(0),
+        )?;
+        if taken {
+            return Ok(EnvironmentWriteOutcome::NameTaken);
+        }
+        tx.execute(
+            "INSERT INTO request_environments (id, name, version, created_at, updated_at) VALUES (?1, ?2, 1, ?3, ?3)",
+            params![id, name, now],
+        )?;
+        let row = fetch_environment(&tx, id)?
+            .ok_or_else(|| DbError("环境创建后读取失败".into()))?;
+        tx.commit()?;
+        Ok(EnvironmentWriteOutcome::Written(row))
+    })
+}
+
+pub fn update_request_environment(
+    id: &str,
+    name: Option<&str>,
+    version: Option<i64>,
+    now: i64,
+) -> Result<EnvironmentWriteOutcome, DbError> {
+    with_db(|conn, _| {
+        let tx = conn.transaction()?;
+        let current_version: Option<i64> = tx
+            .query_row(
+                "SELECT version FROM request_environments WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current_version) = current_version else {
+            return Ok(EnvironmentWriteOutcome::NotFound);
+        };
+        if let Some(version) = version {
+            if version != current_version {
+                let current = fetch_environment(&tx, id)?
+                    .ok_or_else(|| DbError("环境在读取期间消失".into()))?;
+                return Ok(EnvironmentWriteOutcome::VersionConflict(current));
+            }
+        }
+        if let Some(name) = name {
+            let taken: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM request_environments WHERE name = ?1 AND id <> ?2)",
+                params![name, id],
+                |row| row.get(0),
+            )?;
+            if taken {
+                return Ok(EnvironmentWriteOutcome::NameTaken);
+            }
+        }
+        tx.execute(
+            "UPDATE request_environments
+                SET name = COALESCE(?2, name), version = version + 1, updated_at = ?3
+              WHERE id = ?1",
+            params![id, name, now],
+        )?;
+        let row = fetch_environment(&tx, id)?
+            .ok_or_else(|| DbError("环境在更新期间消失".into()))?;
+        tx.commit()?;
+        Ok(EnvironmentWriteOutcome::Written(row))
+    })
+}
+
+/// 删除环境：默认拒绝仍被已保存接口引用的环境；`force` 时把引用草稿的
+/// `http.environmentId` 置 null 并 `version+1`，同时删除该环境变量。历史快照不动。
+pub fn delete_request_environment(
+    id: &str,
+    force: bool,
+    now: i64,
+) -> Result<EnvironmentDeleteOutcome, DbError> {
+    with_db(|conn, _| {
+        let tx = conn.transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM request_environments WHERE id = ?1)",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(EnvironmentDeleteOutcome::NotFound);
+        }
+        let mut references: Vec<(String, String)> = Vec::new();
+        {
+            let mut statement = tx.prepare("SELECT id, draft_json FROM saved_requests")?;
+            let mapped = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for item in mapped {
+                let (saved_id, raw) = item?;
+                if saved_draft_environment_id(&raw).as_deref() == Some(id) {
+                    references.push((saved_id, raw));
+                }
+            }
+        }
+        if !references.is_empty() && !force {
+            return Ok(EnvironmentDeleteOutcome::InUse {
+                saved_requests: references.len() as i64,
+            });
+        }
+        let mut affected: i64 = 0;
+        for (saved_id, raw) in &references {
+            if let Some(updated) = saved_draft_without_environment(raw, id) {
+                let changed = tx.execute(
+                    "UPDATE saved_requests
+                        SET draft_json = ?2, version = version + 1, updated_at = ?3
+                      WHERE id = ?1",
+                    params![saved_id, updated, now],
+                )?;
+                affected += changed as i64;
+            }
+        }
+        tx.execute(
+            "DELETE FROM request_variables WHERE scope = 'environment' AND environment_id = ?1",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM request_environments WHERE id = ?1",
+            params![id],
+        )?;
+        tx.commit()?;
+        Ok(EnvironmentDeleteOutcome::Deleted {
+            affected_requests: affected,
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 变量：request_variables
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct RequestVariableRow {
+    pub id: String,
+    pub scope: String,
+    pub environment_id: Option<String>,
+    pub name: String,
+    pub value: String,
+    pub value_type: String,
+    pub sort_order: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RequestVariableInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub value: String,
+    pub value_type: String,
+}
+
+fn map_variable(row: &Row<'_>) -> rusqlite::Result<RequestVariableRow> {
+    Ok(RequestVariableRow {
+        id: row.get(0)?,
+        scope: row.get(1)?,
+        environment_id: row.get(2)?,
+        name: row.get(3)?,
+        value: row.get(4)?,
+        value_type: row.get(5)?,
+        sort_order: row.get(6)?,
+    })
+}
+
+fn list_variables_in(
+    conn: &Connection,
+    scope: &str,
+    environment_id: Option<&str>,
+) -> Result<Vec<RequestVariableRow>, DbError> {
+    let mut statement = conn.prepare(
+        "SELECT id, scope, environment_id, name, value, value_type, sort_order
+           FROM request_variables
+          WHERE scope = ?1 AND COALESCE(environment_id, '') = COALESCE(?2, '')
+          ORDER BY sort_order ASC, created_at ASC, id ASC",
+    )?;
+    let rows = statement.query_map(params![scope, environment_id], map_variable)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn list_request_variables(
+    scope: &str,
+    environment_id: Option<&str>,
+) -> Result<Vec<RequestVariableRow>, DbError> {
+    with_db(|conn, _| list_variables_in(conn, scope, environment_id))
+}
+
+/// 事务替换某作用域的全部变量（先删后插；保留已有 id，缺失/冲突时由 `new_id` 生成）。
+/// 唯一性由表达式唯一索引兜底；调用方（API）先做明确的名称/类型校验。
+pub fn replace_request_variables(
+    scope: &str,
+    environment_id: Option<&str>,
+    variables: &[RequestVariableInput],
+    now: i64,
+    new_id: &dyn Fn() -> String,
+) -> Result<Vec<RequestVariableRow>, DbError> {
+    if scope != "global" && scope != "environment" {
+        return Err(DbError("变量作用域只能是 global 或 environment".into()));
+    }
+    let env_id: Option<&str> = if scope == "environment" {
+        environment_id.filter(|id| !id.is_empty())
+    } else {
+        None
+    };
+    with_db(|conn, _| {
+        let tx = conn.transaction()?;
+        if scope == "environment" {
+            let Some(env_id) = env_id else {
+                return Err(DbError(ENVIRONMENT_NOT_FOUND_ERROR.into()));
+            };
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM request_environments WHERE id = ?1)",
+                params![env_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(DbError(ENVIRONMENT_NOT_FOUND_ERROR.into()));
+            }
+        }
+        // 其它作用域已占用的 id 不能复用（id 是全局主键）；本作用域即将删除，
+        // 所以只有外部占用与批内重复会触发重新生成。
+        let mut used: std::collections::HashSet<String> = {
+            let mut statement = tx.prepare(
+                "SELECT id FROM request_variables
+                  WHERE NOT (scope = ?1 AND COALESCE(environment_id, '') = COALESCE(?2, ''))",
+            )?;
+            let mapped = statement.query_map(params![scope, env_id], |row| row.get::<_, String>(0))?;
+            mapped.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?
+        };
+        tx.execute(
+            "DELETE FROM request_variables WHERE scope = ?1 AND COALESCE(environment_id, '') = COALESCE(?2, '')",
+            params![scope, env_id],
+        )?;
+        for (index, variable) in variables.iter().enumerate() {
+            let mut id = variable.id.clone().unwrap_or_default();
+            if id.trim().is_empty() || used.contains(&id) {
+                id = new_id();
+                while used.contains(&id) {
+                    id = new_id();
+                }
+            }
+            used.insert(id.clone());
+            tx.execute(
+                "INSERT INTO request_variables
+                   (id, scope, environment_id, name, value, value_type, sort_order, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                params![
+                    id,
+                    scope,
+                    env_id,
+                    variable.name,
+                    variable.value,
+                    variable.value_type,
+                    index as i64,
+                    now,
+                ],
+            )?;
+        }
+        let rows = list_variables_in(&tx, scope, env_id)?;
+        tx.commit()?;
+        Ok(rows)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 调试历史：request_history（列表只读摘要，正文只在详情/按 attempt 查时读取）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct RequestHistorySummaryRow {
+    pub id: String,
+    pub attempt_id: String,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+    pub source: String,
+    pub task_id: Option<String>,
+    pub saved_request_id: Option<String>,
+    pub name: String,
+    pub method: String,
+    pub url: String,
+    pub status: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub sent: i64,
+    pub matched: Option<i64>,
+    pub skipped: i64,
+    pub outcome: String,
+    pub error: Option<String>,
+    pub pinned_at: Option<i64>,
+    pub truncated: i64,
+    pub body_bytes: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RequestHistoryDetailRow {
+    pub summary: RequestHistorySummaryRow,
+    pub draft_json: String,
+    pub variable_snapshot_json: String,
+    pub resolved_json: String,
+    pub summary_json: String,
+    pub steps_json: String,
+    pub response_body: Option<String>,
+    pub response_headers_json: Option<String>,
+    pub request_headers_json: Option<String>,
+    pub request_body: Option<String>,
+}
+
+const HISTORY_SUMMARY_COLUMNS: &str = "id, attempt_id, created_at, finished_at, source, task_id, saved_request_id, name, method, url, status, duration_ms, sent, matched, skipped, outcome, error, pinned_at, truncated, body_bytes";
+const HISTORY_DETAIL_COLUMNS: &str = "draft_json, variable_snapshot_json, resolved_json, summary_json, steps_json, response_body, response_headers_json, request_headers_json, request_body";
+
+fn map_history_summary(row: &Row<'_>) -> rusqlite::Result<RequestHistorySummaryRow> {
+    Ok(RequestHistorySummaryRow {
+        id: row.get(0)?,
+        attempt_id: row.get(1)?,
+        created_at: row.get(2)?,
+        finished_at: row.get(3)?,
+        source: row.get(4)?,
+        task_id: row.get(5)?,
+        saved_request_id: row.get(6)?,
+        name: row.get(7)?,
+        method: row.get(8)?,
+        url: row.get(9)?,
+        status: row.get(10)?,
+        duration_ms: row.get(11)?,
+        sent: row.get(12)?,
+        matched: row.get(13)?,
+        skipped: row.get(14)?,
+        outcome: row.get(15)?,
+        error: row.get(16)?,
+        pinned_at: row.get(17)?,
+        truncated: row.get(18)?,
+        body_bytes: row.get(19)?,
+    })
+}
+
+fn map_history_detail(row: &Row<'_>) -> rusqlite::Result<RequestHistoryDetailRow> {
+    Ok(RequestHistoryDetailRow {
+        summary: map_history_summary(row)?,
+        draft_json: row.get(20)?,
+        variable_snapshot_json: row.get(21)?,
+        resolved_json: row.get(22)?,
+        summary_json: row.get(23)?,
+        steps_json: row.get(24)?,
+        response_body: row.get(25)?,
+        response_headers_json: row.get(26)?,
+        request_headers_json: row.get(27)?,
+        request_body: row.get(28)?,
+    })
+}
+
+fn fetch_history_detail(
+    conn: &Connection,
+    column: &str,
+    value: &str,
+) -> Result<Option<RequestHistoryDetailRow>, DbError> {
+    let sql = format!(
+        "SELECT {HISTORY_SUMMARY_COLUMNS}, {HISTORY_DETAIL_COLUMNS} FROM request_history WHERE {column} = ?1"
+    );
+    Ok(conn
+        .query_row(&sql, params![value], map_history_detail)
+        .optional()?)
+}
+
+fn fetch_history_summary(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<RequestHistorySummaryRow>, DbError> {
+    let sql = format!("SELECT {HISTORY_SUMMARY_COLUMNS} FROM request_history WHERE id = ?1");
+    Ok(conn
+        .query_row(&sql, params![id], map_history_summary)
+        .optional()?)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RequestHistoryQuery {
+    pub page: i64,
+    pub page_size: i64,
+    pub q: Option<String>,
+    pub method: Option<String>,
+    pub task_id: Option<String>,
+    pub saved_request_id: Option<String>,
+    pub source: Option<String>,
+    pub outcome: Option<String>,
+    pub pinned_only: bool,
+    /// `pinned`（默认，置顶优先）或 `time`（纯时间倒序）。
+    pub sort: Option<String>,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RequestHistoryPage {
+    pub items: Vec<RequestHistorySummaryRow>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+    pub has_more: bool,
+}
+
+pub fn list_request_history(
+    query: &RequestHistoryQuery,
+) -> Result<RequestHistoryPage, DbError> {
+    let page = query.page.max(1);
+    let page_size = query.page_size.clamp(1, 100);
+    // 极端页码（API 已限 1..=1_000_000，但 DB 层仍防溢出）：offset 用饱和运算。
+    let offset = page.saturating_sub(1).saturating_mul(page_size);
+    with_db(|conn, _| {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(term) = query.q.as_deref().map(str::trim).filter(|term| !term.is_empty()) {
+            let pattern = like_contains(term);
+            clauses.push(
+                "(name LIKE ? ESCAPE '\\' OR method LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\')"
+                    .to_string(),
+            );
+            for _ in 0..3 {
+                values.push(pattern.clone().into());
+            }
+        }
+        if let Some(method) = query.method.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            clauses.push("UPPER(method) = UPPER(?)".to_string());
+            values.push(method.to_string().into());
+        }
+        if let Some(task_id) = query.task_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            clauses.push("task_id = ?".to_string());
+            values.push(task_id.to_string().into());
+        }
+        if let Some(saved_id) = query.saved_request_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            clauses.push("saved_request_id = ?".to_string());
+            values.push(saved_id.to_string().into());
+        }
+        if let Some(source) = query.source.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            clauses.push("source = ?".to_string());
+            values.push(source.to_string().into());
+        }
+        if let Some(outcome) = query.outcome.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            clauses.push("outcome = ?".to_string());
+            values.push(outcome.to_string().into());
+        }
+        if query.pinned_only {
+            clauses.push("pinned_at IS NOT NULL".to_string());
+        }
+        if let Some(from) = query.from {
+            clauses.push("created_at >= ?".to_string());
+            values.push(from.into());
+        }
+        if let Some(to) = query.to {
+            clauses.push("created_at <= ?".to_string());
+            values.push(to.into());
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        let total: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM request_history{where_sql}"),
+            rusqlite::params_from_iter(values.iter()),
+            |row| row.get(0),
+        )?;
+        let order = if query.sort.as_deref() == Some("time") {
+            "created_at DESC, id DESC"
+        } else {
+            "(pinned_at IS NULL) ASC, pinned_at DESC, created_at DESC, id DESC"
+        };
+        let mut data_values = values.clone();
+        data_values.push(rusqlite::types::Value::Integer(page_size));
+        data_values.push(rusqlite::types::Value::Integer(offset));
+        let sql = format!(
+            "SELECT {HISTORY_SUMMARY_COLUMNS} FROM request_history{where_sql} ORDER BY {order} LIMIT ? OFFSET ?"
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let rows = statement.query_map(
+            rusqlite::params_from_iter(data_values.iter()),
+            map_history_summary,
+        )?;
+        let items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_more = offset.saturating_add(items.len() as i64) < total;
+        Ok(RequestHistoryPage {
+            items,
+            total,
+            page,
+            page_size,
+            has_more,
+        })
+    })
+}
+
+pub fn get_request_history(id: &str) -> Result<Option<RequestHistoryDetailRow>, DbError> {
+    with_db(|conn, _| fetch_history_detail(conn, "id", id))
+}
+
+pub fn get_request_history_by_attempt(
+    attempt_id: &str,
+) -> Result<Option<RequestHistoryDetailRow>, DbError> {
+    with_db(|conn, _| fetch_history_detail(conn, "attempt_id", attempt_id))
+}
+
+pub fn get_request_history_summary(
+    id: &str,
+) -> Result<Option<RequestHistorySummaryRow>, DbError> {
+    with_db(|conn, _| fetch_history_summary(conn, id))
+}
+
+#[derive(Debug, Clone)]
+pub struct RequestHistoryPending {
+    pub id: String,
+    pub attempt_id: String,
+    pub created_at: i64,
+    pub source: String,
+    pub task_id: Option<String>,
+    pub saved_request_id: Option<String>,
+    pub name: String,
+    pub method: String,
+    pub url: String,
+    pub draft_json: String,
+    pub variable_snapshot_json: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestHistoryInsertOutcome {
+    Inserted,
+    Existing,
+}
+
+/// 按 `attempt_id` 幂等占位：首次插入 pending；已存在则返回 Existing（由调用方判断在途/已完成）。
+pub fn insert_request_history_pending(
+    pending: &RequestHistoryPending,
+) -> Result<RequestHistoryInsertOutcome, DbError> {
+    with_db(|conn, _| {
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO request_history
+               (id, attempt_id, created_at, source, task_id, saved_request_id, name, method, url,
+                outcome, draft_json, variable_snapshot_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11)",
+            params![
+                pending.id,
+                pending.attempt_id,
+                pending.created_at,
+                pending.source,
+                pending.task_id,
+                pending.saved_request_id,
+                pending.name,
+                pending.method,
+                pending.url,
+                pending.draft_json,
+                pending.variable_snapshot_json,
+            ],
+        )?;
+        if changed == 1 {
+            return Ok(RequestHistoryInsertOutcome::Inserted);
+        }
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM request_history WHERE attempt_id = ?1",
+                params![pending.attempt_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match existing {
+            Some(_) => Ok(RequestHistoryInsertOutcome::Existing),
+            None => Err(DbError(
+                "调试历史占位失败：attemptId 冲突但未找到已有记录".into(),
+            )),
+        }
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RequestHistoryFinish {
+    pub finished_at: i64,
+    pub method: String,
+    pub url: String,
+    pub status: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub sent: bool,
+    pub matched: Option<bool>,
+    pub skipped: bool,
+    pub outcome: String,
+    pub error: Option<String>,
+    pub draft_json: String,
+    pub variable_snapshot_json: String,
+    pub resolved_json: String,
+    pub summary_json: String,
+    pub steps_json: String,
+    pub response_body: Option<String>,
+    pub response_headers_json: Option<String>,
+    pub request_headers_json: Option<String>,
+    pub request_body: Option<String>,
+    pub truncated: bool,
+    pub body_bytes: i64,
+    pub steps_bytes: i64,
+}
+
+/// 完成留档：一次 UPDATE 写入结果与快照。失败时调用方不得回滚已发请求或自动重发。
+pub fn finish_request_history(
+    id: &str,
+    finish: &RequestHistoryFinish,
+) -> Result<bool, DbError> {
+    with_db(|conn, _| {
+        let changed = conn.execute(
+            "UPDATE request_history SET
+               finished_at = ?2, method = ?3, url = ?4, status = ?5, duration_ms = ?6,
+               sent = ?7, matched = ?8, skipped = ?9, outcome = ?10, error = ?11,
+               draft_json = ?12, variable_snapshot_json = ?13, resolved_json = ?14,
+               summary_json = ?15, steps_json = ?16, response_body = ?17,
+               response_headers_json = ?18, request_headers_json = ?19, request_body = ?20,
+               truncated = ?21, body_bytes = ?22, steps_bytes = ?23
+             WHERE id = ?1",
+            params![
+                id,
+                finish.finished_at,
+                finish.method,
+                finish.url,
+                finish.status,
+                finish.duration_ms,
+                if finish.sent { 1 } else { 0 },
+                finish.matched.map(|value| if value { 1 } else { 0 }),
+                if finish.skipped { 1 } else { 0 },
+                finish.outcome,
+                finish.error,
+                finish.draft_json,
+                finish.variable_snapshot_json,
+                finish.resolved_json,
+                finish.summary_json,
+                finish.steps_json,
+                finish.response_body,
+                finish.response_headers_json,
+                finish.request_headers_json,
+                finish.request_body,
+                if finish.truncated { 1 } else { 0 },
+                finish.body_bytes,
+                finish.steps_bytes,
+            ],
+        )?;
+        Ok(changed > 0)
+    })
+}
+
+/// 只改置顶元数据；不触碰快照与结果字段。重复置顶保留原置顶时间（排序稳定）。
+pub fn set_request_history_pinned(
+    id: &str,
+    pinned: bool,
+    now: i64,
+) -> Result<Option<RequestHistorySummaryRow>, DbError> {
+    with_db(|conn, _| {
+        let changed = conn.execute(
+            "UPDATE request_history
+                SET pinned_at = CASE WHEN ?2 = 1 THEN COALESCE(pinned_at, ?3) ELSE NULL END
+              WHERE id = ?1",
+            params![id, if pinned { 1 } else { 0 }, now],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        fetch_history_summary(conn, id)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryDeleteOutcome {
+    Deleted,
+    NotFound,
+    PinnedConfirmRequired,
+    /// 该历史仍在发送中（`finished_at IS NULL`）：不允许删除，避免 attempt 占位丢失后重复发送。
+    Pending,
+}
+
+/// 删除单条：置顶记录需要显式 `confirm_pinned=true`；未完成（pending）记录不可删除。
+/// 只动 `request_history`。
+pub fn delete_request_history(
+    id: &str,
+    confirm_pinned: bool,
+) -> Result<HistoryDeleteOutcome, DbError> {
+    with_db(|conn, _| {
+        let row: Option<(Option<i64>, Option<i64>)> = conn
+            .query_row(
+                "SELECT pinned_at, finished_at FROM request_history WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((pinned_at, finished_at)) = row else {
+            return Ok(HistoryDeleteOutcome::NotFound);
+        };
+        if finished_at.is_none() {
+            return Ok(HistoryDeleteOutcome::Pending);
+        }
+        if pinned_at.is_some() && !confirm_pinned {
+            return Ok(HistoryDeleteOutcome::PinnedConfirmRequired);
+        }
+        conn.execute("DELETE FROM request_history WHERE id = ?1", params![id])?;
+        Ok(HistoryDeleteOutcome::Deleted)
+    })
+}
+
+/// 清理范围（已经由 API 解析成统一口径）：`before=None` 表示不限时间（all）。
+#[derive(Debug, Clone, Default)]
+pub struct RequestHistoryCleanupScope {
+    pub before: Option<i64>,
+    pub source: Option<String>,
+    pub task_id: Option<String>,
+    pub saved_request_id: Option<String>,
+    pub include_pinned: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RequestHistoryCleanupPreview {
+    pub count: i64,
+    pub bytes: i64,
+    pub pinned_excluded: i64,
+    pub oldest_created_at: Option<i64>,
+    pub newest_created_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RequestHistoryCleanupResult {
+    pub deleted: i64,
+    pub bytes: i64,
+    pub pinned_excluded: i64,
+}
+
+/// 一条历史各文本大字段的字节数估算（与清理预览/实际清理共用同一口径）。
+const HISTORY_ROW_BYTES_SQL: &str = "(COALESCE(LENGTH(CAST(draft_json AS BLOB)), 0)
+  + COALESCE(LENGTH(CAST(variable_snapshot_json AS BLOB)), 0)
+  + COALESCE(LENGTH(CAST(resolved_json AS BLOB)), 0)
+  + COALESCE(LENGTH(CAST(summary_json AS BLOB)), 0)
+  + COALESCE(LENGTH(CAST(steps_json AS BLOB)), 0)
+  + COALESCE(LENGTH(CAST(response_body AS BLOB)), 0)
+  + COALESCE(LENGTH(CAST(response_headers_json AS BLOB)), 0)
+  + COALESCE(LENGTH(CAST(request_headers_json AS BLOB)), 0)
+  + COALESCE(LENGTH(CAST(request_body AS BLOB)), 0))";
+
+/// 生成清理的 WHERE 子句与参数；`delete_filter=true` 时按 `include_pinned` 追加置顶过滤。
+/// 未完成（`finished_at IS NULL`）的 pending 记录一律不进入清理范围（预览/置顶排除/删除同口径）：
+/// 删除占位会让同一 attemptId 在收尾时无处可写，甚至被重试再次发送。
+fn history_cleanup_where(
+    scope: &RequestHistoryCleanupScope,
+    delete_filter: bool,
+) -> (String, Vec<rusqlite::types::Value>) {
+    let mut clauses: Vec<String> = vec!["finished_at IS NOT NULL".to_string()];
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(before) = scope.before {
+        clauses.push("created_at < ?".to_string());
+        values.push(before.into());
+    }
+    if let Some(source) = scope.source.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        clauses.push("source = ?".to_string());
+        values.push(source.to_string().into());
+    }
+    if let Some(task_id) = scope.task_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        clauses.push("task_id = ?".to_string());
+        values.push(task_id.to_string().into());
+    }
+    if let Some(saved_id) = scope
+        .saved_request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        clauses.push("saved_request_id = ?".to_string());
+        values.push(saved_id.to_string().into());
+    }
+    if delete_filter && !scope.include_pinned {
+        clauses.push("pinned_at IS NULL".to_string());
+    }
+    (clauses.join(" AND "), values)
+}
+
+pub fn preview_request_history_cleanup(
+    scope: &RequestHistoryCleanupScope,
+) -> Result<RequestHistoryCleanupPreview, DbError> {
+    with_db(|conn, _| {
+        let (scope_sql, values) = history_cleanup_where(scope, false);
+        let pinned_excluded: i64 = if scope.include_pinned {
+            0
+        } else {
+            conn.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM request_history WHERE {scope_sql} AND pinned_at IS NOT NULL"
+                ),
+                rusqlite::params_from_iter(values.iter()),
+                |row| row.get(0),
+            )?
+        };
+        let (delete_sql, delete_values) = history_cleanup_where(scope, true);
+        let (count, bytes, oldest, newest): (i64, i64, Option<i64>, Option<i64>) = conn.query_row(
+            &format!(
+                "SELECT COUNT(*), COALESCE(SUM({HISTORY_ROW_BYTES_SQL}), 0), MIN(created_at), MAX(created_at)
+                   FROM request_history WHERE {delete_sql}"
+            ),
+            rusqlite::params_from_iter(delete_values.iter()),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        Ok(RequestHistoryCleanupPreview {
+            count,
+            bytes,
+            pinned_excluded,
+            oldest_created_at: if count > 0 { oldest } else { None },
+            newest_created_at: if count > 0 { newest } else { None },
+        })
+    })
+}
+
+/// 事务清理 `request_history`；绝不触碰 `logs` / `test_runs` / 接口库 / 环境。
+pub fn cleanup_request_history(
+    scope: &RequestHistoryCleanupScope,
+) -> Result<RequestHistoryCleanupResult, DbError> {
+    with_db(|conn, _| {
+        let tx = conn.transaction()?;
+        let (scope_sql, values) = history_cleanup_where(scope, false);
+        let pinned_excluded: i64 = if scope.include_pinned {
+            0
+        } else {
+            tx.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM request_history WHERE {scope_sql} AND pinned_at IS NOT NULL"
+                ),
+                rusqlite::params_from_iter(values.iter()),
+                |row| row.get(0),
+            )?
+        };
+        let (delete_sql, delete_values) = history_cleanup_where(scope, true);
+        let (deleted, bytes): (i64, i64) = tx.query_row(
+            &format!(
+                "SELECT COUNT(*), COALESCE(SUM({HISTORY_ROW_BYTES_SQL}), 0)
+                   FROM request_history WHERE {delete_sql}"
+            ),
+            rusqlite::params_from_iter(delete_values.iter()),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        tx.execute(
+            &format!("DELETE FROM request_history WHERE {delete_sql}"),
+            rusqlite::params_from_iter(delete_values.iter()),
+        )?;
+        tx.commit()?;
+        Ok(RequestHistoryCleanupResult {
+            deleted,
+            bytes,
+            pinned_excluded,
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 任务更新：带 `expected_updated_at` 版本校验（旧 `update_task_config` 不变）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub enum TaskUpdateOutcome {
+    Updated(TaskRow),
+    NotFound,
+    VersionConflict(TaskRow),
+}
+
+fn get_task_in(conn: &Connection, id: &str) -> Result<Option<TaskRow>, DbError> {
+    let mut statement = conn.prepare("SELECT * FROM tasks WHERE id = ?1")?;
+    let mut rows = statement.query_map(params![id], map_task)?;
+    Ok(rows.next().transpose()?)
+}
+
+/// 在同一数据库锁内校验 `updated_at` 再更新，避免「比较后被并发修改」。
+/// `expected_updated_at=None` 时与旧 `update_task_config` 等价。
+pub fn update_task_config_checked(
+    id: &str,
+    input: &NewTaskInput,
+    now: i64,
+    expected_updated_at: Option<i64>,
+) -> Result<TaskUpdateOutcome, DbError> {
+    with_db(|conn, _| {
+        let current_updated_at: Option<i64> = conn
+            .query_row(
+                "SELECT updated_at FROM tasks WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current_updated_at) = current_updated_at else {
+            return Ok(TaskUpdateOutcome::NotFound);
+        };
+        if let Some(expected) = expected_updated_at {
+            if expected != current_updated_at {
+                let current = get_task_in(conn, id)?
+                    .ok_or_else(|| DbError("任务在读取期间消失".into()))?;
+                return Ok(TaskUpdateOutcome::VersionConflict(current));
+            }
+        }
+        update_task_row(conn, id, input, now)?;
+        let task = get_task_in(conn, id)?
+            .ok_or_else(|| DbError("任务在更新期间消失".into()))?;
+        Ok(TaskUpdateOutcome::Updated(task))
     })
 }
 

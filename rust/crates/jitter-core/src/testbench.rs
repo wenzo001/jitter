@@ -11,7 +11,8 @@ use crate::curl_parser::{
     normalize_structured, parse_curl_command, CurlParseError, StructuredRequestInput,
 };
 use crate::executor::{
-    self, evaluate_precheck, evaluate_success, execute_test_request, TestRequestOutcome,
+    self, evaluate_precheck, evaluate_success, execute_test_request,
+    execute_test_request_with_limit, TestRequestOutcome,
 };
 use crate::guard::{
     self, evaluate_host_guard, evaluate_local_guard_async, has_host_conditions,
@@ -307,19 +308,56 @@ fn skip_main_step(request: &RequestSpec, detail: &str) -> TestStep {
     }
 }
 
+/// 草稿试跑已经展开/校验后的固定请求：主、前置、通知分别保留自己的 options。
+/// 传入后 `run_test_bench` 不再从 `curl` / 原始 `rawCurl` 重建请求（原值只作记录）。
+#[derive(Debug, Clone)]
+pub struct ResolvedBenchRequests {
+    pub main: RequestSpec,
+    pub precheck: Option<RequestSpec>,
+    pub notify: Option<RequestSpec>,
+}
+
+async fn execute_bench_request(
+    request: &RequestSpec,
+    body_limit: Option<usize>,
+) -> TestRequestOutcome {
+    match body_limit {
+        Some(limit) => execute_test_request_with_limit(request, limit).await,
+        None => execute_test_request(request).await,
+    }
+}
+
 /// 完整跑一遍链路。请求构造失败也以失败步骤返回，不抛错。
 pub async fn run_test_bench(input: &Json) -> TestBenchResult {
+    run_test_bench_inner(input, None, None).await
+}
+
+/// 草稿试跑：使用已展开的固定 `ResolvedRequest` 驱动同一执行器/条件/通知/超时链路，
+/// 响应体留存上限独立于正式日志（`debugBodyLimitBytes`）。
+pub async fn run_test_bench_resolved(
+    input: &Json,
+    resolved: &ResolvedBenchRequests,
+    body_limit: usize,
+) -> TestBenchResult {
+    run_test_bench_inner(input, Some(resolved), Some(body_limit)).await
+}
+
+async fn run_test_bench_inner(
+    input: &Json,
+    resolved: Option<&ResolvedBenchRequests>,
+    body_limit: Option<usize>,
+) -> TestBenchResult {
     let started_at = executor::now_ms();
     let mut steps: Vec<TestStep> = Vec::new();
     let mut summary = TestBenchSummary::default();
 
-    // 1) 解析主请求。
+    // 1) 解析主请求。草稿试跑直接使用已展开的固定主请求（不经 curl 重建）。
     let parse_started = executor::now_ms();
-    let main = match build_request("", input) {
+    let main = match resolved.map(|resolved| resolved.main.clone()).map(Ok).unwrap_or_else(|| build_request("", input)) {
         Ok(spec) => {
             steps.push(TestStep {
                 key: "parse".to_string(),
-                title: "解析 curl".to_string(),
+                title: if resolved.is_some() { "解析请求" } else { "解析 curl" }.to_string(),
                 status: "ok".to_string(),
                 detail: describe_transport(&spec),
                 duration_ms: Some((executor::now_ms() - parse_started).max(0)),
@@ -416,6 +454,10 @@ pub async fn run_test_bench(input: &Json) -> TestBenchResult {
         || pick_str(input, "precheck_url")
             .map(str::trim)
             .filter(|text| !text.is_empty())
+            .is_some()
+        // 草稿试跑：已展开的固定前置请求本身就是 guard curl（无需旧字段存在）。
+        || resolved
+            .and_then(|resolved| resolved.precheck.as_ref())
             .is_some();
 
     if guard_on
@@ -489,7 +531,11 @@ pub async fn run_test_bench(input: &Json) -> TestBenchResult {
 
     if guard_on && has_guard_curl {
         let guard_started = executor::now_ms();
-        let guard_request = match build_request("precheck", input) {
+        let guard_request = match resolved
+            .and_then(|resolved| resolved.precheck.clone())
+            .map(Ok)
+            .unwrap_or_else(|| build_request("precheck", input))
+        {
             Ok(spec) => spec,
             Err(message) => {
                 steps.push(failure_step(
@@ -503,7 +549,7 @@ pub async fn run_test_bench(input: &Json) -> TestBenchResult {
                 return TestBenchResult { steps, summary };
             }
         };
-        let guard_response = execute_test_request(&guard_request).await;
+        let guard_response = execute_bench_request(&guard_request, body_limit).await;
         let verdict = evaluate_precheck(&crate::executor::PrecheckInput {
             status: guard_response.status,
             body: Some(guard_response.body.as_str()),
@@ -534,7 +580,7 @@ pub async fn run_test_bench(input: &Json) -> TestBenchResult {
 
     // 3) 主请求。
     let main_started = executor::now_ms();
-    let main_response = execute_test_request(&main).await;
+    let main_response = execute_bench_request(&main, body_limit).await;
     steps.push(response_step(
         "main",
         "主请求",
@@ -604,7 +650,7 @@ pub async fn run_test_bench(input: &Json) -> TestBenchResult {
                 response: None,
             });
         } else if !input.get("send_notify").map(is_truthy).unwrap_or(false) {
-            let (request, detail) = match build_request("notify", input) {
+            let (request, detail) = match notify_request(resolved, input) {
                 Ok(preview) => (
                     Some(request_step_info(&preview)),
                     format!(
@@ -624,9 +670,9 @@ pub async fn run_test_bench(input: &Json) -> TestBenchResult {
                 response: None,
             });
         } else {
-            match build_request("notify", input) {
+            match notify_request(resolved, input) {
                 Ok(notify) => {
-                    let notify_response = execute_test_request(&notify).await;
+                    let notify_response = execute_bench_request(&notify, body_limit).await;
                     steps.push(response_step(
                         "notify",
                         "发送通知",
@@ -661,6 +707,17 @@ pub async fn run_test_bench(input: &Json) -> TestBenchResult {
 
     summary.total_ms = (executor::now_ms() - started_at).max(0);
     TestBenchResult { steps, summary }
+}
+
+/// 通知请求：草稿试跑用已展开的固定通知请求；旧载荷仍按原规则从输入构造。
+fn notify_request(
+    resolved: Option<&ResolvedBenchRequests>,
+    input: &Json,
+) -> Result<RequestSpec, String> {
+    match resolved.and_then(|resolved| resolved.notify.clone()) {
+        Some(spec) => Ok(spec),
+        None => build_request("notify", input),
+    }
 }
 
 fn assert_input_failed(

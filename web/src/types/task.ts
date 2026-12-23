@@ -110,6 +110,14 @@ export interface TaskPayload {
   method?: string
   headers?: string
   body?: string
+  /** 主请求高级选项（camelCase RequestOptions）；旧后端忽略。 */
+  request_options?: Record<string, unknown>
+  /** 前置请求高级选项。 */
+  precheck_options?: Record<string, unknown>
+  /** 通知请求高级选项。 */
+  notify_options?: Record<string, unknown>
+  /** 更新任务时的乐观并发校验；与当前 updated_at 不同返回 409。 */
+  expected_updated_at?: number
   notify_curl?: string
   expect_status?: number
   expect_body?: string

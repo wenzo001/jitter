@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-12-18 · v2.1.55 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-12-23 · v3.0.0 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -14,7 +14,7 @@ Jitter 是一个常驻本机的定时 HTTP 请求工具：粘 curl → 定时间
 早期那条 Bun/TypeScript 后端（根目录 `src/`、`bun.lock`、`tsconfig.json`、`ecosystem.config.cjs`）已**彻底删除**，
 Dockerfile / CI / 发布流水线都走 Rust 主线。不要把它捡回来。
 
-**当前版本号：v2.1.55**，改动：固定任务列表刷新按钮宽度，刷新时不再挤压「新建任务」按钮：<https://github.com/wenzo001/jitter/releases/tag/v2.1.55>。上一版 v2.1.54：<https://github.com/wenzo001/jitter/releases/tag/v2.1.54>；上一版 v2.1.53：<https://github.com/wenzo001/jitter/releases/tag/v2.1.53>；上一版 v2.1.52：<https://github.com/wenzo001/jitter/releases/tag/v2.1.52>；上一版 v2.1.51：<https://github.com/wenzo001/jitter/releases/tag/v2.1.51>；上一版 v2.1.50：<https://github.com/wenzo001/jitter/releases/tag/v2.1.50>；上一版 v2.1.49：<https://github.com/wenzo001/jitter/releases/tag/v2.1.49>；上一版 v2.1.48：<https://github.com/wenzo001/jitter/releases/tag/v2.1.48>；上一版 v2.1.47：<https://github.com/wenzo001/jitter/releases/tag/v2.1.47>；上一版 v2.1.46：<https://github.com/wenzo001/jitter/releases/tag/v2.1.46>；上一版 v2.1.45：<https://github.com/wenzo001/jitter/releases/tag/v2.1.45>；上一版 v2.1.44：<https://github.com/wenzo001/jitter/releases/tag/v2.1.44>。
+**当前版本号：v3.0.0**，改动：新增「接口调试」独立工作区（统一请求编辑器、cURL 双向解析、参数自由编辑、历史置顶与回放、接口库分组、三层变量与环境、任务固定值转换与同步）：<https://github.com/wenzo001/jitter/releases/tag/v3.0.0>。上一版 v2.1.55：<https://github.com/wenzo001/jitter/releases/tag/v2.1.55>。上一版 v2.1.54：<https://github.com/wenzo001/jitter/releases/tag/v2.1.54>；上一版 v2.1.53：<https://github.com/wenzo001/jitter/releases/tag/v2.1.53>；上一版 v2.1.52：<https://github.com/wenzo001/jitter/releases/tag/v2.1.52>；上一版 v2.1.51：<https://github.com/wenzo001/jitter/releases/tag/v2.1.51>；上一版 v2.1.50：<https://github.com/wenzo001/jitter/releases/tag/v2.1.50>；上一版 v2.1.49：<https://github.com/wenzo001/jitter/releases/tag/v2.1.49>；上一版 v2.1.48：<https://github.com/wenzo001/jitter/releases/tag/v2.1.48>；上一版 v2.1.47：<https://github.com/wenzo001/jitter/releases/tag/v2.1.47>；上一版 v2.1.46：<https://github.com/wenzo001/jitter/releases/tag/v2.1.46>；上一版 v2.1.45：<https://github.com/wenzo001/jitter/releases/tag/v2.1.45>；上一版 v2.1.44：<https://github.com/wenzo001/jitter/releases/tag/v2.1.44>。
 发布走 `v*` 标签，标签打在哪一版 README 里就写哪一版。
 接手第一件事：跑一遍第五节的构建与测试，确认基线是绿的，再决定要不要提交。
 
@@ -1455,3 +1455,49 @@ SIGTERM、auth reset、旧备份恢复）。
   不需要重启（这是 F1 修复的直接验证）。
 - 新库给旧版程序：不 bump `SCHEMA_VERSION`，旧版忽略新表照常启动（构造保证，未实跑旧二进制）。
 - 复查报告：`docs/design/2026-12-11-lan-access-review.md`（9 个问题的定位、修复与剩余风险）。
+
+---
+
+## 十一、v3.0.0：接口调试工作区 P0（2026-12-23）
+
+需求与验收：`docs/design/2026-12-21-api-debug-workspace.md`。发布版本 **v3.0.0**；
+交付前已用隔离实例（`ci-workspace-e2e` 端口 18092、`ci-upgrade-e2e` 端口 18093）和本机回显验证。
+
+### 11.1 入口与用户路径
+
+- 顶栏新增一级页签「定时任务 / 接口调试」，默认定时任务；`ApiWorkspace.vue` 用 `v-show` 常驻，切页不丢任务状态 / 草稿 / 结果 / 历史筛选。
+- 接口调试：左栏新建、导入 cURL、从任务导入、搜索、历史 / 接口库；主区环境 / 方法 / URL / 发送 / 预览 / 保存 / 另存 / 转为任务 / 同步到已有任务；统一编辑器（Query / Headers / Cookie / Auth / Body JSON 源码与树 / 请求级变量 / 高级 / 执行条件 / 成功判定 / 通知）；结果区复用 `ResponseViewer`。
+- 任务快捷试跑（顶栏 / 任务卡 / 任务表单）改走草稿模式：主请求 / 前置请求 / 通知请求三个分段共用统一 `RequestEditor`（前置 / 通知新建 URL 用 cURL 视图），记录独立调试历史（`source=debug|task`），不写正式 `logs`；旧 `test_runs` 仍可回看，标记「旧记录」、不补全/不重放。
+- 任务 → 工作区通过「从任务导入」或 `GET /api/requests/task-draft/:taskId`；旧 cURL 优先，结构化字段回退，限制写入 `warnings`（旧 cURL 非法时不能当无损配置自动重发）。
+- 工作区 → 任务：「转为任务」把预览后的固定值预填进 `TaskForm`（`applyResolvedTaskPayload`）；「同步到已有任务」由 `TaskSyncDialog` 处理，默认仅主请求，差异并排、可取消零写入，确认时带 `expected_updated_at`，保留排期 / 启停 / 展示 / 日志等旧字段。
+
+### 11.2 后端与数据
+
+- `jitter-core/src/request_draft.rs`（约 3300 行，纯函数）：版本化 `RequestDraft` / `HttpDraft`、cURL 双向解析与 CMD/Bash 续行、变量三层解析与按字段编码、JSON 类型化替换、Header 合并计划、模板/实际 cURL 导出、预览/校验、旧任务转草稿。`curl_parser.rs` 仅把既有辅助函数改为 `pub(crate)` 并导出分类辅助，旧解析行为不变。
+- `db.rs` 加法迁移（`SCHEMA_VERSION` 仍为 1）：`request_history`、`saved_requests`、`request_collections`、`request_environments`、`request_variables`；`init_db` 事务内幂等建表并把未完成 `request_history` 标成 `interrupted`；`request_history` 列表 SQL 不选正文 / 步骤；清理只动 `request_history`；删除任务沿用旧约定删 logs/test_runs，但不删独立调试历史。
+- `api.rs` 新增：`/api/requests/{parse,preview,task-draft/:taskId}`、`/api/request-history*`、`/api/request-collections*`、`/api/saved-requests*`、`/api/request-environments*`、`/api/request-variables`、`/api/tasks/:id/request-history`；`/api/test/run` 新增 `mode:"draft"` 分支（attemptId 幂等占位、失败也留档、留档失败不重发、`history_id/history_saved/history_error/sent/duplicate`）；旧载荷 `{curl, ...}` 完全走原逻辑、旧 `test_runs` / 10 条策略不变。
+- draft 执行走 `run_test_bench_resolved` + `ResolvedRequest`（主 / 前置 / 通知各自 options），仍复用同一执行器 / 条件 / 通知 / 超时链路；`debugBodyLimitBytes`（默认 4 MiB）只用于 draft 试跑，旧载荷仍用 `logBodyLimitBytes`。`parse_task_input` 支持可选 `request_options/precheck_options/notify_options`；`PUT /api/tasks/:id` 支持可选 `expected_updated_at`（冲突 409 `TASK_VERSION_CONFLICT`）。
+- 新响应字段 / 路由细节见 `.tmp/workspace-contract.md`（本地实施契约）；错误沿用 `{error, code?, field?, hint?}`。环境被接口引用默认 409 `ENVIRONMENT_IN_USE`，force 删除会清 `environmentId` 且接口 version+1；历史置顶删除需 `confirm_pinned`；清理默认 `keepDays=180`、排除置顶，`all/before/source/taskId/savedRequestId/includePinned` 可选。
+
+### 11.3 前端新文件
+
+- `web/src/types/workspace.ts`、`api/workspace.ts`、`stores/workspace.ts`；`components/workspace/` 19 个组件（`ApiWorkspace`、`RequestEditor`、`KeyValueEditor`、`BodyEditor`、`JsonTreeEditor`、`CurlEditor`、`CurlImportDialog`、`HttpDraftEditor`、`ConditionsEditor`、`ResponseViewer`、`HistoryPanel`、`HistoryDetailDrawer`、`HistoryCleanupDialog`、`SavedPanel`、`EnvironmentDialog`、`TaskSyncDialog`、`ExtractVariableDialog`、`SaveRequestDialog`、`copy.ts`）。
+- `utils/draftBridge.ts`（任务表单 ↔ 草稿）；`TaskForm.vue` 保留旧模式并新增 options 保留 / `applyResolvedTaskPayload` / 草稿回填；`TestBenchDialog.vue` 改用统一 `RequestEditor` + `ResponseViewer`，支持草稿试跑、历史回看与旧记录说明；`App.vue` 一级入口 / 转为任务 / 同步后刷新；两套 locale 各新增约 790 行（无裸 `|`）。
+- 关键 `data-testid`：`nav-tasks/nav-workspace`、`ws-*`（发送、导入、预览、历史、接口库、环境、同步、清理、抽取等）。验证脚本依赖其中核心 id；改 UI 时尽量保留。
+
+### 11.4 验证结果（2026-12-23，最终 release 构建）
+
+- 前端：`bun run typecheck` exit 0；`bun run test` **49 文件 / 404 项全绿**（基线 40 / 295；新增 workspace pure 28 / store 36 / components 21 / page 5 / dialogs 5 / keyboard 3，以及 task-workspace-bridge 7、task-form-options 2、testbench-race 2）；`bun run build` 成功（chunk 2.21 MB / gzip 611 KB，保留既有大 chunk 警告）。
+- Rust：`cargo +1.100.0 test --workspace --jobs 1` **786 passed / 0 failed**（基线 688；request_draft 69、request_workspace 12、testbench_draft 6、app 176）。`cargo +1.100.0 build --release -p jitter-app --jobs 1` 成功。
+- 隔离后端验收：`scripts/workspace-acceptance.mjs` 在最终 release 上 **85/85**；真实浏览器（Brave + Playwright）：`e2e-workspace-browser.mjs` **28/28**、`e2e-workspace-advanced.mjs` **30/30**（A01–A11、A13 主要交互 + 试跑前置跳过；无 console/page error、无 5xx）。
+- 升级/备份/回退：`scripts/verify-upgrade-backup.mjs` **22/22**——旧版 v2.1.51 建旧库（task/log/test_run）→ 新版升级补齐 5 表且旧内容不变 → 重复启动幂等 → 旧备份恢复 → 新备份恢复 → 旧版二进制回退可读 → 新版重开仍保留新历史/置顶/正文。
+- 重启/中断：主实例重启前后 pinned=1 / tasks / saved / envs 保持；插入 pending 历史后重启自动标 `interrupted`（错误「程序异常退出，结果未知；不会自动补发」），回显调用数 0→0，不补发。
+- 日志 / 证据：`.tmp/final-cargo-test.log`、`.tmp/final-vitest.log`、`.tmp/ci-workspace-e2e/acceptance-release-final.log`、`browser-release-final.log`、`browser-advanced-final.log`、`.tmp/ci-upgrade-e2e-result.log`；截图在 `.tmp/ci-workspace-e2e/screens/`。详细 A01–A14 报告见 `docs/design/2026-12-23-api-debug-workspace-implementation-report.md`。
+- 发布前独立审查（`/ponytail-review`）确认并修复 23 个真实问题（后端 8、解析核心 8、前端 7），新增/更新回归后上述最终数字；新增错误码 `ATTEMPT_INTERRUPTED`（409，中断 attempt 重试不再返回伪造成功）、`ENVIRONMENT_NOT_FOUND`（400，保存接口引用不存在环境）、pending 历史 DELETE 409 `ATTEMPT_IN_PROGRESS`、page 越界 400 `INVALID_QUERY`；详见实施报告第 6 节。
+
+### 11.5 已知限制与回退
+
+- `TestBenchDialog` 的主 / 前置 / 通知已分段共用 `RequestEditor`（嵌入时新建前置 / 通知 URL 用 cURL 视图；无工作区顶部 URL 栏）；`TaskForm` 内联的前置、通知仍使用 cURL 文本输入，完整参数表编辑在接口调试工作区内完成。任务下复杂的非 cURL 旧配置在统一编辑器里可能有损，界面通过 `warnings` 明示并避免自动重放。
+- 调试正文默认 4 MiB 上限，超过即截断并标记；未实现流式 / 外置正文分片（与正式日志的内容寻址存储相互独立）。
+- 旧版回退：停止新进程后直接换回旧二进制即可；新增表保留，旧版忽略它们。恢复旧备份到新版会自动补齐新表；恢复备份前系统仍会生成安全快照。
+- 清理：本轮测试实例 / 回显服务应全部停止；本次 `ci-workspace-e2e`、`ci-upgrade-e2e` 进程已停，临时数据 / 截图留在 `.tmp/` 作为证据（`git` 忽略），未触碰用户生产实例与真实业务库。

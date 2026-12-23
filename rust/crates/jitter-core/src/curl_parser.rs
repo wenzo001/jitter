@@ -30,7 +30,7 @@ fn err<T>(message: impl Into<String>) -> Result<T, CurlParseError> {
     Err(CurlParseError(message.into()))
 }
 
-const MULTIPLE_URL_ERROR: &str = "只支持一个目标 URL；发现额外参数。若它属于 URL，请把完整 URL 加单引号或把空格编码为 %20；也可能是重复粘贴了 curl。";
+pub(crate) const MULTIPLE_URL_ERROR: &str = "只支持一个目标 URL；发现额外参数。若它属于 URL，请把完整 URL 加单引号或把空格编码为 %20；也可能是重复粘贴了 curl。";
 
 const SHORT_FLAGS: [&str; 4] = ["I", "G", "k", "L"];
 const SHORT_MAPPED: [&str; 11] = ["X", "H", "d", "b", "A", "e", "u", "U", "x", "r", "m"];
@@ -349,7 +349,7 @@ const LONG_REJECT: [&str; 106] = [
     "variable",
 ];
 
-fn reject_message(flag: &str) -> Option<&'static str> {
+pub(crate) fn reject_message(flag: &str) -> Option<&'static str> {
     Some(match flag {
         "-F" | "--form" | "--form-string" => {
             "不支持 multipart/form-data，请改用 --data-binary/--json 或结构化表单"
@@ -392,14 +392,60 @@ fn reject_message(flag: &str) -> Option<&'static str> {
     })
 }
 
-fn reject_flag(flag: &str) -> CurlParseError {
+pub(crate) fn reject_flag(flag: &str) -> CurlParseError {
     match reject_message(flag) {
         Some(reason) => CurlParseError(format!("不支持的 curl 参数: {flag}（{reason}）")),
         None => CurlParseError(format!("不支持的 curl 参数: {flag}")),
     }
 }
 
-const SINGLE_VALUE_HEADERS: [&str; 7] = [
+/// 供 request_draft 复用：把 curl 参数归类为 applied / ignored / rejected，保持与解析器同一份名单。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParamClass {
+    Applied,
+    Ignored,
+    Rejected,
+}
+
+pub(crate) fn classify_long_option(name: &str) -> Option<ParamClass> {
+    if LONG_FLAGS.contains(&name) || LONG_MAPPED.contains(&name) {
+        Some(ParamClass::Applied)
+    } else if LONG_NOOP.contains(&name) || LONG_NOOP_WITH_VALUE.contains(&name) {
+        Some(ParamClass::Ignored)
+    } else if LONG_REJECT.contains(&name) {
+        Some(ParamClass::Rejected)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn classify_short_option(flag: char) -> Option<ParamClass> {
+    let text = flag.to_string();
+    let key = text.as_str();
+    if SHORT_FLAGS.contains(&key) || SHORT_MAPPED.contains(&key) {
+        Some(ParamClass::Applied)
+    } else if SHORT_NOOP.contains(&key) || SHORT_NOOP_WITH_VALUE.contains(&key) {
+        Some(ParamClass::Ignored)
+    } else if SHORT_REJECT.contains(&key) {
+        Some(ParamClass::Rejected)
+    } else {
+        None
+    }
+}
+
+/// 该长参数是否带取值（仅对会被解析/忽略的参数有意义；被拒绝参数不需要取值）。
+pub(crate) fn long_option_takes_value(name: &str) -> bool {
+    LONG_MAPPED.contains(&name) || LONG_NOOP_WITH_VALUE.contains(&name)
+}
+
+/// 该短参数是否带取值。
+pub(crate) fn short_option_takes_value(flag: char) -> bool {
+    let text = flag.to_string();
+    let key = text.as_str();
+    SHORT_MAPPED.contains(&key) || SHORT_NOOP_WITH_VALUE.contains(&key)
+}
+
+pub(crate) const SINGLE_VALUE_HEADERS: [&str; 7] = [
     "authorization",
     "user-agent",
     "referer",
@@ -410,9 +456,9 @@ const SINGLE_VALUE_HEADERS: [&str; 7] = [
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct HeaderEntry {
-    name: String,
-    value: String,
+pub(crate) struct HeaderEntry {
+    pub(crate) name: String,
+    pub(crate) value: String,
 }
 
 /// 保持插入顺序的头集合（JS 的 `Map` 是有序的）。
@@ -511,11 +557,11 @@ const ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
-fn encode_uri_component(value: &str) -> String {
+pub(crate) fn encode_uri_component(value: &str) -> String {
     utf8_percent_encode(value, ENCODE_SET).to_string()
 }
 
-fn safe_decode(value: &str) -> String {
+pub(crate) fn safe_decode(value: &str) -> String {
     percent_decode_str(value).decode_utf8_lossy().to_string()
 }
 
@@ -638,7 +684,7 @@ pub fn tokenize_curl(input: &str) -> Result<Vec<String>, CurlParseError> {
     Ok(tokens)
 }
 
-fn validate_url(raw: &str) -> Result<String, CurlParseError> {
+pub(crate) fn validate_url(raw: &str) -> Result<String, CurlParseError> {
     let parsed = Url::parse(raw).map_err(|_| CurlParseError(format!("URL 无效: {raw}")))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return err("URL 协议只支持 http/https");
@@ -715,7 +761,7 @@ fn percent_encode_non_ascii(raw: &str) -> String {
     out
 }
 
-fn validate_method(raw: &str) -> Result<String, CurlParseError> {
+pub(crate) fn validate_method(raw: &str) -> Result<String, CurlParseError> {
     let method = raw.trim().to_uppercase();
     let valid = !method.is_empty()
         && method
@@ -730,7 +776,7 @@ fn validate_method(raw: &str) -> Result<String, CurlParseError> {
     Ok(method)
 }
 
-fn parse_header_line(line: &str) -> Result<HeaderEntry, CurlParseError> {
+pub(crate) fn parse_header_line(line: &str) -> Result<HeaderEntry, CurlParseError> {
     let trimmed = line.trim();
     let index = trimmed.find(':');
     if index.is_none() && trimmed.ends_with(';') {
@@ -755,7 +801,7 @@ fn parse_header_line(line: &str) -> Result<HeaderEntry, CurlParseError> {
     Ok(HeaderEntry { name, value })
 }
 
-fn basic_auth(value: &str) -> String {
+pub(crate) fn basic_auth(value: &str) -> String {
     let (user, pass) = match value.find(':') {
         Some(index) => (&value[..index], &value[index + 1..]),
         None => (value, ""),
@@ -764,7 +810,7 @@ fn basic_auth(value: &str) -> String {
     format!("Basic {encoded}")
 }
 
-fn parse_seconds(value: &str, flag: &str) -> Result<i64, CurlParseError> {
+pub(crate) fn parse_seconds(value: &str, flag: &str) -> Result<i64, CurlParseError> {
     let trimmed = value.trim();
     let valid = !trimmed.is_empty()
         && trimmed
@@ -848,12 +894,12 @@ fn append_query(url: &str, query: &str) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct ValidatedProxy {
-    url: String,
-    authorization: Option<String>,
+pub(crate) struct ValidatedProxy {
+    pub(crate) url: String,
+    pub(crate) authorization: Option<String>,
 }
 
-fn validate_proxy(value: &str) -> Result<ValidatedProxy, CurlParseError> {
+pub(crate) fn validate_proxy(value: &str) -> Result<ValidatedProxy, CurlParseError> {
     let trimmed = value.trim();
     // `/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//`：有协议前缀才原样使用，否则补 http://。
     fn has_scheme_prefix(value: &str) -> bool {
@@ -1284,7 +1330,7 @@ pub fn parse_curl_command(input: &str) -> Result<RequestSpec, CurlParseError> {
 /// 只允许这些协议」，`--proto-default` 是「URL 缺协议时用这个协议」，而且 `--proto`
 /// 还支持 `-ftp` 这样的禁用前缀。本程序只发 http/https 请求，所以统一近似成同一套
 /// 白名单：值里出现 http/https 之外的协议就报错，只含 http/https 就接受。
-fn validate_protocol_list(flag: &str, value: &str) -> Result<(), CurlParseError> {
+pub(crate) fn validate_protocol_list(flag: &str, value: &str) -> Result<(), CurlParseError> {
     let protocols: Vec<String> = value
         .split(',')
         .map(|protocol| protocol.trim().to_lowercase())

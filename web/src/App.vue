@@ -9,6 +9,7 @@ import { getTask, resumeTask, runTask, startTask, stopTask } from '@/api/tasks'
 import { BACKEND_MARKERS, setUnauthorizedHandler } from '@/api/client'
 import type { Task } from '@/types/task'
 import type { TestBenchConfig } from '@/types/testbench'
+import type { ResolvedTaskDraftPayload } from '@/types/workspace'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { useDiagnosticsStore } from '@/stores/diagnostics'
@@ -35,6 +36,7 @@ import DiagnosticsDialog from '@/components/dialogs/DiagnosticsDialog.vue'
 import RuntimeLogsDialog from '@/components/dialogs/RuntimeLogsDialog.vue'
 import DataViewPanel from '@/components/view/DataViewPanel.vue'
 import TemplateManagerDialog from '@/components/view/TemplateManagerDialog.vue'
+import ApiWorkspace from '@/components/workspace/ApiWorkspace.vue'
 import { useViewStore } from '@/stores/view'
 import ErrorBoundary from '@/components/common/ErrorBoundary.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
@@ -73,6 +75,51 @@ function onPaneChange(value: unknown): void {
 
 const taskFormRef = ref<InstanceType<typeof TaskForm> | null>(null)
 const testRef = ref<InstanceType<typeof TestBenchDialog> | null>(null)
+const workspaceRef = ref<InstanceType<typeof ApiWorkspace> | null>(null)
+
+/**
+ * 一级页签：默认仍是「定时任务」首页；「接口调试」常驻挂载（v-show），
+ * 切换页签不丢两边的草稿 / 响应 / 筛选与任务的选中 / 轮询状态。
+ */
+const activeTab = ref<'tasks' | 'api'>('tasks')
+
+/** 供任务卡 / 任务表单等入口调用：切到接口调试页并从任务草稿载入。 */
+async function openWorkspaceWithTask(taskId: string): Promise<void> {
+  activeTab.value = 'api'
+  await nextTick()
+  await workspaceRef.value?.loadTaskDraft(taskId)
+}
+
+function openWorkspace(): void {
+  activeTab.value = 'api'
+}
+
+/** 工作区「转为任务」：打开 TaskForm 并预填已解析的固定值；用户保存前零写入。 */
+function onWorkspaceToTask(payload: ResolvedTaskDraftPayload): void {
+  taskActionSeq += 1
+  formMode.value = 'create'
+  formTaskName.value = payload.name ?? ''
+  void openFormAfterMount(() => {
+    taskFormRef.value?.startCreate()
+    taskFormRef.value?.applyResolvedTaskPayload?.(payload)
+  })
+}
+
+/** 「同步到已有任务」成功：刷新任务列表（不触碰排期/日志，只同步界面数据）。 */
+async function onWorkspaceSynced(_taskId: string, _taskName: string): Promise<void> {
+  try {
+    await tasks.load()
+  } catch (error) {
+    app.setStatus(error instanceof Error ? error.message : String(error), true)
+  }
+}
+
+defineExpose({
+  activeTab,
+  workspaceRef,
+  openWorkspace,
+  openWorkspaceWithTask,
+})
 
 const statsOpen = ref(false)
 const settingsOpen = ref(false)
@@ -668,6 +715,32 @@ onBeforeUnmount(() => {
             </span>
             <span class="brand-sub">{{ $t('topbar.subtitle') }}</span>
           </div>
+          <nav class="topbar-nav" role="tablist" :aria-label="$t('topbar.navLabel')">
+            <button
+              type="button"
+              role="tab"
+              class="topbar-nav-btn"
+              :class="{ 'is-active': activeTab === 'tasks' }"
+              :aria-selected="activeTab === 'tasks'"
+              data-testid="nav-tasks"
+              @click="activeTab = 'tasks'"
+            >
+              <Icon name="calendar" :size="13" />
+              {{ $t('topbar.navTasks') }}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="topbar-nav-btn"
+              :class="{ 'is-active': activeTab === 'api' }"
+              :aria-selected="activeTab === 'api'"
+              data-testid="nav-workspace"
+              @click="openWorkspace"
+            >
+              <Icon name="terminal" :size="13" />
+              {{ $t('topbar.navWorkspace') }}
+            </button>
+          </nav>
           <div class="topbar-status">
             <span class="status-line" :class="{ 'is-error': app.status.error }" role="status" aria-live="polite">
               {{ app.status.text }}
@@ -743,73 +816,85 @@ onBeforeUnmount(() => {
 
       <main class="page">
         <ErrorBoundary :label="$t('app.mainArea')" @open-diagnostics="diagnosticsOpen = true">
-          <!-- 窄屏：一次只看一栏，顶部切换；桌面端 CSS 隐藏本切换条并两栏同时显示。 -->
-          <div class="mobile-pane-switch">
-            <a-segmented
-              block
-              :value="mobilePane"
-              :options="paneOptions"
-              @change="onPaneChange"
-            />
-          </div>
-          <div class="layout" :data-pane="mobilePane">
-            <section class="column column-tasks">
-              <div class="panel">
-                <div class="panel-head">
-                  <h2 class="panel-title">
-                    {{ $t('task.panelTitle') }}
-                    <small>{{ $t('task.panelCount', { count: tasks.tasks.length }) }}</small>
-                  </h2>
-                  <div class="panel-actions">
-                    <a-button size="small" type="primary" @click="openCreate">
-                      <Icon name="plus" :size="14" />
-                      {{ $t('task.create') }}
-                    </a-button>
-                    <a-button
-                      size="small"
-                      type="text"
-                      class="refresh-btn"
-                      :disabled="tasks.loading"
-                      :aria-busy="tasks.loading"
-                      @click="refreshAll"
-                    >
-                      <Icon name="refresh" :size="13" :class="{ spinning: tasks.loading }" />
-                      {{ $t('common.refresh') }}
-                    </a-button>
-                  </div>
-                </div>
-                <TaskList
-                  :tasks="tasks.tasks"
-                  :selected-id="tasks.selectedId"
-                  :now="tasks.now"
-                  :busy-id="busyId"
-                  @select="selectTask"
-                  @run="onRun"
-                  @edit="editTask"
-                  @copy="copyTask"
-                  @test="testTask"
-                  @pause="openPause"
-                  @resume-pause="action($event, 'resumePause')"
-                  @stop="askStop"
-                  @start="action($event, 'start')"
-                  @remove="openDelete"
-                  @reorder="onReorder"
-                />
-              </div>
-            </section>
-
-            <section class="column column-detail">
-              <DataViewPanel
-                v-if="tasks.selectedTask && tasks.selectedTask.view_enabled === 1"
-                :task-id="tasks.selectedId"
-                :task-name="tasks.selectedTask?.name"
-                :auto-query="selectedTaskAutoQuery"
-                @run="runViewTask"
-                @manage-templates="templatesOpen = true"
+          <!-- 定时任务页：保持原有布局 / 轮询 / 弹窗行为，仅用 v-show 常驻。 -->
+          <div v-show="activeTab === 'tasks'" class="page-pane">
+            <!-- 窄屏：一次只看一栏，顶部切换；桌面端 CSS 隐藏本切换条并两栏同时显示。 -->
+            <div class="mobile-pane-switch">
+              <a-segmented
+                block
+                :value="mobilePane"
+                :options="paneOptions"
+                @change="onPaneChange"
               />
-              <LogsPanel @cleanup="openCleanupForTask" />
-            </section>
+            </div>
+            <div class="layout" :data-pane="mobilePane">
+              <section class="column column-tasks">
+                <div class="panel">
+                  <div class="panel-head">
+                    <h2 class="panel-title">
+                      {{ $t('task.panelTitle') }}
+                      <small>{{ $t('task.panelCount', { count: tasks.tasks.length }) }}</small>
+                    </h2>
+                    <div class="panel-actions">
+                      <a-button size="small" type="primary" @click="openCreate">
+                        <Icon name="plus" :size="14" />
+                        {{ $t('task.create') }}
+                      </a-button>
+                      <a-button
+                        size="small"
+                        type="text"
+                        class="refresh-btn"
+                        :disabled="tasks.loading"
+                        :aria-busy="tasks.loading"
+                        @click="refreshAll"
+                      >
+                        <Icon name="refresh" :size="13" :class="{ spinning: tasks.loading }" />
+                        {{ $t('common.refresh') }}
+                      </a-button>
+                    </div>
+                  </div>
+                  <TaskList
+                    :tasks="tasks.tasks"
+                    :selected-id="tasks.selectedId"
+                    :now="tasks.now"
+                    :busy-id="busyId"
+                    @select="selectTask"
+                    @run="onRun"
+                    @edit="editTask"
+                    @copy="copyTask"
+                    @test="testTask"
+                    @pause="openPause"
+                    @resume-pause="action($event, 'resumePause')"
+                    @stop="askStop"
+                    @start="action($event, 'start')"
+                    @remove="openDelete"
+                    @reorder="onReorder"
+                  />
+                </div>
+              </section>
+
+              <section class="column column-detail">
+                <DataViewPanel
+                  v-if="tasks.selectedTask && tasks.selectedTask.view_enabled === 1"
+                  :task-id="tasks.selectedId"
+                  :task-name="tasks.selectedTask?.name"
+                  :auto-query="selectedTaskAutoQuery"
+                  @run="runViewTask"
+                  @manage-templates="templatesOpen = true"
+                />
+                <LogsPanel @cleanup="openCleanupForTask" />
+              </section>
+            </div>
           </div>
+
+          <!-- 接口调试页：v-show 常驻，切页不丢草稿 / 响应 / 历史筛选。 -->
+          <ApiWorkspace
+            v-show="activeTab === 'api'"
+            ref="workspaceRef"
+            :active="activeTab === 'api'"
+            @to-task="onWorkspaceToTask"
+            @synced="onWorkspaceSynced"
+          />
         </ErrorBoundary>
       </main>
     </div>

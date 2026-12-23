@@ -24,6 +24,12 @@ import type { ViewTemplateRow } from '@/types/view'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { TestBenchConfig } from '@/types/testbench'
+import type { ResolvedTaskDraftPayload } from '@/types/workspace'
+import {
+  applyDraftToTaskForm,
+  applyResolvedPayloadToTaskForm,
+  draftFromTaskForm,
+} from '@/utils/draftBridge'
 
 const { t } = useI18n()
 
@@ -37,6 +43,10 @@ const emit = defineEmits<{
 
 const model = ref<TaskFormModel>(emptyFormModel())
 const baseline = ref(JSON.stringify(model.value))
+/** 打开/回填表单时的请求原文快照：用来判断用户是否改过 cURL，从而丢弃已过期的隐藏 options。 */
+const initialCurl = ref('')
+const initialPrecheckCurl = ref('')
+const initialNotifyCurl = ref('')
 const errors = ref<FormErrors>({})
 const submitting = ref(false)
 const editingId = ref<string | null>(null)
@@ -45,6 +55,32 @@ const editingName = ref('')
 const submitError = ref('')
 /** 当前表单是从已有任务「复制」来的草稿：提交时默认停用。 */
 const copyDraft = ref(false)
+
+function captureInitialSources(): void {
+  initialCurl.value = model.value.curl
+  initialPrecheckCurl.value = model.value.conditions.curl
+  initialNotifyCurl.value = model.value.notifyCurl
+}
+
+// 用户改了 cURL 原文，就说明新的 cURL 才是选项来源；否则旧的隐藏 options 会覆盖新加的 -k/代理。
+watch(
+  () => model.value.curl,
+  (value) => {
+    if (value !== initialCurl.value) model.value.requestOptions = ''
+  },
+)
+watch(
+  () => model.value.conditions.curl,
+  (value) => {
+    if (value !== initialPrecheckCurl.value) model.value.precheckOptions = ''
+  },
+)
+watch(
+  () => model.value.notifyCurl,
+  (value) => {
+    if (value !== initialNotifyCurl.value) model.value.notifyOptions = ''
+  },
+)
 
 /* ---------------- 数据展示（看板） ---------------- */
 
@@ -308,6 +344,7 @@ function loadTask(task: Task) {
     if (hasExpected(model.value)) expectOpen.value = ['expect']
     precheckOn.value = task.precheck_enabled === 1
     applyViewFromTask(task)
+    captureInitialSources()
     schedulePreview()
   }
   if (dirty.value) {
@@ -340,6 +377,7 @@ function loadDraft(task: Task) {
     applyViewFromTask(task)
     // 复制来的内容就是这次的起点：不改动不算「有未保存的修改」。
     baseline.value = JSON.stringify(model.value)
+    captureInitialSources()
     schedulePreview()
   }
   if (dirty.value) {
@@ -366,6 +404,7 @@ function resetForm(statusText?: string) {
   resetViewForm()
   applyDefaultWindow()
   baseline.value = JSON.stringify(model.value)
+  captureInitialSources()
   if (statusText) app.setStatus(statusText)
   schedulePreview()
 }
@@ -666,6 +705,10 @@ function buildPayload(): TaskPayload {
     payload.headers = value.headers
     if (value.body !== '') payload.body = value.body
   }
+  // 高级选项（超时 / 代理 / 重定向 / TLS）不暴露为表单字段，但编辑任务时不能丢。
+  // 只有非空对象才下发，旧后端不认识这些字段时也可安全忽略。
+  const requestOptions = parseOptionsObject(value.requestOptions)
+  if (requestOptions) payload.request_options = requestOptions
 
   const cond = value.conditions
   if (precheckOn.value) {
@@ -675,6 +718,8 @@ function buildPayload(): TaskPayload {
       payload.precheck_time_end = cond.timeEnd
     }
     if (cond.curl.trim()) payload.precheck_curl = cond.curl.trim()
+    const precheckOptions = parseOptionsObject(value.precheckOptions)
+    if (precheckOptions) payload.precheck_options = precheckOptions
     if (cond.ipPattern.trim()) payload.precheck_ip_pattern = cond.ipPattern.trim()
     if (cond.requireAc) payload.precheck_require_ac = true
     if (cond.requireNetwork) payload.precheck_require_network = true
@@ -685,6 +730,10 @@ function buildPayload(): TaskPayload {
   }
 
   if (value.notifyEnabled) payload.notify_curl = value.notifyCurl.trim()
+  if (value.notifyEnabled) {
+    const notifyOptions = parseOptionsObject(value.notifyOptions)
+    if (notifyOptions) payload.notify_options = notifyOptions
+  }
 
   // 复制出来的新任务默认停用：确认无误后再手动启用，避免立刻产生真实请求。
   if (copyDraft.value && !editingId.value) payload.status = 'stopped'
@@ -701,6 +750,20 @@ function buildPayload(): TaskPayload {
   if (value.expectExpr.trim() !== '') payload.expect_expr = value.expectExpr.trim()
 
   return payload
+}
+
+function parseOptionsObject(text: string): Record<string, unknown> | null {
+  const trimmed = text.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = JSON.parse(trimmed) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    return Object.keys(parsed as Record<string, unknown>).length
+      ? (parsed as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
 }
 
 async function submit() {
@@ -808,8 +871,26 @@ function currentCurl(): string {
   return requestToCurl(value.method, url, headersTextToJson(value.headers), value.body || null)
 }
 
-function openTest() {
+async function openTest() {
   const value = model.value
+  // 草稿是唯一执行依据：快捷试跑先按当前未保存表单构造独立草稿副本，
+  // 传送给测试台后即使取消，也不会改动表单里的模式或调度设置。
+  let draft: TestBenchConfig['draft']
+  let parseErrors: Array<{ message: string }> = []
+  try {
+    const result = await draftFromTaskForm(value, precheckOn.value, Boolean(editingId.value))
+    draft = result.draft
+    parseErrors = result.parseErrors
+  } catch (error) {
+    // 解析器/网络失败一律不要把旧 cURL 当成可发送配置。
+    app.setStatus(error instanceof Error ? error.message : String(error), true)
+    return
+  }
+  if (parseErrors.length > 0) {
+    // 被拒绝的参数 / 文件引用 / 坏 Header 等解析错误必须失败关闭，避免把残缺草稿真实发出。
+    app.setStatus(parseErrors.map((item) => item.message).join('；'), true)
+    return
+  }
   const config: TestBenchConfig = {
     curl: currentCurl(),
     precheckEnabled: precheckOn.value,
@@ -821,22 +902,44 @@ function openTest() {
     notifyCurl: value.notifyCurl,
     taskId: editingId.value,
     taskName: editingName.value,
+    draft,
   }
   testOpen.value = true
-  nextTick(() => testRef.value?.openWith(config))
+  await nextTick()
+  testRef.value?.openWith(config)
 }
 
 function applyTest(config: TestBenchConfig) {
-  model.value.mode = 'curl'
-  model.value.curl = config.curl
-  model.value.conditions = config.conditions
-  model.value.expectStatus = config.expectStatus
-  model.value.expectBody = config.expectBody
-  model.value.expectExpr = config.expectExpr
-  model.value.notifyEnabled = config.notifyEnabled
-  model.value.notifyCurl = config.notifyCurl
-  precheckOn.value = config.precheckEnabled
+  if (config.draft) {
+    const result = applyDraftToTaskForm(model.value, config.draft, config.resolved)
+    precheckOn.value = result.precheckOn
+  } else {
+    // 兼容旧调用方：仍在有草稿时优先草稿，不再把表单强制切回 cURL。
+    model.value.mode = 'curl'
+    model.value.curl = config.curl
+    model.value.conditions = config.conditions
+    model.value.expectStatus = config.expectStatus
+    model.value.expectBody = config.expectBody
+    model.value.expectExpr = config.expectExpr
+    model.value.notifyEnabled = config.notifyEnabled
+    model.value.notifyCurl = config.notifyCurl
+    precheckOn.value = config.precheckEnabled
+  }
+  captureInitialSources()
   app.setStatus(t('taskForm.testConfigApplied'))
+}
+
+/** 接口调试工作区「转为任务」：填入解析后的固定值，默认不碰调度，由用户确认保存。 */
+function applyResolvedTaskPayload(payload: ResolvedTaskDraftPayload): void {
+  model.value.name = payload.name ?? ''
+  model.value.curl = ''
+  precheckOn.value = applyResolvedPayloadToTaskForm(model.value, payload)
+  expectOpen.value = hasExpected(model.value) ? ['expect'] : []
+  if (precheckOn.value) void app.loadEnvironment(true)
+  // 预填内容就是新任务的起点；调度由用户接着填，默认窗口在 startCreate 时已生成。
+  baseline.value = JSON.stringify(model.value)
+  captureInitialSources()
+  schedulePreview()
 }
 
 defineExpose({
@@ -845,6 +948,7 @@ defineExpose({
   resetIfEditing,
   isDirty: dirty,
   applyTestConfig: applyTest,
+  applyResolvedTaskPayload,
   startCreate,
   requestClose: onCancel,
   submit,

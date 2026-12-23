@@ -84,6 +84,7 @@ export interface TestBenchPayload {
 }
 
 import type { ConditionModel } from './form'
+import type { PreviewResponse, RequestDraft } from './workspace'
 
 /** 试跑弹窗的初始配置：来自任务卡片、试跑入口或正在编辑的表单。 */
 export interface TestBenchConfig {
@@ -97,4 +98,11 @@ export interface TestBenchConfig {
   notifyCurl: string
   taskId: string | null
   taskName?: string
+  /**
+   * 统一草稿（任务表单/工作区共用的新编辑模型）。
+   * 有它时 TestBenchDialog 走 draft 模式：按草稿发送并记录独立调试历史。
+   */
+  draft?: RequestDraft
+  /** 最近一次预览结果；apply 时用于回填展开后的固定值，避免丢变量展开语义。 */
+  resolved?: PreviewResponse | null
 }

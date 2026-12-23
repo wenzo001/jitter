@@ -12,6 +12,8 @@ const props = defineProps<{
   errors?: Record<string, string>
   /** 节假日数据就绪：否则「工作日 / 休息日」选项禁用。 */
   holidayReady?: boolean
+  /** 由统一请求编辑器接管前置 cURL 时隐藏旧文本域（默认仍显示，保持兼容）。 */
+  hideCurl?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -134,7 +136,7 @@ function timeValue(value: unknown): string {
       </p>
     </div>
 
-    <div class="field" data-error-key="condCurl">
+    <div v-if="!hideCurl" class="field" data-error-key="condCurl">
       <label class="field-label">{{ $t('condition.curlLabel') }}</label>
       <a-textarea
         :value="modelValue.curl"
