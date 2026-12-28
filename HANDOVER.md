@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-12-28 · v3.0.0 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-12-28 · v3.0.1 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -14,7 +14,7 @@ Jitter 是一个常驻本机的定时 HTTP 请求工具：粘 curl → 定时间
 早期那条 Bun/TypeScript 后端（根目录 `src/`、`bun.lock`、`tsconfig.json`、`ecosystem.config.cjs`）已**彻底删除**，
 Dockerfile / CI / 发布流水线都走 Rust 主线。不要把它捡回来。
 
-**当前版本号：v3.0.0**，改动：新增「接口调试」独立工作区（统一请求编辑器、cURL 双向解析、参数自由编辑、历史置顶与回放、接口库分组、三层变量与环境、任务固定值转换与同步）：<https://github.com/wenzo001/jitter/releases/tag/v3.0.0>。上一版 v2.1.55：<https://github.com/wenzo001/jitter/releases/tag/v2.1.55>。上一版 v2.1.54：<https://github.com/wenzo001/jitter/releases/tag/v2.1.54>；上一版 v2.1.53：<https://github.com/wenzo001/jitter/releases/tag/v2.1.53>；上一版 v2.1.52：<https://github.com/wenzo001/jitter/releases/tag/v2.1.52>；上一版 v2.1.51：<https://github.com/wenzo001/jitter/releases/tag/v2.1.51>；上一版 v2.1.50：<https://github.com/wenzo001/jitter/releases/tag/v2.1.50>；上一版 v2.1.49：<https://github.com/wenzo001/jitter/releases/tag/v2.1.49>；上一版 v2.1.48：<https://github.com/wenzo001/jitter/releases/tag/v2.1.48>；上一版 v2.1.47：<https://github.com/wenzo001/jitter/releases/tag/v2.1.47>；上一版 v2.1.46：<https://github.com/wenzo001/jitter/releases/tag/v2.1.46>；上一版 v2.1.45：<https://github.com/wenzo001/jitter/releases/tag/v2.1.45>；上一版 v2.1.44：<https://github.com/wenzo001/jitter/releases/tag/v2.1.44>。
+**当前版本号：v3.0.1**，改动：修复 Windows 中文安装路径下开机自启把 `JITTER_DB_PATH` 按 GBK 误解码、重启后打开旧库导致任务列表变少的问题；新增启动期乱码路径自动还原与旧库保留提示：<https://github.com/wenzo001/jitter/releases/tag/v3.0.1>。上一版 v3.0.0：<https://github.com/wenzo001/jitter/releases/tag/v3.0.0>。上一版 v2.1.55：<https://github.com/wenzo001/jitter/releases/tag/v2.1.55>。上一版 v2.1.54：<https://github.com/wenzo001/jitter/releases/tag/v2.1.54>；上一版 v2.1.53：<https://github.com/wenzo001/jitter/releases/tag/v2.1.53>；上一版 v2.1.52：<https://github.com/wenzo001/jitter/releases/tag/v2.1.52>；上一版 v2.1.51：<https://github.com/wenzo001/jitter/releases/tag/v2.1.51>；上一版 v2.1.50：<https://github.com/wenzo001/jitter/releases/tag/v2.1.50>；上一版 v2.1.49：<https://github.com/wenzo001/jitter/releases/tag/v2.1.49>；上一版 v2.1.48：<https://github.com/wenzo001/jitter/releases/tag/v2.1.48>；上一版 v2.1.47：<https://github.com/wenzo001/jitter/releases/tag/v2.1.47>；上一版 v2.1.46：<https://github.com/wenzo001/jitter/releases/tag/v2.1.46>；上一版 v2.1.45：<https://github.com/wenzo001/jitter/releases/tag/v2.1.45>；上一版 v2.1.44：<https://github.com/wenzo001/jitter/releases/tag/v2.1.44>。
 发布走 `v*` 标签，标签打在哪一版 README 里就写哪一版。
 接手第一件事：跑一遍第五节的构建与测试，确认基线是绿的，再决定要不要提交。
 
@@ -342,7 +342,7 @@ Windows 的 `cmd.exe` 按控制台 OEM 代码页（简体中文是 CP936/GBK）�
    `windows_autostart_switches_to_utf8_before_any_non_ascii_content` 锁死
    「`chcp` 之前全是 ASCII」。不要把 `env_lines` 挪回 `chcp` 前面。
 2. `windows_path::repair_mojibake_path` 沿「OEM 代码页编码回字节 → 严格 UTF-8 解码」
-   的链条**反复还原到不动点**（最多 12 层），只接受链条上真实存在的文件（`is_file`），
+   的链条**反复还原到不动点**（最多 64 层），只接受链条上真实存在的文件（`is_file`），
    且只处理绝对路径。它被用于
    启动时修 `JITTER_DB_PATH` / `JITTER_CONFIG`（并同步 `set_var`，否则旧值还会被写回
    `.cmd` / `jitter.lastdb.json`；修 `JITTER_DB_PATH` 时还会把链上保留的旧库路径写进
