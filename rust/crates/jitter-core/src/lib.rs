@@ -25,6 +25,7 @@ pub mod types;
 pub mod updater;
 pub mod view;
 pub mod window;
+pub mod windows_path;
 
 pub use condition::{evaluate_condition, validate_condition, ConditionContext, ConditionError};
 pub use window::{

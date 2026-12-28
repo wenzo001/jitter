@@ -66,6 +66,110 @@ fn windows_autostart_preserves_isolated_environment_without_injection() {
     assert!(!injected.content.contains("start evil.exe"));
 }
 
+/// cmd.exe 是按控制台代码页逐行读 `.cmd` 的；UTF-8 中文如果出现在 `chcp 65001`
+/// 之前，会被按 GBK 误解码成乱码写进环境变量。生产事故：`JITTER_DB_PATH` 变成
+/// `D:\涓嬭浇\...`，重启后打开另一份旧库，任务少了。这个测试锁死「先切代码页」。
+#[test]
+fn windows_autostart_switches_to_utf8_before_any_non_ascii_content() {
+    let entry = system::build_autostart_entry_for_with_env(
+        "win32",
+        r"D:\下载\jitter\jitter.exe",
+        r"C:\Users\测试",
+        Some(r"C:\Users\测试\AppData\Roaming"),
+        None,
+        "prod",
+        &[
+            ("JITTER_INSTANCE", "prod"),
+            ("JITTER_DB_PATH", r"D:\下载\jitter\data/app.db"),
+        ],
+    );
+    let chcp = entry
+        .content
+        .find("chcp 65001 >nul")
+        .expect("自启脚本必须切换 UTF-8 代码页");
+    assert!(!entry.content.starts_with('\u{feff}'), "不能带 BOM");
+    assert!(entry.content.contains("\r\n"), "cmd 脚本必须用 CRLF");
+    assert!(
+        entry.content.starts_with("@echo off\r\n"),
+        "第一行必须是 @echo off，chcp 只是普通命令行"
+    );
+    assert!(
+        entry.content[..chcp].is_ascii(),
+        "chcp 之前不能出现任何非 ASCII 内容，否则 cmd 按 OEM 代码页误解码：\n{}",
+        &entry.content[..chcp]
+    );
+    let first_non_ascii = entry
+        .content
+        .char_indices()
+        .find(|(_, ch)| !ch.is_ascii())
+        .map(|(index, _)| index)
+        .expect("测试用例必须包含中文路径");
+    assert!(
+        chcp < first_non_ascii,
+        "chcp 必须早于第一个非 ASCII 字符（chcp={chcp}, first_non_ascii={first_non_ascii}）"
+    );
+    assert!(entry
+        .content
+        .contains(r#"set "JITTER_DB_PATH=D:\下载\jitter\data/app.db""#));
+    assert!(entry
+        .content
+        .contains(r#"set "exe=D:\下载\jitter\jitter.exe""#));
+    assert!(entry
+        .content
+        .contains(r#"start "" /D "D:\下载\jitter" "%exe%" --background"#));
+}
+
+/// env_lines 全是 ASCII、只有 exe 路径带中文时，chcp 仍必须排在 `set "exe=..."`
+/// 之前（否则中文 exe 路径会被 cmd 按 GBK 读坏，开机直接找不到程序）。
+#[test]
+fn windows_autostart_switches_to_utf8_before_a_chinese_binary_path() {
+    let entry = system::build_autostart_entry_for_with_env(
+        "win32",
+        r"D:\下载\jitter\jitter.exe",
+        r"C:\Users\tester",
+        Some(r"C:\Users\tester\AppData\Roaming"),
+        None,
+        "prod",
+        &[("JITTER_INSTANCE", "prod"), ("PORT", "3000")],
+    );
+    let chcp = entry.content.find("chcp 65001 >nul").expect("chcp");
+    assert!(entry.content[..chcp].is_ascii());
+    let exe = entry
+        .content
+        .find(r#"set "exe=D:\下载\jitter\jitter.exe""#)
+        .expect("中文 exe 路径");
+    assert!(chcp < exe, "chcp 必须在 set exe 之前");
+    let work_dir = entry
+        .content
+        .find(r#"start "" /D "D:\下载\jitter""#)
+        .expect("中文工作目录");
+    assert!(chcp < work_dir, "chcp 必须在 start /D 之前");
+}
+
+/// 中文 `JITTER_CONFIG` 同样不能出现在 chcp 之前。
+#[test]
+fn windows_autostart_switches_to_utf8_before_a_chinese_config_env() {
+    let entry = system::build_autostart_entry_for_with_env(
+        "win32",
+        r"C:\Apps\Jitter\jitter.exe",
+        r"C:\Users\tester",
+        Some(r"C:\Users\tester\AppData\Roaming"),
+        None,
+        "prod",
+        &[
+            ("JITTER_INSTANCE", "prod"),
+            ("JITTER_CONFIG", r"D:\配置\jitter.config.json"),
+        ],
+    );
+    let chcp = entry.content.find("chcp 65001 >nul").expect("chcp");
+    assert!(entry.content[..chcp].is_ascii());
+    let config = entry
+        .content
+        .find(r#"set "JITTER_CONFIG=D:\配置\jitter.config.json""#)
+        .expect("中文配置路径");
+    assert!(chcp < config, "chcp 必须在 JITTER_CONFIG 之前");
+}
+
 #[test]
 fn disabling_autostart_reports_removal_errors_and_ignores_missing_file() {
     let dir = temp_dir("autostart-remove");

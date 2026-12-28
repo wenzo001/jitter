@@ -332,9 +332,12 @@ pub fn build_autostart_entry_for_with_env(
         // 两个坑都在开机阶段才暴露：
         // 1. 文件是 UTF-8，而中文系统控制台默认 GBK(936)，中文路径会解析失败；
         // 2. 目标盘（如 D:）可能还没挂载好，直接 start 会弹「找不到文件」。
-        // 所以先切 65001，再等最多约 30 秒；仍不存在就安静退出。
+        // 所以必须**先切 65001 再写任何非 ASCII 内容**（尤其是 env_lines 里的
+        // `JITTER_DB_PATH`——曾经它在 chcp 之前，被 cmd 按 GBK 误解成
+        // `D:\涓嬭浇\...`，程序重启后打开另一份旧库，看起来就像任务丢了）。
+        // 然后等最多约 30 秒；仍不存在就安静退出。
         let content = format!(
-            "@echo off\r\n{env_lines}chcp 65001 >nul\r\n\
+            "@echo off\r\nchcp 65001 >nul\r\n{env_lines}\
 rem Wait for the drive/path to become ready at logon (up to ~30s).\r\n\
 set \"exe={binary_path}\"\r\n\
 for /L %%i in (1,1,15) do (\r\n\

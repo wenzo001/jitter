@@ -1,6 +1,6 @@
 # Jitter 交接说明（维护者用）
 
-> 最后更新：2026-12-23 · v3.0.0 · 单主线（Rust 后端 + Vue 前端）
+> 最后更新：2026-12-28 · v3.0.0 · 单主线（Rust 后端 + Vue 前端）
 > 面向用户的使用说明在 [README.md](README.md)，两者不要各写各的。
 
 ---
@@ -320,6 +320,40 @@ Rust 侧的 `stdout.is_terminal()` 在 GUI 程序里也会返回 `false`（没 A
 **不做任何判断**，每次双击都开新标签页。鼠标映射的用意为「双击=打开界面」，不再隐含
 「复用已有标签」。`runtime::reveal_primary_window` 仍保留给「重复启动 exe」的交接路径
 （`handoff_to_existing_instance`）和托盘菜单的「打开界面」项使用。
+
+### 4.28 Windows 自启 `.cmd`：`chcp 65001` 必须早于任何非 ASCII 内容
+
+Windows 的 `cmd.exe` 按控制台 OEM 代码页（简体中文是 CP936/GBK）逐行读 `.cmd`，
+而我们写出的 `Jitter.cmd` 是 UTF-8 无 BOM。**UTF-8 中文如果排在 `chcp 65001 >nul`
+之前，会被 cmd 当成 GBK 解码成乱码，再原样传进进程环境**。
+
+2026-12-27 的真实事故：v3.0.0 升级交接把正确的
+`set "JITTER_DB_PATH=D:\下载\jitter\data/app.db"` 写进了 `Jitter.cmd`，但排在
+`chcp 65001` 前面。重启电脑后它被读成 `D:\涓嬭浇\jitter\data/app.db`，程序于是打开了
+该目录下一份 12/10 的旧库（12 个任务）；真正的 13 任务库在
+`D:\下载\jitter\data\app.db`，看起来就是「重启后丢了一个任务」。
+更阴的是旧版每次启动都会把当前环境里的 `JITTER_DB_PATH` 再写回 `.cmd`：如果第一层
+乱码路径也真实存在，它会被继续写回 `.cmd`，下一次开机再错解一层（乱码套乱码）。
+
+因此三处必须一起保留：
+
+1. `system::build_autostart_entry_for_with_env` 的 Windows 分支固定顺序：
+   `@echo off` → `chcp 65001 >nul` → env_lines → exe/start。回归测试
+   `windows_autostart_switches_to_utf8_before_any_non_ascii_content` 锁死
+   「`chcp` 之前全是 ASCII」。不要把 `env_lines` 挪回 `chcp` 前面。
+2. `windows_path::repair_mojibake_path` 沿「OEM 代码页编码回字节 → 严格 UTF-8 解码」
+   的链条**反复还原到不动点**（最多 12 层），只接受链条上真实存在的文件（`is_file`），
+   且只处理绝对路径。它被用于
+   启动时修 `JITTER_DB_PATH` / `JITTER_CONFIG`（并同步 `set_var`，否则旧值还会被写回
+   `.cmd` / `jitter.lastdb.json`；修 `JITTER_DB_PATH` 时还会把链上保留的旧库路径写进
+   启动错误，健康检查的 `lastError` 可见）、`instance::read_last_db_path_in` 与 runtime 兜底。
+   不要改回单层还原：第一层乱码路径（`D:\涓嬭浇`）可能也真实存在，单层会停在旧库上。
+   正常中文名（例如「图片」的 GBK 字节恰好也是合法 UTF-8）在反解候选不存在时不会动；
+   但 `JITTER_DB_PATH` 如果真指向一个名字像乱码的旧库，也会被自愈逻辑改走——确实要用那份库，
+   请写 `jitter.config.json` 的 `dbPath`（配置文件里的路径不走乱码修复）。
+3. 已被写坏的机器可人工处理：把自启 `Jitter.cmd` 里的 `set "JITTER_DB_PATH=..."` 删掉
+   （并把 `chcp 65001 >nul` 放到 `@echo off` 后面）。生产默认库就是 exe 同目录的
+   `data/app.db`，下次启动后程序会重写 `jitter.lastdb.json` / `Jitter.cmd` 为正确值。
 
 ---
 

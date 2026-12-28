@@ -122,6 +122,60 @@ fn apply_env_overrides(config: &mut jitter_core::config::AppConfig) {
     }
 }
 
+/// 修复启动环境里被 `.cmd` 代码页写坏的路径（`JITTER_DB_PATH` / `JITTER_CONFIG`）。
+///
+/// 旧版自启脚本把 UTF-8 中文路径写在 `chcp 65001` 之前，cmd 按 OEM 代码页
+/// 读成乱码后传给进程。这里把乱码还原，并**同步改回进程环境变量**：
+/// 后续启动流程会把环境里的值重新写进 `Jitter.cmd` / `jitter.lastdb.json`，
+/// 不改回去的话下一次启动又会被写坏。说明文字留给日志初始化后输出。
+fn repair_env_path_encoding(key: &str, notes: &mut Vec<String>) {
+    let Ok(value) = std::env::var(key) else {
+        return;
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.is_ascii() {
+        return;
+    }
+    let Some(details) = jitter_core::windows_path::repair_mojibake_path_with_details(trimmed) else {
+        return;
+    };
+    let repaired = details.path.to_string_lossy().to_string();
+    let mut retained: Vec<String> = Vec::new();
+    if key == jitter_core::config::DB_PATH_ENV {
+        // 原始值（gen-1 时）和还原链上被跳过的旧库（gen-2 时是中间的 gen-1）
+        // 都仍然留在磁盘上；提示用户它们没有被删掉。
+        if std::path::Path::new(trimmed).is_file() {
+            retained.push(trimmed.to_string());
+        }
+        for candidate in &details.existing {
+            if candidate != &details.path {
+                let text = candidate.to_string_lossy().to_string();
+                if !retained.contains(&text) {
+                    retained.push(text);
+                }
+            }
+        }
+    }
+    std::env::set_var(key, &repaired);
+    notes.push(format!(
+        "检测到 {key} 是开机自启批处理代码页错位产生的乱码路径（{trimmed}），已还原为 {repaired}{}",
+        if retained.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "；原数据库文件仍保留在 {}（未删除），如果里面有你后来改过的任务，请先备份再核对",
+                retained.join("、")
+            )
+        }
+    ));
+}
+
+/// 还原乱码路径；不适用（ASCII / 相对路径 / 没有存在的候选）时原样返回。
+fn repaired_or_raw_path(raw: &str) -> std::path::PathBuf {
+    jitter_core::windows_path::repair_mojibake_path(raw)
+        .unwrap_or_else(|| std::path::PathBuf::from(raw))
+}
+
 /// 命令行覆盖（最高优先级）。
 fn apply_cli_overrides(config: &mut jitter_core::config::AppConfig, options: &CliOptions) {
     if let Some(port) = options.port {
@@ -710,6 +764,10 @@ fn main() {
     let mut config = jitter_core::config::AppConfig::default();
     let mut config_error: Option<String> = None;
     let mut config_path: Option<std::path::PathBuf> = None;
+    let mut startup_notes: Vec<String> = Vec::new();
+    // 必须在查配置 / 取日志目录之前修：路径被旧自启脚本写坏时，日志目录也会跟着错。
+    repair_env_path_encoding(jitter_core::config::DB_PATH_ENV, &mut startup_notes);
+    repair_env_path_encoding("JITTER_CONFIG", &mut startup_notes);
     if let Some(path) = jitter_core::config::find_config_path(None) {
         let (loaded, error) = read_config_file(&path);
         config = loaded;
@@ -755,7 +813,7 @@ fn main() {
         let last = jitter_core::instance::read_last_db_path().or_else(|| {
             match crate::runtime::read_runtime_file() {
                 crate::runtime::ParsedRuntime::V2(record) if !record.db_path.trim().is_empty() => {
-                    Some(std::path::PathBuf::from(record.db_path.trim()))
+                    Some(repaired_or_raw_path(record.db_path.trim()))
                 }
                 _ => None,
             }
@@ -785,6 +843,17 @@ fn main() {
         tracing::info!("配置: {}", path.display());
     }
     tracing::info!("数据目录基准: {}", base_dir.display());
+    for note in &startup_notes {
+        tracing::warn!("{note}");
+    }
+    if let Some(note) = startup_notes
+        .iter()
+        .find(|note| note.contains(jitter_core::config::DB_PATH_ENV))
+    {
+        // 与「数据目录自动沿用」一致：自动恢复也要让用户看见（健康检查的 lastError
+        // 会显示在诊断横幅里），否则原乱码库里的改动会无声无息地被留在一边。
+        crate::api::set_startup_error(note);
+    }
     if let Some(previous) = db_recovered_from {
         let message = format!(
             "检测到历史数据库 {}；当前安装目录下还没有数据库，已自动沿用上次的库，避免升级后任务列表变空。原解析路径：{}",
@@ -1020,6 +1089,14 @@ async fn run(config: jitter_core::config::AppConfig) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    /// 清理带中文「下载」的临时目录，以及它对应的 gen-1 乱码目录（`%TEMP%\涓嬭浇\...`）。
+    fn cleanup_chinese_temp_dir(dir: &std::path::Path) {
+        let _ = std::fs::remove_dir_all(dir);
+        if let Some(name) = dir.file_name() {
+            let _ = std::fs::remove_dir_all(std::env::temp_dir().join("涓嬭浇").join(name));
+        }
+    }
+
     #[test]
     fn cli_accepts_the_autostart_background_flag() {
         let args = vec![
@@ -1077,7 +1154,7 @@ mod tests {
     #[test]
     fn startup_cleanup_removes_every_old_update_backup() {
         let dir = std::env::temp_dir().join(format!("jitter-old-backups-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        cleanup_chinese_temp_dir(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let exe = dir.join("jitter.exe");
         for name in [
@@ -1095,7 +1172,7 @@ mod tests {
         assert!(!dir.join("jitter.exe.456.3.def.old").exists());
         assert!(dir.join("jitter.exe.789.4.ghi.new").exists());
         assert!(dir.join("other.exe.1.2.3.old").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        cleanup_chinese_temp_dir(&dir);
     }
 
     #[tokio::test]
@@ -1201,7 +1278,7 @@ mod tests {
         // 配置文件损坏时不能让数据目录基准退回 exe 目录：
         // 那样会用默认 dbPath 指向另一个库，用户以为数据丢了。
         let dir = std::env::temp_dir().join(format!("jitter-config-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        cleanup_chinese_temp_dir(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("jitter.config.json");
         std::fs::write(&path, "{ 这不是合法 JSON").expect("write");
@@ -1216,7 +1293,144 @@ mod tests {
         let resolved = jitter_core::config::resolve_db_path_absolute(&base, &config.db_path);
         assert_eq!(resolved, dir.join("data").join("app.db"));
 
-        let _ = std::fs::remove_dir_all(&dir);
+        cleanup_chinese_temp_dir(&dir);
+    }
+
+    /// 模拟简体中文 Windows 的 cmd.exe 按 CP936 读 UTF-8 `.cmd` 后的结果。
+    #[cfg(windows)]
+    fn mojibake_as_gbk_cmd_reads_it(original: &str) -> Option<String> {
+        use windows_sys::Win32::Globalization::MultiByteToWideChar;
+
+        let bytes = original.as_bytes();
+        let needed = unsafe {
+            MultiByteToWideChar(
+                936,
+                0,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if needed <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = unsafe {
+            MultiByteToWideChar(
+                936,
+                0,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                wide.as_mut_ptr(),
+                needed,
+            )
+        };
+        if written <= 0 {
+            return None;
+        }
+        wide.truncate(written as usize);
+        Some(String::from_utf16_lossy(&wide))
+    }
+
+    #[cfg(windows)]
+    fn chinese_temp_db(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join("下载").join(format!(
+            "jitter-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        cleanup_chinese_temp_dir(&dir);
+        let db = dir.join("data").join("app.db");
+        std::fs::create_dir_all(db.parent().expect("data dir")).expect("create data dir");
+        std::fs::write(&db, b"fake db").expect("create db");
+        (dir, db)
+    }
+
+    /// 启动时修 `JITTER_DB_PATH` 必须同时 `set_var` 回进程环境：否则旧值还会被
+    /// `set_autostart` / `remember_db_path` 再写回 `.cmd` / lastdb，下一次重启复发。
+    #[cfg(windows)]
+    #[test]
+    fn repair_env_path_encoding_restores_gen2_and_updates_process_env() {
+        let (dir, db) = chinese_temp_db("env");
+        let original = db.to_string_lossy().to_string();
+        let Some(first) = mojibake_as_gbk_cmd_reads_it(&original) else {
+            cleanup_chinese_temp_dir(&dir);
+            return;
+        };
+        let Some(second) = mojibake_as_gbk_cmd_reads_it(&first) else {
+            cleanup_chinese_temp_dir(&dir);
+            return;
+        };
+        assert_ne!(second, first);
+        // 事故现场：第一层乱码路径（旧库）也真实存在。
+        let intermediate = std::path::PathBuf::from(&first);
+        if let Some(parent) = intermediate.parent() {
+            std::fs::create_dir_all(parent).expect("create intermediate dir");
+            std::fs::write(&intermediate, b"old db").expect("create intermediate db");
+        }
+
+        // 必须用真实环境变量名：提示「旧库仍保留」只在修 JITTER_DB_PATH 时生成。
+        let key = jitter_core::config::DB_PATH_ENV;
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, &second);
+        let mut notes = Vec::new();
+        repair_env_path_encoding(key, &mut notes);
+        assert_eq!(
+            std::env::var(key).expect("env key"),
+            original,
+            "set_var 必须把环境里的乱码值替换成真实路径"
+        );
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains(&second) && notes[0].contains(&original));
+        assert!(
+            notes[0].contains("仍保留") && notes[0].contains(&first),
+            "必须提示链上被跳过的旧库（gen-1）仍然保留，避免用户以为它被删了: {}",
+            notes[0]
+        );
+
+        // 候选不存在时不能改环境变量，也不能乱报警。
+        let missing = dir.join("missing-下载").join("data").join("app.db");
+        if let Some(mojibake_missing) = mojibake_as_gbk_cmd_reads_it(&missing.to_string_lossy()) {
+            std::env::set_var(key, &mojibake_missing);
+            notes.clear();
+            repair_env_path_encoding(key, &mut notes);
+            assert_eq!(std::env::var(key).expect("env key"), mojibake_missing);
+            assert!(notes.is_empty());
+        }
+        match previous {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+        cleanup_chinese_temp_dir(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn repaired_or_raw_path_prefers_deepest_existing_file() {
+        let (dir, db) = chinese_temp_db("runtime-fallback");
+        let original = db.to_string_lossy().to_string();
+        let Some(first) = mojibake_as_gbk_cmd_reads_it(&original) else {
+            cleanup_chinese_temp_dir(&dir);
+            return;
+        };
+        let Some(second) = mojibake_as_gbk_cmd_reads_it(&first) else {
+            cleanup_chinese_temp_dir(&dir);
+            return;
+        };
+        assert_eq!(repaired_or_raw_path(&second), db);
+
+        let missing = r"C:\jitter-missing-下载\data\app.db";
+        if let Some(mojibake_missing) = mojibake_as_gbk_cmd_reads_it(missing) {
+            assert_eq!(
+                repaired_or_raw_path(&mojibake_missing),
+                std::path::PathBuf::from(&mojibake_missing),
+                "没有存在的候选时保持原值，不猜"
+            );
+        }
+        cleanup_chinese_temp_dir(&dir);
     }
 }
-

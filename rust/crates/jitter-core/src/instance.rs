@@ -272,7 +272,10 @@ pub fn read_last_db_path_in(dir: &Path) -> Option<PathBuf> {
     if record.schema != LAST_DB_SCHEMA_VERSION || record.db_path.trim().is_empty() {
         return None;
     }
-    Some(PathBuf::from(record.db_path.trim()))
+    let raw = record.db_path.trim();
+    // 旧版自启脚本写坏 JITTER_DB_PATH 时，这里也会被记成乱码路径。读的时候
+    // 一并还原；下次成功启动会覆盖成正常路径。
+    Some(crate::windows_path::repair_mojibake_path(raw).unwrap_or_else(|| PathBuf::from(raw)))
 }
 
 /// 读本实例上次成功启动使用的数据库路径。
@@ -481,6 +484,51 @@ mod tests {
         let (dir, db) = temp_state_and_db("gone");
         let missing = dir.join("data").join("gone.db");
         assert_eq!(recover_db_path(&db, Some(&missing)), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧版自启脚本把乱码 `JITTER_DB_PATH` 写进 `jitter.lastdb.json` 后，
+    /// 读回时要还原成真实路径（包括乱码套乱码）。否则「当前库不存在、上次库还在」
+    /// 的切换保护会拿着一份不存在的乱码路径，救不回数据。
+    #[cfg(windows)]
+    #[test]
+    fn 上次库路径被乱码写入时读回修复后的路径() {
+        let dir = std::env::temp_dir().join("下载").join(format!(
+            "jitter-lastdb-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("data").join("app.db");
+        std::fs::create_dir_all(db.parent().expect("data dir")).expect("create data dir");
+        std::fs::write(&db, b"fake sqlite").expect("create db");
+        let original = db.to_string_lossy().to_string();
+        let Some(first) = crate::windows_path::mojibake_as_gbk_cmd_reads_it(&original) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let Some(second) = crate::windows_path::mojibake_as_gbk_cmd_reads_it(&first) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        assert_ne!(second, first);
+
+        let state = dir.join("state");
+        std::fs::create_dir_all(&state).expect("state dir");
+        let record = serde_json::json!({
+            "schema": LAST_DB_SCHEMA_VERSION,
+            "dbPath": second,
+        });
+        std::fs::write(
+            state.join(LAST_DB_FILE_NAME),
+            serde_json::to_vec(&record).expect("json"),
+        )
+        .expect("write lastdb");
+
+        assert_eq!(read_last_db_path_in(&state), Some(db));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
