@@ -453,6 +453,28 @@ cd D:/fwd/code/Jitter
 
 ## 六、本轮已经做完的事（可以直接接手）
 
+### 6.0.38 v3.0.1 发布记录（Windows 自启脚本编码修复：重启后不再打开旧库）
+
+发布：tag `v3.0.1`（2026-12-28 09:32 CST），Release 非 draft、非 prerelease，5 平台资产齐（共 10 个 ZIP + `.sha256`）：
+
+| 资产 | 字节 | ZIP SHA-256（与 sidecar 一致） | ZIP 成员 |
+| --- | --- | --- | --- |
+| `jitter-windows-x64.zip` | 4,498,798 | `ee08090e2b4ba0595a4149cbad6742007f5c2d4c614366ea10bbc582a69d1ecc` | `jitter.exe`（11,368,448 B） |
+| `jitter-macos-arm64.zip` | 3,963,216 | `3e6e8fe4aed7e544adf47ec5f7ac7a588c6729f3ac13f5f2d011a667c1934d7f` | `jitter`（8,234,464 B） |
+| `jitter-macos-x64.zip` | 4,041,095 | `19f42008e428b0e0ff5ef49ea646f4a3c84d24a0215891acedaa670985597f43` | `jitter`（9,182,008 B） |
+| `jitter-linux-x64.zip` | 4,228,456 | `240c2ec97c395e6c4b9fd2ee56c70926c1c83c3ff8c0a5814d009126aa003a7f` | `jitter`（10,093,360 B） |
+| `jitter-linux-arm64.zip` | 4,206,882 | `2d66242b6b42980cdc8abcddb1a8489246eaadf1c6306e93fd1d39a5f6084b42` | `jitter`（9,334,592 B） |
+
+提交 `fa7bbba`（fix(windows)：修复中文安装路径下自启脚本把 `JITTER_DB_PATH` 按 GBK 误解码、重启后打开旧库）+
+`56b5dfd`（chore(release)：prepare v3.0.1）；annotated tag `v3.0.1`。
+主分支 CI #52199628177 全绿；发布流水线 #52200094096 全绿（macOS runner 排队 15 分钟被取消，`gh run rerun --failed` 重试后成功）。
+
+- **根因**：`Jitter.cmd` 是 UTF-8 无 BOM，`set "JITTER_DB_PATH=D:\下载\jitter\data/app.db"` 排在 `chcp 65001 >nul` 之前；cmd 按 CP936 读成 `D:\涓嬭浇\...`，12/27 重启后打开该目录的旧 12 任务库（真正的 13 任务库在 `D:\下载\jitter\data\app.db`）；旧版每次启动还会把乱码值写回 `.cmd`，多次开机会逐层加深。
+- **修复**：Windows 自启生成固定 `@echo off` → `chcp 65001 >nul` → env_lines → exe/start；新增 `windows_path::repair_mojibake_path`（OEM/ACP/936 → 严格 UTF-8、最多 64 层、只接受绝对且真实存在的文件；正常中文名如「图片/目录」不误改）；启动时修 `JITTER_DB_PATH` / `JITTER_CONFIG` 并 `set_var`，同时修 `jitter.lastdb.json`、runtime 兜底与自启重写；恢复时保留旧库并把旧库路径写进健康检查 `lastError`（`db_recovered_from` 同样走该横幅）。
+- **验证**：前端 `bun run typecheck`、`bun run test` **49 文件 404 项**、`bun run build` 通过；Rust `cargo +1.100.0 test --workspace --jobs 1` **802 项**、release 构建通过；7 项变异测试全部被捕获；隔离的 gen-2 环境自愈 + 自启重写 E2E 用**发布包里的 `jitter.exe`** 实测通过（v3.0.1，`dbPath` 还原、13 任务、`lastError` 提示、`lastdb` 重写、`.cmd` chcp 在前）；5 平台发布包逐一下载核对 sidecar SHA-256 与 ZIP 成员。
+- **现场恢复**：生产实例已切回 `D:\下载\jitter\data\app.db`（13 任务），备份与恢复记录在 `D:\下载\jitter\recovery-20261228\`；错误实例 `D:\涓嬭浇\` 保留未删。生产 exe 仍是 v3.0.0（本次发布不替换用户程序，由用户自行升级 v3.0.1；升级前在旧版里点「重启/更新」仍可能把 `JITTER_DB_PATH` 写回 chcp 之前）。
+- **已知行为**：自动恢复后本次进程内诊断会显示「后台可用但有异常」横幅（`lastError` 保留旧库路径）；进程重启后消失；无数据库 schema 变化，旧库/旧备份/回退旧版兼容。
+
 ### 6.0.37 v3.0.0 发布记录（接口调试与请求管理工作区 P0）
 
 发布：tag `v3.0.0`（2026-12-23），Release 非 draft、非 prerelease，5 平台资产齐（共 10 个 ZIP + `.sha256`）：
